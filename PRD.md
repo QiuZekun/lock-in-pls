@@ -1,4 +1,4 @@
-# lockinpls — MVP PRD
+# lock-in-pls — MVP PRD
 
 ## 1. 产品定位
 
