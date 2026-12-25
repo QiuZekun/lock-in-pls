@@ -1,0 +1,124 @@
+/**
+ * 核心数据存储结构与运行态类型定义
+ * 严格对齐 PRD.md 第 4.2 节
+ */
+
+/** V1 仅实现自填 API ('byok')；预留未来托管订阅 ('managed_plan') 扩展位 */
+export type ApiMode = 'byok';
+
+export interface ApiConfig {
+  mode: ApiMode;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export interface HighRiskSiteRule {
+  /** 高危站点主域名（如 'bilibili.com'、'x.com'） */
+  domain: string;
+  /** 被视为无限滚动信息流的路径列表（如 ['/', '/home', '/explore']） */
+  feedPaths: string[];
+}
+
+export interface UserPreferences {
+  /** 首页/搜索过渡宽限期时长（秒），默认 45 */
+  gracePeriodSec: number;
+  /** 信息流视口周期重检间隔（秒），默认 60 */
+  feedRecheckSec: number;
+  /** 软提醒倒计时时长（秒），默认 30 */
+  softNudgeSec: number;
+  /** 「再看 2 分钟」Snooze 时长（秒），默认 120 */
+  snoozeSec: number;
+  /** 完成任务时是否弹出收尾输出卡片，默认 true */
+  enableWrapUp: boolean;
+}
+
+/** 1. 用户配置 */
+export interface UserSettings {
+  api: ApiConfig;
+  /** 高危域名及信息流路径规则 */
+  highRiskDomains: HighRiskSiteRule[];
+  /** 用户追加的隐私跳过域名/关键词 */
+  customPrivacyRules: string[];
+  /** 自定义高频意图 */
+  presetIntents: string[];
+  /** 最近 5 条使用过的意图 */
+  recentIntents: string[];
+  preferences: UserPreferences;
+}
+
+/** AI 语义判定三态结果 */
+export type VerdictStatus = 'on_track' | 'off_track' | 'uncertain';
+
+/** URL 会话缓存判定记录 */
+export interface VerdictRecord {
+  status: VerdictStatus;
+  /** 不超过 25 字的一句话中文理由 */
+  reason: string;
+  /** 判定完成时间戳（ms） */
+  judgedAt: number;
+  /** 是否因超时/网络异常/配置错误触发 Fail-Open 降级放行 */
+  degraded?: boolean;
+}
+
+/** 收尾附带的正事参考链接记录 */
+export interface OnTrackRef {
+  title: string;
+  url: string;
+  visitedAt: number;
+}
+
+/** 专注会话运行态 */
+export interface SessionState {
+  id: string;
+  intent: string;
+  startedAt: number;
+  /** 可选倒计时截止时间戳（ms） */
+  endAt?: number;
+  /** 连续跑偏计数（>= 2 直接触发全屏遮罩） */
+  consecutiveOffTrackCount: number;
+  /** 本次拉回次数 */
+  nudgeCount: number;
+  /** 最近一次正事 Tab ID */
+  lastOnTrackTabId?: number;
+  /** 各 Tab 内最近一个正事 URL（支持同 Tab 回退） */
+  tabLastOnTrackUrl: Record<number, string>;
+  /** 非信息流 URL 缓存 */
+  passedUrlCache: Record<string, VerdictRecord>;
+  /** 用户点击「这页算正事」加入的白名单 */
+  whitelistUrls: string[];
+  /** tabId -> snooze 到期时间戳（ms） */
+  snoozedTabs: Record<number, number>;
+  /** 收尾附带正事链接 */
+  onTrackRefs: OnTrackRef[];
+}
+
+/** 扩展全局三种运行模式 */
+export type RuntimeMode = 'idle' | 'focusing' | 'leisure';
+
+/** 2. 当前运行态 */
+export interface RuntimeState {
+  mode: RuntimeMode;
+  /** 休闲模式到期时间戳（ms） */
+  leisureEndAt?: number;
+  /** 专注中会话详情（仅在 focusing 态有效） */
+  session?: SessionState;
+}
+
+export interface SessionLogRef {
+  title: string;
+  url: string;
+}
+
+/** 3. 历史收尾记录 */
+export interface SessionLog {
+  id: string;
+  intent: string;
+  startedAt: number;
+  endedAt: number;
+  durationMin: number;
+  /** 20 字一句话结论 */
+  takeaway: string;
+  refs: SessionLogRef[];
+  nudgeCount: number;
+}

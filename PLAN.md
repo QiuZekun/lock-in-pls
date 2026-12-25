@@ -66,16 +66,16 @@ lock-in-pls/
 
 **目标**：搭好可热更新调试的 WXT + React + TypeScript + Tailwind 扩展工程，打通单元测试与类型协议。
 
-- [ ] **0.1 初始化 WXT 项目**：初始化 TypeScript + React 模板，接入 Tailwind CSS 与 Vitest。
-- [ ] **0.2 配置 `wxt.config.ts`**：
+- [x] **0.1 初始化 WXT 项目**：初始化 TypeScript + React 模板，接入 Tailwind CSS 与 Vitest。
+- [x] **0.2 配置 `wxt.config.ts`**：
   - 声明 MV3 权限：`storage`、`tabs`、`webNavigation`、`alarms` 与 `host_permissions`（`http://*/*`, `https://*/*`）。
   - 注册全局快捷键 `toggle-focus`（默认 `Alt+Shift+L`）。
   - 注册未列在默认菜单中的内置页面 `focus-home`。
-- [ ] **0.3 建立强类型契约**：
+- [x] **0.3 建立强类型契约**：
   - 编写 `src/types/state.ts`（`UserSettings`、`RuntimeState`、`SessionLog`）。
   - 编写 `src/types/messages.ts`（统一前后台请求/推送消息枚举与 Payload 类型）。
   - 编写 `src/constants/defaults.ts`（内置高危域名与信息流规则、内置隐私直通域名/路径）。
-- [ ] **0.4 封装本地存储层**：编写 `src/core/storage.ts`，提供默认值合并、原子更新及 `storage.onChanged` 监听工具。
+- [x] **0.4 封装本地存储层**：编写 `src/core/storage.ts`，提供默认值合并、原子更新及 `storage.onChanged` 监听工具。
 
 **Phase 0 验收标准（DoD）**：
 - `npm run dev` 启动后，`.output/chrome-mv3` 可成功加载进 Chrome 扩展开发模式，无报错；
