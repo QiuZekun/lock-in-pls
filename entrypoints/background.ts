@@ -4,6 +4,7 @@ import {
   cancelFocus,
   checkIdleHighRisk,
   completeFocus,
+  dispatchExpiredFocusWrapUp,
   endLeisure,
   evaluatePageCheck,
   getStateSnapshot,
@@ -25,7 +26,7 @@ import type {
   ContentUiCommandMessage,
   MessageEnvelope,
 } from '../src/types/messages';
-import type { RuntimeState } from '../src/types/state';
+import type { RuntimeState, SessionState } from '../src/types/state';
 
 const HISTORY_NOTIFY_DEDUP_MS = 250;
 
@@ -65,6 +66,16 @@ async function broadcastRuntimeState(runtimeState: RuntimeState): Promise<void> 
   }
 }
 
+async function broadcastExpiredStateAndWrapUp(
+  runtimeState: RuntimeState,
+  expiredFocusSession?: SessionState,
+): Promise<void> {
+  await broadcastRuntimeState(runtimeState);
+  if (expiredFocusSession) {
+    await dispatchExpiredFocusWrapUp(expiredFocusSession);
+  }
+}
+
 async function initializeServiceWorkerState(): Promise<void> {
   const { runtimeState, expired } = await reconcileExpiredState();
   await syncExtensionBadge(runtimeState);
@@ -79,9 +90,13 @@ async function dispatchBackgroundRequest(
 ): Promise<unknown> {
   switch (message.type) {
     case 'GET_STATE': {
-      const { snapshot, expired } = await getStateSnapshot();
+      const { snapshot, expired, expiredFocusSession } =
+        await getStateSnapshot();
       if (expired) {
-        void broadcastRuntimeState(snapshot.runtimeState);
+        void broadcastExpiredStateAndWrapUp(
+          snapshot.runtimeState,
+          expiredFocusSession,
+        );
       }
       return snapshot;
     }
@@ -131,10 +146,15 @@ async function dispatchBackgroundRequest(
     }
 
     case 'CHECK_IDLE_HIGH_RISK': {
-      const { shouldPromptIntent, matchedDomain, expired, runtimeState } =
-        await checkIdleHighRisk(message.payload.url);
+      const {
+        shouldPromptIntent,
+        matchedDomain,
+        expired,
+        runtimeState,
+        expiredFocusSession,
+      } = await checkIdleHighRisk(message.payload.url);
       if (expired) {
-        void broadcastRuntimeState(runtimeState);
+        void broadcastExpiredStateAndWrapUp(runtimeState, expiredFocusSession);
       }
       return {
         shouldPromptIntent,
@@ -214,9 +234,10 @@ export default defineBackground(() => {
 
   chrome.alarms.onAlarm.addListener((alarm) => {
     void (async () => {
-      const { runtimeState, expired } = await handleSessionAlarm(alarm.name);
+      const { runtimeState, expired, expiredFocusSession } =
+        await handleSessionAlarm(alarm.name);
       if (expired) {
-        await broadcastRuntimeState(runtimeState);
+        await broadcastExpiredStateAndWrapUp(runtimeState, expiredFocusSession);
       }
     })();
   });
@@ -226,13 +247,16 @@ export default defineBackground(() => {
     chrome.tabs.onActivated.addListener((activeInfo) => {
       void (async () => {
         try {
-          const [{ runtimeState, expired }, settings] = await Promise.all([
-            reconcileExpiredState(),
-            getUserSettings(),
-          ]);
+          const [
+            { runtimeState, expired, expiredFocusSession },
+            settings,
+          ] = await Promise.all([reconcileExpiredState(), getUserSettings()]);
 
           if (expired) {
-            await broadcastRuntimeState(runtimeState);
+            await broadcastExpiredStateAndWrapUp(
+              runtimeState,
+              expiredFocusSession,
+            );
             return;
           }
 
@@ -282,9 +306,13 @@ export default defineBackground(() => {
       recentHistoryNotify.set(details.tabId, { url: details.url, at: now });
 
       void (async () => {
-        const { runtimeState, expired } = await reconcileExpiredState();
+        const { runtimeState, expired, expiredFocusSession } =
+          await reconcileExpiredState();
         if (expired) {
-          await broadcastRuntimeState(runtimeState);
+          await broadcastExpiredStateAndWrapUp(
+            runtimeState,
+            expiredFocusSession,
+          );
           return;
         }
 

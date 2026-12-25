@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  WrapUpModal,
+  type WrapUpSaveInput,
+} from '../../src/components/WrapUpModal';
+import {
   DEFAULT_RUNTIME_STATE,
   DEFAULT_USER_SETTINGS,
 } from '../../src/constants/defaults';
@@ -8,8 +12,14 @@ import {
   onRuntimeStateChanged,
   onUserSettingsChanged,
 } from '../../src/core/storage';
-import type { RuntimeState, UserSettings } from '../../src/types/state';
+import type {
+  RuntimeState,
+  SessionLog,
+  SessionState,
+  UserSettings,
+} from '../../src/types/state';
 import {
+  computeSessionDurationMin,
   countAllowedPages,
   formatElapsedMs,
   formatRemainingMs,
@@ -45,6 +55,9 @@ export function App() {
   const [idleIntentInput, setIdleIntentInput] = useState('');
   const [durationMin, setDurationMin] = useState<number | undefined>(undefined);
   const idleInputRef = useRef<HTMLInputElement>(null);
+
+  // 收尾沉淀弹窗快照
+  const [wrapUpSession, setWrapUpSession] = useState<SessionState | null>(null);
 
   const refreshState = async () => {
     const res = await sendBackgroundMessage({ type: 'GET_STATE' });
@@ -92,6 +105,11 @@ export function App() {
         runtimeState.leisureEndAt !== undefined &&
         runtimeState.leisureEndAt <= currentNow;
 
+      if (focusExpired && settings.preferences.enableWrapUp && runtimeState.session) {
+        const expiring = runtimeState.session;
+        setWrapUpSession((prev) => prev ?? expiring);
+      }
+
       if (focusExpired || leisureExpired) {
         void refreshState();
       }
@@ -103,7 +121,8 @@ export function App() {
   }, [
     runtimeState.mode,
     runtimeState.leisureEndAt,
-    runtimeState.session?.endAt,
+    runtimeState.session,
+    settings.preferences.enableWrapUp,
   ]);
 
   useEffect(() => {
@@ -156,15 +175,72 @@ export function App() {
 
   const handleCompleteFocus = async () => {
     if (busy) return;
-    setBusy(true);
     setErrorMsg(null);
-    // Phase 3：调用 COMPLETE_FOCUS 正常结束会话回到 idle（Phase 4 再接管收尾弹窗）
+
+    if (settings.preferences.enableWrapUp && runtimeState.session) {
+      setEditingIntent(false);
+      setWrapUpSession(runtimeState.session);
+      return;
+    }
+
+    setBusy(true);
     const res = await sendBackgroundMessage({
       type: 'COMPLETE_FOCUS',
       payload: { skipWrapUp: true },
     });
     setBusy(false);
 
+    if (res.ok) {
+      setRuntimeState(res.data.runtimeState);
+      setEditingIntent(false);
+    } else {
+      setErrorMsg(res.error);
+    }
+  };
+
+  const handleSaveWrapUp = async ({
+    takeaway,
+    refs,
+    sessionSnapshot,
+  }: WrapUpSaveInput): Promise<SessionLog> => {
+    const res = await sendBackgroundMessage({
+      type: 'COMPLETE_FOCUS',
+      payload: {
+        takeaway,
+        refs,
+        sessionSnapshot,
+      },
+    });
+    if (!res.ok) {
+      throw new Error(res.error);
+    }
+    setRuntimeState(res.data.runtimeState);
+    setEditingIntent(false);
+    if (res.data.log) {
+      return res.data.log;
+    }
+    const endedAt = Date.now();
+    return {
+      id: sessionSnapshot.id,
+      intent: sessionSnapshot.intent,
+      startedAt: sessionSnapshot.startedAt,
+      endedAt,
+      durationMin: computeSessionDurationMin(sessionSnapshot, endedAt),
+      takeaway,
+      refs,
+      nudgeCount: sessionSnapshot.nudgeCount,
+    };
+  };
+
+  const handleSkipWrapUp = async (sessionSnapshot: SessionState) => {
+    const res = await sendBackgroundMessage({
+      type: 'COMPLETE_FOCUS',
+      payload: {
+        skipWrapUp: true,
+        sessionSnapshot,
+      },
+    });
+    setWrapUpSession(null);
     if (res.ok) {
       setRuntimeState(res.data.runtimeState);
       setEditingIntent(false);
@@ -592,6 +668,16 @@ export function App() {
               {busy ? '开启中...' : '开始专注'}
             </button>
           </section>
+        )}
+
+        {wrapUpSession !== null && (
+          <WrapUpModal
+            key={wrapUpSession.id}
+            session={wrapUpSession}
+            onSave={handleSaveWrapUp}
+            onSkip={handleSkipWrapUp}
+            onClose={() => setWrapUpSession(null)}
+          />
         )}
       </div>
     </main>

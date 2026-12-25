@@ -1,15 +1,33 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  WrapUpModal,
+  type WrapUpSaveInput,
+} from '../../src/components/WrapUpModal';
+import {
   DEFAULT_RUNTIME_STATE,
   DEFAULT_USER_SETTINGS,
 } from '../../src/constants/defaults';
+import {
+  buildMarkdownFilename,
+  copyMarkdownToClipboard,
+  downloadMarkdownFile,
+  formatLocalDateTime,
+  formatSessionLogMarkdown,
+} from '../../src/core/markdown';
 import { sendBackgroundMessage } from '../../src/core/messaging';
 import {
   onRuntimeStateChanged,
+  onSessionLogsChanged,
   onUserSettingsChanged,
 } from '../../src/core/storage';
-import type { RuntimeState, UserSettings } from '../../src/types/state';
+import type {
+  RuntimeState,
+  SessionLog,
+  SessionState,
+  UserSettings,
+} from '../../src/types/state';
 import {
+  computeSessionDurationMin,
   countAllowedPages,
   formatElapsedMs,
   formatRemainingMs,
@@ -32,7 +50,19 @@ export function App() {
     DEFAULT_RUNTIME_STATE,
   );
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_USER_SETTINGS);
+  const [sessionLogs, setSessionLogs] = useState<SessionLog[]>([]);
   const [now, setNow] = useState(() => Date.now());
+
+  // 视图切换：主控面板 vs 最近记录 vs Popup 内嵌收尾
+  const [showHistory, setShowHistory] = useState(false);
+  const [wrapUpSession, setWrapUpSession] = useState<SessionState | null>(null);
+
+  // 最近记录交互状态
+  const [copiedLogId, setCopiedLogId] = useState<string | null>(null);
+  const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>(
+    {},
+  );
+  const copyFeedbackTimerRef = useRef<number | null>(null);
 
   // idle 表单状态
   const [intentInput, setIntentInput] = useState('');
@@ -47,10 +77,16 @@ export function App() {
   const editInputRef = useRef<HTMLInputElement>(null);
 
   const refreshState = async () => {
-    const res = await sendBackgroundMessage({ type: 'GET_STATE' });
-    if (res.ok) {
-      setRuntimeState(res.data.runtimeState);
-      setSettings(res.data.settings);
+    const [stateRes, logsRes] = await Promise.all([
+      sendBackgroundMessage({ type: 'GET_STATE' }),
+      sendBackgroundMessage({ type: 'GET_SESSION_LOGS' }),
+    ]);
+    if (stateRes.ok) {
+      setRuntimeState(stateRes.data.runtimeState);
+      setSettings(stateRes.data.settings);
+    }
+    if (logsRes.ok) {
+      setSessionLogs(logsRes.data.logs);
     }
     setLoaded(true);
   };
@@ -65,10 +101,17 @@ export function App() {
     const unsubSettings = onUserSettingsChanged((next) => {
       setSettings(next);
     });
+    const unsubLogs = onSessionLogsChanged((next) => {
+      setSessionLogs(next);
+    });
 
     return () => {
       unsubRuntime();
       unsubSettings();
+      unsubLogs();
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
     };
   }, []);
 
@@ -107,10 +150,15 @@ export function App() {
   ]);
 
   useEffect(() => {
-    if (loaded && runtimeState.mode === 'idle') {
+    if (
+      loaded &&
+      runtimeState.mode === 'idle' &&
+      !showHistory &&
+      wrapUpSession === null
+    ) {
       idleInputRef.current?.focus();
     }
-  }, [loaded, runtimeState.mode]);
+  }, [loaded, runtimeState.mode, showHistory, wrapUpSession]);
 
   useEffect(() => {
     if (editingIntent) {
@@ -197,15 +245,73 @@ export function App() {
 
   const handleCompleteFocus = async () => {
     if (busy) return;
-    setBusy(true);
     setErrorMsg(null);
-    // Phase 1: 直接调用 COMPLETE_FOCUS 正常结束并回到 idle，收尾弹窗留给 Phase 4 接管
+
+    if (settings.preferences.enableWrapUp && runtimeState.session) {
+      setEditingIntent(false);
+      setShowHistory(false);
+      setWrapUpSession(runtimeState.session);
+      return;
+    }
+
+    setBusy(true);
     const res = await sendBackgroundMessage({
       type: 'COMPLETE_FOCUS',
       payload: { skipWrapUp: true },
     });
     setBusy(false);
 
+    if (res.ok) {
+      setRuntimeState(res.data.runtimeState);
+      setEditingIntent(false);
+    } else {
+      setErrorMsg(res.error);
+    }
+  };
+
+  const handleSaveWrapUp = async ({
+    takeaway,
+    refs,
+    sessionSnapshot,
+  }: WrapUpSaveInput): Promise<SessionLog> => {
+    const res = await sendBackgroundMessage({
+      type: 'COMPLETE_FOCUS',
+      payload: {
+        takeaway,
+        refs,
+        sessionSnapshot,
+      },
+    });
+    if (!res.ok) {
+      throw new Error(res.error);
+    }
+    setRuntimeState(res.data.runtimeState);
+    setEditingIntent(false);
+    if (res.data.log) {
+      return res.data.log;
+    }
+    const endedAt = Date.now();
+    return {
+      id: sessionSnapshot.id,
+      intent: sessionSnapshot.intent,
+      startedAt: sessionSnapshot.startedAt,
+      endedAt,
+      durationMin: computeSessionDurationMin(sessionSnapshot, endedAt),
+      takeaway,
+      refs,
+      nudgeCount: sessionSnapshot.nudgeCount,
+    };
+  };
+
+  const handleSkipWrapUp = async (sessionSnapshot: SessionState) => {
+    const res = await sendBackgroundMessage({
+      type: 'COMPLETE_FOCUS',
+      payload: {
+        skipWrapUp: true,
+        sessionSnapshot,
+      },
+    });
+    setWrapUpSession(null);
     if (res.ok) {
       setRuntimeState(res.data.runtimeState);
       setEditingIntent(false);
@@ -246,6 +352,36 @@ export function App() {
     }
   };
 
+  const handleCopyLogMarkdown = async (log: SessionLog) => {
+    setErrorMsg(null);
+    const markdown = formatSessionLogMarkdown(log);
+    const ok = await copyMarkdownToClipboard(markdown);
+    if (!ok) {
+      setErrorMsg('复制失败，请重试或直接下载 .md 文件');
+      return;
+    }
+    setCopiedLogId(log.id);
+    if (copyFeedbackTimerRef.current !== null) {
+      window.clearTimeout(copyFeedbackTimerRef.current);
+    }
+    copyFeedbackTimerRef.current = window.setTimeout(() => {
+      setCopiedLogId((prev) => (prev === log.id ? null : prev));
+    }, 2000);
+  };
+
+  const handleDownloadLogMarkdown = (log: SessionLog) => {
+    const markdown = formatSessionLogMarkdown(log);
+    const filename = buildMarkdownFilename(log);
+    downloadMarkdownFile(markdown, filename);
+  };
+
+  const toggleExpandLogRefs = (logId: string) => {
+    setExpandedLogIds((prev) => ({
+      ...prev,
+      [logId]: !prev[logId],
+    }));
+  };
+
   const modeDotClass =
     runtimeState.mode === 'focusing'
       ? 'bg-emerald-400'
@@ -265,23 +401,42 @@ export function App() {
       {/* 顶部栏 */}
       <header className="flex items-center justify-between border-b border-slate-800/80 pb-3">
         <div className="flex items-center gap-2">
-          <span className={`inline-block h-2.5 w-2.5 rounded-full ${modeDotClass}`} />
+          <span
+            className={`inline-block h-2.5 w-2.5 rounded-full ${modeDotClass}`}
+          />
           <span className="text-base font-semibold tracking-tight text-slate-50">
             lock-in-pls
           </span>
           <span className="text-sm text-slate-400">· {modeLabel}</span>
         </div>
-        <button
-          type="button"
-          onClick={openOptions}
-          className="cursor-pointer rounded-md px-2 py-1 text-sm text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
-        >
-          打开设置
-        </button>
+        <div className="flex items-center gap-1">
+          {wrapUpSession === null && (
+            <button
+              type="button"
+              onClick={() => setShowHistory((prev) => !prev)}
+              className={`cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors duration-150 ${
+                showHistory
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+              }`}
+            >
+              {showHistory
+                ? '返回面板'
+                : `最近记录${sessionLogs.length > 0 ? ` (${sessionLogs.length})` : ''}`}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={openOptions}
+            className="cursor-pointer rounded-md px-2 py-1 text-xs font-medium text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
+          >
+            设置
+          </button>
+        </div>
       </header>
 
       {errorMsg && (
-        <p className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
+        <p className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
           {errorMsg}
         </p>
       )}
@@ -290,13 +445,159 @@ export function App() {
         <div className="py-10 text-center text-sm text-slate-400">
           正在同步状态...
         </div>
+      ) : wrapUpSession !== null ? (
+        /* ======================== POPUP 内嵌收尾填写 + 导出视图 ======================== */
+        <WrapUpModal
+          key={wrapUpSession.id}
+          variant="embedded"
+          session={wrapUpSession}
+          onSave={handleSaveWrapUp}
+          onSkip={handleSkipWrapUp}
+          onClose={() => setWrapUpSession(null)}
+        />
+      ) : showHistory ? (
+        /* ======================== 最近记录历史面板 ======================== */
+        <section className="mt-3.5 space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100">
+                最近收尾记录
+              </h2>
+              <p className="text-xs text-slate-500">
+                本地保留最近 {sessionLogs.length} / 100 条，可直接导入 Obsidian
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowHistory(false)}
+              className="cursor-pointer rounded-md px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
+            >
+              ← 返回
+            </button>
+          </div>
+
+          {sessionLogs.length === 0 ? (
+            <div className="rounded-xl border border-slate-800/90 bg-slate-900/50 px-4 py-8 text-center">
+              <p className="text-sm font-medium text-slate-300">
+                暂无历史收尾记录
+              </p>
+              <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
+                完成专注任务并保存小结后，历史笔记会显示在这里，随时可一键复制 Markdown 或下载 .md 文件。
+              </p>
+            </div>
+          ) : (
+            <ul className="max-h-[420px] space-y-2.5 overflow-y-auto pr-0.5">
+              {sessionLogs.map((log) => {
+                const isCopied = copiedLogId === log.id;
+                const isExpanded = Boolean(expandedLogIds[log.id]);
+                const trimmedTakeaway = log.takeaway.trim();
+
+                return (
+                  <li
+                    key={log.id}
+                    className="rounded-xl border border-slate-800/90 bg-slate-900/55 p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                      <span className="tabular-nums">
+                        {formatLocalDateTime(log.endedAt)}
+                      </span>
+                      <span className="rounded-full border border-slate-800 bg-slate-900 px-2 py-0.5 text-xs text-emerald-300 tabular-nums">
+                        {log.durationMin} 分钟
+                      </span>
+                    </div>
+
+                    <p className="mt-1.5 text-sm leading-snug font-semibold break-words text-slate-100 select-text">
+                      {log.intent}
+                    </p>
+
+                    {trimmedTakeaway ? (
+                      <p className="mt-1 text-xs leading-relaxed break-words text-slate-300 select-text">
+                        {trimmedTakeaway}
+                      </p>
+                    ) : (
+                      <p className="mt-1 text-xs text-slate-500 italic">
+                        未填写文字结论
+                      </p>
+                    )}
+
+                    {/* 操作按钮栏 */}
+                    <div className="mt-2.5 flex items-center justify-between gap-1.5 border-t border-slate-800/80 pt-2">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyLogMarkdown(log)}
+                          className={`cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors duration-150 ${
+                            isCopied
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                          }`}
+                        >
+                          {isCopied ? '已复制 ✓' : '复制 Markdown'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadLogMarkdown(log)}
+                          className="cursor-pointer rounded-md border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-300 transition-colors duration-150 hover:border-slate-700 hover:bg-slate-800 hover:text-slate-100"
+                        >
+                          下载 .md
+                        </button>
+                      </div>
+
+                      {log.refs.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => toggleExpandLogRefs(log.id)}
+                          className="cursor-pointer rounded-md px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-800 hover:text-slate-200"
+                        >
+                          {isExpanded
+                            ? '收起链接'
+                            : `链接 (${log.refs.length})`}
+                        </button>
+                      ) : (
+                        <span className="px-1.5 text-xs text-slate-600">
+                          0 条链接
+                        </span>
+                      )}
+                    </div>
+
+                    {/* 展开参考链接列表 */}
+                    {isExpanded && log.refs.length > 0 && (
+                      <ul className="mt-2 space-y-1 rounded-lg border border-slate-800/80 bg-slate-950/70 p-2">
+                        {log.refs.map((ref, idx) => (
+                          <li key={`${ref.url}-${idx}`}>
+                            <a
+                              href={ref.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              title={ref.url}
+                              className="block rounded px-1.5 py-1 transition-colors duration-150 hover:bg-slate-900"
+                            >
+                              <span className="block truncate text-xs font-medium text-emerald-300">
+                                {ref.title || ref.url}
+                              </span>
+                              <span className="block truncate text-xs text-slate-500">
+                                {ref.url}
+                              </span>
+                            </a>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
       ) : runtimeState.mode === 'focusing' && runtimeState.session ? (
         /* ======================== FOCUSING 态 ======================== */
         <section className="mt-4 space-y-4">
           <div>
             <div className="flex items-baseline justify-between gap-3">
               <span className="text-sm text-slate-400">
-                {runtimeState.session.endAt !== undefined ? '剩余专注时间' : '已专注时长'}
+                {runtimeState.session.endAt !== undefined
+                  ? '剩余专注时间'
+                  : '已专注时长'}
               </span>
               <span className="text-2xl font-semibold tracking-tight text-emerald-400 tabular-nums">
                 {runtimeState.session.endAt !== undefined
@@ -547,23 +848,32 @@ export function App() {
             {busy ? '开启中...' : '开始专注'}
           </button>
 
-          {/* 底部纯休闲快捷入口 */}
-          <footer className="flex items-center gap-2 border-t border-slate-800/80 pt-3">
+          {/* 底部纯休闲快捷入口 & 最近记录快捷入口 */}
+          <footer className="flex items-center justify-between border-t border-slate-800/80 pt-3">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => void handleStartLeisure(15)}
+                disabled={busy}
+                className="cursor-pointer rounded-md px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
+              >
+                纯休闲 15 分钟
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleStartLeisure(30)}
+                disabled={busy}
+                className="cursor-pointer rounded-md px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
+              >
+                纯休闲 30 分钟
+              </button>
+            </div>
             <button
               type="button"
-              onClick={() => void handleStartLeisure(15)}
-              disabled={busy}
-              className="cursor-pointer rounded-md px-2 py-1 text-sm text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
+              onClick={() => setShowHistory(true)}
+              className="cursor-pointer rounded-md px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-emerald-300"
             >
-              纯休闲 15 分钟
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleStartLeisure(30)}
-              disabled={busy}
-              className="cursor-pointer rounded-md px-2 py-1 text-sm text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
-            >
-              纯休闲 30 分钟
+              最近记录
             </button>
           </footer>
         </section>

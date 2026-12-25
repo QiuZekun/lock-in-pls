@@ -84,3 +84,18 @@ export function countAllowedPages(session: SessionState): number {
   }
   return urls.size;
 }
+
+/**
+ * 计算专注会话的有效专注分钟数（至少 1 分钟；若为限时会话且已超期，按实际倒计时上限封顶）
+ */
+export function computeSessionDurationMin(
+  session: Pick<SessionState, 'startedAt' | 'endAt'>,
+  now: number = Date.now(),
+): number {
+  const safeNow = Math.max(now, session.startedAt);
+  const effectiveEndAt =
+    session.endAt !== undefined
+      ? Math.min(safeNow, Math.max(session.startedAt, session.endAt))
+      : safeNow;
+  return Math.max(1, Math.round((effectiveEndAt - session.startedAt) / 60_000));
+}

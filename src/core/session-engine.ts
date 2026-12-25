@@ -27,11 +27,13 @@ import { isPrivacyUrl } from './privacy';
 import {
   appendSessionLog,
   getRuntimeState,
+  getSessionLogs,
   getUserSettings,
   setRuntimeState,
   updateRuntimeState,
   updateUserSettings,
 } from './storage';
+import { computeSessionDurationMin } from '../utils/time';
 import {
   classifyPage,
   normalizeDomainRule,
@@ -129,7 +131,9 @@ export function matchHighRiskDomain(
   return undefined;
 }
 
-async function clearAllSnoozeAlarms(): Promise<void> {
+async function clearAllSnoozeAlarms(
+  sessionHint?: Pick<SessionState, 'snoozedTabs'>,
+): Promise<void> {
   if (typeof chrome === 'undefined' || !chrome.alarms?.clear) {
     return;
   }
@@ -146,6 +150,15 @@ async function clearAllSnoozeAlarms(): Promise<void> {
       }
     } catch {
       // Fall back to persisted snoozedTabs keys below
+    }
+  }
+
+  if (sessionHint) {
+    for (const key of Object.keys(sessionHint.snoozedTabs)) {
+      const tabId = Number(key);
+      if (Number.isInteger(tabId)) {
+        alarmNamesToClear.add(buildSnoozeAlarmName(tabId));
+      }
     }
   }
 
@@ -170,7 +183,9 @@ async function clearAllSnoozeAlarms(): Promise<void> {
   }
 }
 
-async function clearSessionAlarms(): Promise<void> {
+async function clearSessionAlarms(
+  sessionHint?: Pick<SessionState, 'snoozedTabs'>,
+): Promise<void> {
   if (typeof chrome === 'undefined' || !chrome.alarms?.clear) {
     return;
   }
@@ -178,7 +193,7 @@ async function clearSessionAlarms(): Promise<void> {
     chrome.alarms.clear(ALARM_NAMES.FOCUS_END),
     chrome.alarms.clear(ALARM_NAMES.LEISURE_END),
     chrome.alarms.clear(ALARM_NAMES.BADGE_TICK),
-    clearAllSnoozeAlarms(),
+    clearAllSnoozeAlarms(sessionHint),
   ]);
 }
 
@@ -229,33 +244,57 @@ export async function syncExtensionBadge(
   }
 }
 
+export interface ReconcileExpiredResult {
+  runtimeState: RuntimeState;
+  expired: boolean;
+  /** 若因专注倒计时自然归零而归位 idle，保留归位前的完整会话快照用于收尾弹窗 */
+  expiredFocusSession?: SessionState;
+}
+
 /**
- * MV3 Service Worker 休眠恢复兜底：
- * 检查专注倒计时 endAt 或休闲倒计时 leisureEndAt 是否在休眠期间已过期，到期则自动归位 idle
+ * MV3 Service Worker 休眠恢复与倒计时归零归位：
+ * 原子检查专注倒计时 endAt 或休闲倒计时 leisureEndAt 是否已到期；
+ * 到期则保留刚结束的 SessionState 快照并归位 idle
  */
 export async function reconcileExpiredState(
   now: number = Date.now(),
-): Promise<{ runtimeState: RuntimeState; expired: boolean }> {
-  const current = await getRuntimeState();
+): Promise<ReconcileExpiredResult> {
+  let expiredFocusSession: SessionState | undefined;
+  let didExpire = false;
 
-  const focusExpired =
-    current.mode === 'focusing' &&
-    current.session?.endAt !== undefined &&
-    current.session.endAt <= now;
+  const runtimeState = await updateRuntimeState((prev) => {
+    const focusExpired =
+      prev.mode === 'focusing' &&
+      prev.session?.endAt !== undefined &&
+      prev.session.endAt <= now;
 
-  const leisureExpired =
-    current.mode === 'leisure' &&
-    current.leisureEndAt !== undefined &&
-    current.leisureEndAt <= now;
+    const leisureExpired =
+      prev.mode === 'leisure' &&
+      prev.leisureEndAt !== undefined &&
+      prev.leisureEndAt <= now;
 
-  if (focusExpired || leisureExpired) {
-    await clearSessionAlarms();
-    const runtimeState = await setRuntimeState({ mode: 'idle' });
+    if (focusExpired || leisureExpired) {
+      didExpire = true;
+      if (focusExpired && prev.session) {
+        expiredFocusSession = prev.session;
+      }
+      return { mode: 'idle' };
+    }
+
+    return prev;
+  });
+
+  if (didExpire) {
+    await clearSessionAlarms(expiredFocusSession);
     await syncExtensionBadge(runtimeState, now);
-    return { runtimeState, expired: true };
+    return {
+      runtimeState,
+      expired: true,
+      ...(expiredFocusSession ? { expiredFocusSession } : {}),
+    };
   }
 
-  return { runtimeState: current, expired: false };
+  return { runtimeState, expired: false };
 }
 
 /**
@@ -263,15 +302,18 @@ export async function reconcileExpiredState(
  */
 export async function getStateSnapshot(
   now: number = Date.now(),
-): Promise<{ snapshot: StateSnapshot; expired: boolean }> {
-  const [{ runtimeState, expired }, settings] = await Promise.all([
-    reconcileExpiredState(now),
-    getUserSettings(),
-  ]);
+): Promise<{
+  snapshot: StateSnapshot;
+  expired: boolean;
+  expiredFocusSession?: SessionState;
+}> {
+  const [{ runtimeState, expired, expiredFocusSession }, settings] =
+    await Promise.all([reconcileExpiredState(now), getUserSettings()]);
   await syncExtensionBadge(runtimeState, now);
   return {
     snapshot: { runtimeState, settings },
     expired,
+    ...(expiredFocusSession ? { expiredFocusSession } : {}),
   };
 }
 
@@ -392,50 +434,77 @@ export interface CompleteFocusPayload {
   takeaway?: string;
   refs?: SessionLogRef[];
   skipWrapUp?: boolean;
+  /** 可选会话快照：支持专注倒计时已自动归位 idle 后在收尾弹窗中补写 SessionLog */
+  sessionSnapshot?: SessionState;
 }
 
 /**
- * 完成专注任务并回到 idle；若携带 takeaway 或 refs（且未跳过收尾），按结构写入 SessionLog
+ * 完成专注任务并回到 idle；只要 !payload?.skipWrapUp 且存在活跃会话或 sessionSnapshot，
+ * 即写入 SessionLog（允许 takeaway 留空或仅保存 refs，自动维持最近 100 条上限）
  */
 export async function completeFocus(
   payload?: CompleteFocusPayload,
   now: number = Date.now(),
 ): Promise<{ runtimeState: RuntimeState; log?: SessionLog }> {
   const current = await getRuntimeState();
+  const activeMatchesSnapshot =
+    current.mode === 'focusing' &&
+    current.session !== undefined &&
+    (!payload?.sessionSnapshot ||
+      current.session.id === payload.sessionSnapshot.id);
+
+  const targetSession: SessionState | undefined = activeMatchesSnapshot
+    ? current.session
+    : payload?.sessionSnapshot;
+
   let log: SessionLog | undefined;
 
-  if (
-    current.mode === 'focusing' &&
-    current.session &&
-    !payload?.skipWrapUp &&
-    (payload?.takeaway !== undefined || payload?.refs !== undefined)
-  ) {
-    const endedAt = Math.max(now, current.session.startedAt);
-    const durationMin = Math.max(
-      1,
-      Math.round((endedAt - current.session.startedAt) / 60_000),
-    );
-    const defaultRefs: SessionLogRef[] = current.session.onTrackRefs.map(
-      ({ title, url }) => ({ title, url }),
+  if (targetSession && !payload?.skipWrapUp) {
+    const existingLogs = await getSessionLogs();
+    const alreadyLogged = existingLogs.find(
+      (item) => item.id === targetSession.id,
     );
 
-    log = {
-      id: current.session.id,
-      intent: current.session.intent,
-      startedAt: current.session.startedAt,
-      endedAt,
-      durationMin,
-      takeaway: (payload.takeaway ?? '').trim(),
-      refs: payload.refs
-        ? payload.refs.map(({ title, url }) => ({ title, url }))
-        : defaultRefs,
-      nudgeCount: current.session.nudgeCount,
-    };
+    if (alreadyLogged) {
+      log = alreadyLogged;
+    } else {
+      const endedAt = Math.max(now, targetSession.startedAt);
+      const durationMin = computeSessionDurationMin(targetSession, endedAt);
+      const defaultRefs: SessionLogRef[] = targetSession.onTrackRefs.map(
+        ({ title, url }) => ({ title, url }),
+      );
 
-    await appendSessionLog(log);
+      log = {
+        id: targetSession.id,
+        intent: targetSession.intent,
+        startedAt: targetSession.startedAt,
+        endedAt,
+        durationMin,
+        takeaway: (payload?.takeaway ?? '').trim(),
+        refs: payload?.refs
+          ? payload.refs.map(({ title, url }) => ({ title, url }))
+          : defaultRefs,
+        nudgeCount: targetSession.nudgeCount,
+      };
+
+      await appendSessionLog(log);
+    }
   }
 
-  await clearSessionAlarms();
+  // 若用户在旧会话倒计时结束后已重新开启新会话，补交旧收尾弹窗时不中断当前新会话
+  const shouldPreserveNewMode =
+    payload?.sessionSnapshot !== undefined &&
+    !activeMatchesSnapshot &&
+    current.mode !== 'idle';
+
+  if (shouldPreserveNewMode) {
+    return {
+      runtimeState: current,
+      ...(log ? { log } : {}),
+    };
+  }
+
+  await clearSessionAlarms(current.session);
   const runtimeState = await setRuntimeState({ mode: 'idle' });
   await syncExtensionBadge(runtimeState, now);
 
@@ -499,12 +568,120 @@ export async function endLeisure(
 export interface HandleSessionAlarmResult {
   runtimeState: RuntimeState;
   expired: boolean;
+  expiredFocusSession?: SessionState;
+  wrapUpCommand?: {
+    tabId: number;
+    command: Extract<ContentUiCommandMessage, { type: 'UI_OPEN_WRAP_UP' }>;
+  };
   snoozeShieldCommand?: {
     tabId: number;
     command: Extract<
       ContentUiCommandMessage,
       { type: 'UI_SHOW_FULLSCREEN_SHIELD' }
     >;
+  };
+}
+
+/** 按 storage 实例隔离记录已下发过到期收尾弹窗的会话 ID，防止闹钟与前台轮询并发重复下发 */
+const dispatchedWrapUpByStorage = new WeakMap<object, Set<string>>();
+const fallbackDispatchedWrapUpIds = new Set<string>();
+
+function getDispatchedWrapUpSet(): Set<string> {
+  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+    let scoped = dispatchedWrapUpByStorage.get(chrome.storage.local);
+    if (!scoped) {
+      scoped = new Set<string>();
+      dispatchedWrapUpByStorage.set(chrome.storage.local, scoped);
+    }
+    return scoped;
+  }
+  return fallbackDispatchedWrapUpIds;
+}
+
+/**
+ * 专注倒计时自然归零后：若 enableWrapUp 开启，向当前窗口活跃的普通非隐私网页 Tab 下发 UI_OPEN_WRAP_UP
+ */
+export async function dispatchExpiredFocusWrapUp(
+  expiredSession: SessionState,
+): Promise<HandleSessionAlarmResult['wrapUpCommand']> {
+  const dispatchedSet = getDispatchedWrapUpSet();
+  if (dispatchedSet.has(expiredSession.id)) {
+    return undefined;
+  }
+
+  const settings = await getUserSettings();
+  if (!settings.preferences.enableWrapUp) {
+    dispatchedSet.add(expiredSession.id);
+    return undefined;
+  }
+
+  if (
+    typeof chrome === 'undefined' ||
+    !chrome.tabs?.query ||
+    !chrome.tabs?.sendMessage
+  ) {
+    return undefined;
+  }
+
+  const isEligibleWebTab = (
+    tab: chrome.tabs.Tab | undefined,
+  ): tab is chrome.tabs.Tab & { id: number; url: string } =>
+    Boolean(
+      tab &&
+        typeof tab.id === 'number' &&
+        isHttpUrl(tab.url) &&
+        !isPrivacyUrl(tab.url, settings.customPrivacyRules),
+    );
+
+  let targetTab: (chrome.tabs.Tab & { id: number; url: string }) | undefined;
+
+  try {
+    const currentWinTabs = await chrome.tabs.query({
+      active: true,
+      currentWindow: true,
+    });
+    targetTab = currentWinTabs.find(isEligibleWebTab);
+
+    if (!targetTab) {
+      const lastFocusedTabs = await chrome.tabs.query({
+        active: true,
+        lastFocusedWindow: true,
+      });
+      targetTab = lastFocusedTabs.find(isEligibleWebTab);
+    }
+  } catch {
+    return undefined;
+  }
+
+  if (!targetTab) {
+    return undefined;
+  }
+
+  dispatchedSet.add(expiredSession.id);
+  if (dispatchedSet.size > 50) {
+    const oldest = dispatchedSet.values().next().value;
+    if (oldest !== undefined) {
+      dispatchedSet.delete(oldest);
+    }
+  }
+
+  const command: Extract<
+    ContentUiCommandMessage,
+    { type: 'UI_OPEN_WRAP_UP' }
+  > = {
+    type: 'UI_OPEN_WRAP_UP',
+    payload: { session: expiredSession },
+  };
+
+  try {
+    await chrome.tabs.sendMessage(targetTab.id, command);
+  } catch {
+    // Ignore when target tab content script is unavailable
+  }
+
+  return {
+    tabId: targetTab.id,
+    command,
   };
 }
 
@@ -729,7 +906,13 @@ export async function handleSessionAlarm(
   }
 
   const result = await reconcileExpiredState(now);
-  if (!result.expired) {
+  let wrapUpCommand: HandleSessionAlarmResult['wrapUpCommand'];
+
+  if (result.expired && result.expiredFocusSession) {
+    wrapUpCommand = await dispatchExpiredFocusWrapUp(
+      result.expiredFocusSession,
+    );
+  } else if (!result.expired) {
     if (
       result.runtimeState.mode === 'focusing' &&
       result.runtimeState.session?.endAt !== undefined
@@ -745,7 +928,10 @@ export async function handleSessionAlarm(
     }
   }
 
-  return result;
+  return {
+    ...result,
+    ...(wrapUpCommand ? { wrapUpCommand } : {}),
+  };
 }
 
 /**
@@ -1316,8 +1502,10 @@ export async function checkIdleHighRisk(
   matchedDomain?: string;
   expired: boolean;
   runtimeState: RuntimeState;
+  expiredFocusSession?: SessionState;
 }> {
-  const { runtimeState, expired } = await reconcileExpiredState(now);
+  const { runtimeState, expired, expiredFocusSession } =
+    await reconcileExpiredState(now);
   if (runtimeState.mode !== 'idle') {
     return {
       shouldPromptIntent: false,
@@ -1334,6 +1522,7 @@ export async function checkIdleHighRisk(
     ...(matchedDomain ? { matchedDomain } : {}),
     expired,
     runtimeState,
+    ...(expiredFocusSession ? { expiredFocusSession } : {}),
   };
 }
 

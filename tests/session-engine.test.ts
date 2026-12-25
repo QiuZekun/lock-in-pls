@@ -150,16 +150,27 @@ function installMockChromeEnv() {
     setBadgeTextColor: vi.fn(async () => undefined),
   };
 
+  let activeTabs: chrome.tabs.Tab[] = [];
+  const tabsApi = {
+    query: vi.fn(async () => activeTabs),
+    sendMessage: vi.fn(async () => undefined),
+  };
+
   vi.stubGlobal('chrome', {
     storage: { local, onChanged },
     alarms: alarmsApi,
     action: actionApi,
+    tabs: tabsApi,
   });
 
   return {
     alarms,
     alarmsApi,
     actionApi,
+    tabsApi,
+    setActiveTabs: (tabs: chrome.tabs.Tab[]) => {
+      activeTabs = tabs;
+    },
     getBadgeState: () => ({ text: badgeText, bgColor: badgeBgColor }),
   };
 }
@@ -875,6 +886,209 @@ describe('Phase 1 session-engine & BYOK connection probe', () => {
       );
       expect(backOnTrack.intervention).toBe('none');
       expect((await getRuntimeState()).session?.consecutiveOffTrackCount).toBe(0);
+    });
+  });
+
+  describe('Phase 4 wrap-up completion, FOCUS_END UI_OPEN_WRAP_UP & sessionSnapshot persistence', () => {
+    it('saves SessionLog on completeFocus even when takeaway is empty, and skips saving when skipWrapUp is true', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('排查 Vite 构建体积', undefined, t0);
+
+      await updateRuntimeState((prev) => ({
+        ...prev,
+        session: prev.session
+          ? {
+              ...prev.session,
+              nudgeCount: 2,
+              onTrackRefs: [
+                {
+                  title: 'Rollup Visualizer 文档',
+                  url: 'https://github.com/btd/rollup-plugin-visualizer',
+                  visitedAt: t0 + 30_000,
+                },
+              ],
+            }
+          : undefined,
+      }));
+
+      // Empty takeaway with !skipWrapUp still persists SessionLog with default onTrackRefs
+      const completed = await completeFocus(
+        { takeaway: '   ' },
+        t0 + 18 * 60_000,
+      );
+      expect(completed.runtimeState).toEqual({ mode: 'idle' });
+      expect(completed.log).toEqual({
+        id: expect.any(String),
+        intent: '排查 Vite 构建体积',
+        startedAt: t0,
+        endedAt: t0 + 18 * 60_000,
+        durationMin: 18,
+        takeaway: '',
+        refs: [
+          {
+            title: 'Rollup Visualizer 文档',
+            url: 'https://github.com/btd/rollup-plugin-visualizer',
+          },
+        ],
+        nudgeCount: 2,
+      });
+
+      const logsAfterSave = await getSessionLogs();
+      expect(logsAfterSave).toHaveLength(1);
+
+      // skipWrapUp: true ends session cleanly without appending SessionLog
+      await startFocus('快速看一眼 PR', undefined, t0 + 20 * 60_000);
+      const skipped = await completeFocus(
+        { skipWrapUp: true, takeaway: '不应被保存' },
+        t0 + 25 * 60_000,
+      );
+      expect(skipped.runtimeState).toEqual({ mode: 'idle' });
+      expect(skipped.log).toBeUndefined();
+      expect(await getSessionLogs()).toHaveLength(1);
+    });
+
+    it('dispatches UI_OPEN_WRAP_UP with expired session snapshot on FOCUS_END when enableWrapUp is true, and persists later via sessionSnapshot', async () => {
+      const t0 = 1_700_000_000_000;
+      await updateUserSettings({ preferences: { enableWrapUp: true } });
+
+      env.setActiveTabs([
+        {
+          id: 88,
+          active: true,
+          url: 'https://www.bilibili.com/video/BV1ltspice',
+          index: 0,
+          pinned: false,
+          highlighted: true,
+          windowId: 1,
+          incognito: false,
+          selected: true,
+          discarded: false,
+          autoDiscardable: true,
+          frozen: false,
+          lastAccessed: t0,
+          groupId: -1,
+        },
+      ]);
+
+      const started = await startFocus('查电路仿真报错', 25, t0);
+      const sessionId = started.session!.id;
+
+      await updateRuntimeState((prev) => ({
+        ...prev,
+        session: prev.session
+          ? {
+              ...prev.session,
+              nudgeCount: 1,
+              onTrackRefs: [
+                {
+                  title: 'LTspice 接地报错解决',
+                  url: 'https://example.com/ltspice-gnd',
+                  visitedAt: t0 + 60_000,
+                },
+                {
+                  title: 'SPICE 收敛性附录',
+                  url: 'https://example.com/spice-appendix',
+                  visitedAt: t0 + 120_000,
+                },
+              ],
+            }
+          : undefined,
+      }));
+
+      // Countdown naturally expires via FOCUS_END alarm
+      const alarmRes = await handleSessionAlarm(
+        ALARM_NAMES.FOCUS_END,
+        t0 + 25 * 60_000,
+      );
+
+      expect(alarmRes.expired).toBe(true);
+      expect(alarmRes.runtimeState).toEqual({ mode: 'idle' });
+      expect(alarmRes.expiredFocusSession?.id).toBe(sessionId);
+      expect(alarmRes.wrapUpCommand?.tabId).toBe(88);
+      expect(env.tabsApi.sendMessage).toHaveBeenCalledTimes(1);
+      expect(env.tabsApi.sendMessage).toHaveBeenCalledWith(88, {
+        type: 'UI_OPEN_WRAP_UP',
+        payload: {
+          session: expect.objectContaining({
+            id: sessionId,
+            intent: '查电路仿真报错',
+            nudgeCount: 1,
+          }),
+        },
+      });
+
+      // RuntimeState is already idle now; user finishes typing in WrapUpModal 2 minutes later and submits with sessionSnapshot
+      const expiredSnapshot = alarmRes.expiredFocusSession!;
+      const savedAfterExpiry = await completeFocus(
+        {
+          takeaway: '缺少 GND 节点导致矩阵奇异，补 GND 后收敛',
+          refs: [
+            {
+              title: 'LTspice 接地报错解决',
+              url: 'https://example.com/ltspice-gnd',
+            },
+          ],
+          sessionSnapshot: expiredSnapshot,
+        },
+        t0 + 27 * 60_000,
+      );
+
+      expect(savedAfterExpiry.runtimeState).toEqual({ mode: 'idle' });
+      expect(savedAfterExpiry.log).toEqual({
+        id: sessionId,
+        intent: '查电路仿真报错',
+        startedAt: t0,
+        endedAt: t0 + 27 * 60_000,
+        // Timed 25m session caps focus duration at 25m even if modal was submitted 2m later
+        durationMin: 25,
+        takeaway: '缺少 GND 节点导致矩阵奇异，补 GND 后收敛',
+        refs: [
+          {
+            title: 'LTspice 接地报错解决',
+            url: 'https://example.com/ltspice-gnd',
+          },
+        ],
+        nudgeCount: 1,
+      });
+
+      const persistedLogs = await getSessionLogs();
+      expect(persistedLogs).toHaveLength(1);
+      expect(persistedLogs[0]?.id).toBe(sessionId);
+    });
+
+    it('silently returns to idle on FOCUS_END without dispatching UI_OPEN_WRAP_UP when enableWrapUp is false', async () => {
+      const t0 = 1_700_000_000_000;
+      await updateUserSettings({ preferences: { enableWrapUp: false } });
+
+      env.setActiveTabs([
+        {
+          id: 91,
+          active: true,
+          url: 'https://developer.mozilla.org/en-US/docs/Web/API',
+          index: 0,
+          pinned: false,
+          highlighted: true,
+          windowId: 1,
+          incognito: false,
+          selected: true,
+          discarded: false,
+          autoDiscardable: true,
+          frozen: false,
+          lastAccessed: t0,
+          groupId: -1,
+        },
+      ]);
+
+      await startFocus('查 Web API 兼容性', 15, t0);
+      const alarmRes = await handleSessionAlarm(
+        ALARM_NAMES.FOCUS_END,
+        t0 + 15 * 60_000,
+      );
+
+      expect(alarmRes.expired).toBe(true);
+      expect(alarmRes.runtimeState).toEqual({ mode: 'idle' });
+      expect(alarmRes.wrapUpCommand).toBeUndefined();
+      expect(env.tabsApi.sendMessage).not.toHaveBeenCalled();
     });
   });
 });
