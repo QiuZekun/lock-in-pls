@@ -1,0 +1,218 @@
+# lock-in-pls — 分步开发与实施计划（PLAN）
+
+本文档对应 [PRD.md](./PRD.md)（v1.0 MVP），将整个 Chrome 扩展拆解为 **6 个可独立验证的实施阶段（Phase 0 ~ Phase 5）**。遵循「垂直切片、尽早装进浏览器自用」原则：完成 **Phase 3** 即可在主力浏览器跑通完整防跑偏闭环，**Phase 4** 补齐 Obsidian 收尾沉淀，**Phase 5** 完成实景调优与 7 天自用验收。
+
+---
+
+## 1. 推荐项目目录结构（WXT + React + TypeScript + Tailwind CSS）
+
+```text
+lock-in-pls/
+├── PRD.md
+├── PLAN.md
+├── package.json
+├── wxt.config.ts                     # MV3 manifest 权限、快捷键、Tailwind 插件配置
+├── tsconfig.json
+├── vitest.config.ts                  # 核心纯逻辑（规则/URL归一化/Prompt解析）单元测试
+├── entrypoints/
+│   ├── background.ts                 # Service Worker：状态机、事件监听、alarms、LLM 调用
+│   ├── content/
+│   │   ├── index.tsx                 # Shadow DOM 挂载点、SPA 路由监听、正文与视口提取
+│   │   └── style.css                 # 仅注入 Shadow DOM 内部的 Tailwind 样式
+│   ├── popup/                        # 工具栏点击面板（开启/管理专注、最近记录）
+│   │   ├── index.html
+│   │   ├── main.tsx
+│   │   └── App.tsx
+│   ├── options/                      # 设置页（BYOK 配置测试、高危站、隐私规则、偏好）
+│   │   ├── index.html
+│   │   ├── main.tsx
+│   │   └── App.tsx
+│   └── focus-home/                   # 无正事记录时的「专注中转页」（扩展内置页）
+│       ├── index.html
+│       ├── main.tsx
+│       └── App.tsx
+├── src/
+│   ├── types/
+│   │   ├── state.ts                  # UserSettings / RuntimeState / SessionLog 类型
+│   │   └── messages.ts               # Background <-> Content <-> Popup 类型化消息协议
+│   ├── constants/
+│   │   └── defaults.ts               # 默认高危域名、信息流路径、隐私直通规则、默认偏好
+│   ├── core/
+│   │   ├── storage.ts                # chrome.storage.local 强类型读写封装
+│   │   ├── privacy.ts                # Layer 1：隐私直通规则匹配器（纯函数）
+│   │   ├── url.ts                    # URL 归一化、高危站/首页/搜索页/信息流识别（纯函数）
+│   │   ├── extractor.ts              # DOM 噪声过滤、首屏 300-500 字与视口可见文本提取
+│   │   ├── llm.ts                    # OpenAI 兼容 API 客户端、Prompt 构造、JSON 容错与 5s 超时
+│   │   ├── markdown.ts               # Obsidian 友好 Markdown 渲染与 .md 文件导出
+│   │   └── session-engine.ts         # 会话状态机、缓存判定、连环跑偏计数与智能回退逻辑
+│   └── components/
+│       ├── IntentCard.tsx            # 意图声明浮卡（含休闲 15/30 分钟出口）
+│       ├── StatusPill.tsx            # 页面常驻极简状态条
+│       ├── SoftNudgeToast.tsx        # 右上角 30s 倒计时软提醒条
+│       ├── FullscreenShield.tsx      # 全屏拦截遮罩（回到正事 / 算正事 / 再看2分钟）
+│       └── WrapUpModal.tsx           # 20 字收尾与正事链接勾选导出弹窗
+└── tests/
+    ├── privacy.test.ts
+    ├── url.test.ts
+    ├── llm.test.ts
+    └── markdown.test.ts
+```
+
+---
+
+## 2. 分阶段实施路线（Step-by-Step）
+
+### Phase 0｜工程脚手架与基础底座（预计 0.5 天）
+
+**目标**：搭好可热更新调试的 WXT + React + TypeScript + Tailwind 扩展工程，打通单元测试与类型协议。
+
+- [ ] **0.1 初始化 WXT 项目**：初始化 TypeScript + React 模板，接入 Tailwind CSS 与 Vitest。
+- [ ] **0.2 配置 `wxt.config.ts`**：
+  - 声明 MV3 权限：`storage`、`tabs`、`webNavigation`、`alarms` 与 `host_permissions`（`http://*/*`, `https://*/*`）。
+  - 注册全局快捷键 `toggle-focus`（默认 `Alt+Shift+L`）。
+  - 注册未列在默认菜单中的内置页面 `focus-home`。
+- [ ] **0.3 建立强类型契约**：
+  - 编写 `src/types/state.ts`（`UserSettings`、`RuntimeState`、`SessionLog`）。
+  - 编写 `src/types/messages.ts`（统一前后台请求/推送消息枚举与 Payload 类型）。
+  - 编写 `src/constants/defaults.ts`（内置高危域名与信息流规则、内置隐私直通域名/路径）。
+- [ ] **0.4 封装本地存储层**：编写 `src/core/storage.ts`，提供默认值合并、原子更新及 `storage.onChanged` 监听工具。
+
+**Phase 0 验收标准（DoD）**：
+- `npm run dev` 启动后，`.output/chrome-mv3` 可成功加载进 Chrome 扩展开发模式，无报错；
+- `npm test` 正常跑通示例单测。
+
+---
+
+### Phase 1｜设置页（BYOK）、状态机与基础交互壳子（预计 1 天）
+
+**目标**：让扩展拥有可用的配置入口、稳定的三态切换（`idle` / `focusing` / `leisure`）和页面内 Shadow DOM 基础 UI。
+
+- [ ] **1.1 实现 Options 设置页（`entrypoints/options`）**：
+  - BYOK 表单：预设服务商下拉（OpenAI / Gemini OpenAI-Compat / DeepSeek / OpenRouter / 自定义）、Base URL、API Key（密码掩码）、Model Name。
+  - **「测试连接」按钮**：发最小 JSON 探针到后台测试接口，展示往返耗时或精准报错原因。
+  - 高危站点列表、隐私直通规则列表、偏好时长（45s 宽限 / 60s 滚动重检 / 30s 软提醒 / 收尾开关）增删与保存。
+- [ ] **1.2 实现 Background 会话状态机（`src/core/session-engine.ts` + `entrypoints/background.ts`）**：
+  - 实现 `startFocus`、`switchIntent`、`finishFocus`、`cancelFocus`、`startLeisure`、`endLeisure`。
+  - 接入 `chrome.alarms` 管理专注倒计时与休闲模式自动过期（绝不使用易失的 `setTimeout`）。
+  - 响应全局快捷键打开意图卡片，并更新扩展图标 Badge（如专注中显示绿点/剩余分钟，休闲态显示浅灰标记）。
+- [ ] **1.3 实现 Popup 面板（`entrypoints/popup`）**：
+  - 按 `idle` / `focusing` / `leisure` 三态渲染对应操作界面；支持高频意图快选、实时倒计时与跳转 Options 页。
+- [ ] **1.4 搭建 Content Script Shadow DOM 容器与基础组件**：
+  - 用 WXT `createShadowRootUi`（`cssInjectionMode: 'ui'`）挂载独立 React 根节点，隔离宿主样式。
+  - 实现 `StatusPill.tsx`（常驻极简状态条，支持展开快捷菜单与收起）。
+  - 实现 `IntentCard.tsx`（`idle` 态访问高危站弹出，包含高频意图、输入框、时长与「纯休闲 15/30 分钟」出口）。
+
+**Phase 1 验收标准（DoD）**：
+- 设置页填入真实 API Key 点「测试连接」可返回毫秒级成功提示；
+- `idle` 态打开 `bilibili.com` 弹出意图卡片，点「纯休闲 15 分钟」后刷新不再打扰；点开启专注后，普通网页出现极简状态条且重启 Service Worker 后状态不丢失。
+
+---
+
+### Phase 2｜三层检测引擎、SPA 监听与信息流适配（预计 1–1.5 天）
+
+**目标**：跑通核心「页面内容 → 三层漏斗 → 精准 JSON 判定」，重点解决误杀、SPA 切换与无限滚动信息流问题。
+
+- [ ] **2.1 Layer 1 隐私直通引擎（`src/core/privacy.ts`）**：
+  - 拦截浏览器内部协议、`localhost`/局域网 IP、默认敏感域名（网银/支付/邮箱/登录授权）及用户自定义规则。
+  - 补齐 `tests/privacy.test.ts` 覆盖边界 URL。
+- [ ] **2.2 Layer 2 URL 归一化与站点分类器（`src/core/url.ts`）**：
+  - 剥离追踪 query（`utm_*`、`spm_id_from`、`vd_source` 等），保留内容核心参数（`?v=`、`?p=`、`?q=`、`?keyword=`）。
+  - 精准识别高危站点的 `homepage`、`search`、`feed`、`content` 四种页面类型。
+  - 实现会话级通过缓存（普通内容页缓存命中跳过；信息流页明确**不走永久通过缓存**）。
+  - 补齐 `tests/url.test.ts`。
+- [ ] **2.3 Content Script 正文抽取与 SPA / 宽限 / 滚动调度（`src/core/extractor.ts` + `entrypoints/content`）**：
+  - **常规提取**：剥离 `script/style/nav/footer/aside`，优先提取主内容区 300–500 字纯文本 + 标题 + URL。
+  - **视口提取**：筛选 `getBoundingClientRect()` 落在当前浏览器视口内的可见文本节点，拼接 300–500 字（用于 X / 小红书 / B 站首页信息流重检）。
+  - **SPA 监听与防抖**：结合后台 `webNavigation.onHistoryStateUpdated` 与前台 URL 轮询/History 钩子，加 700ms 防抖等待 `<title>` 与正文稳定。
+  - **45 秒首页/搜索宽限期**：进入高危首页或搜索页启动 45s 宽限计时；检测到搜索框 `focus`/`input` 自动顺延；跳转进内容页立即取消宽限并检测。
+  - **60 秒信息流周期重检**：停留在信息流页面且标签页可见（`document.visibilityState === 'visible'`）时，累计满 60 秒触发视口文本重新送检。
+- [ ] **2.4 Layer 3 LLM 语义判定客户端（`src/core/llm.ts`）**：
+  - 定义极简 `AiJudgeProvider` 接口（V1 仅实现 `ByokOpenAiProvider`，配合 `api.mode = 'byok'`），零多余代码，为未来扩展托管订阅 Plan 留出干净接入点。
+  - 编写结构化 System Prompt（强化「跨站查资料放行、拿不准输出 `uncertain`」原则）。
+  - 使用 `AbortController` 实现 **5 秒硬超时**；实现容错 JSON 提取器（兼容模型外包 ```json 代码块的情况）。
+  - 任何超时、HTTP 异常或解析失败统一返回 `{ status: 'uncertain', reason: '检测服务暂不可用，已放行', degraded: true }`。
+  - 补齐 `tests/llm.test.ts`（Mock 正常、代码块包裹、超时、500 报错）。
+
+**Phase 2 验收标准（DoD）**：
+- 在 B 站搜教程 → 点进视频 → 同 Tab 点进娱乐推荐视频，Console / 状态条圆点能在 2 秒内准确区分 `on_track` 与 `off_track`；
+- 打开 `localhost`、Gmail、登录页零网络请求；
+- 停留在 `x.com/home` 滚动 60 秒后，观察到视口重检请求发出；
+- 故意填错 API Key 时，网页浏览完全不受阻断且状态条显示灰点提示。
+
+---
+
+### Phase 3｜渐进式拉回与智能回退闭环（预计 1 天）
+
+**目标**：实现从软提醒到全屏遮罩的完整干预体验，以及丝滑的「回到正事」跳转逻辑。
+
+- [ ] **3.1 软提醒条（`src/components/SoftNudgeToast.tsx`）**：
+  - 首次 `off_track` 在页面右上角滑出提醒条，展示 AI 一句话理由、30 秒倒计时条与「回到正事」「这页算正事」快捷按钮。
+  - 页面切走或跳转回 `on_track` 时自动清理倒计时与提醒条。
+- [ ] **3.2 全屏拦截遮罩（`src/components/FullscreenShield.tsx`）**：
+  - 30 秒倒计时归零、连续打开第 2 个不同 `off_track` 页、或「再看 2 分钟」到期时弹出全屏毛玻璃遮罩。
+  - 支持键盘 `Enter` 快速触发「回到正事」。
+- [ ] **3.3 实现三层「智能回退」逻辑（`src/core/session-engine.ts`）**：
+  - 每次判为 `on_track`（非隐私页）时，记录 `tabLastOnTrackUrl[tabId] = url`、`lastOnTrackTabId = tabId`，并将 `{ title, url }` 去重追加至 `onTrackRefs`。
+  - 点击「回到正事」按优先级执行：
+    1. 同 Tab 有上一个 `on_track` URL 且不等于当前 URL → `chrome.tabs.update(tabId, { url: prevUrl })`（保留 Tab 上下文）；
+    2. 跨 Tab 跑偏且 `lastOnTrackTabId` 仍存活 → 激活该 Tab 并关闭当前跑偏 Tab；
+    3. 无任何存活正事记录 → 跳转至内置 `entrypoints/focus-home` 页面。
+- [ ] **3.4 实现「这页算正事」与「再看 2 分钟」**：
+  - 「这页算正事」：写入当前会话 `whitelistUrls`、追加到 `onTrackRefs`、清零 `consecutiveOffTrackCount` 并移除遮罩。
+  - 「再看 2 分钟」：写入 `snoozedTabs[tabId]` 并创建 `chrome.alarms`（2 分钟后触发）；到期时若该 Tab 仍停留在原跑偏页，重新下发全屏遮罩指令。
+- [ ] **3.5 构建内置「专注中转页」（`entrypoints/focus-home`）**：
+  - 极简干净的静态页面，展示当前专注意图、已专注时长与快速返回工作的提示。
+
+**Phase 3 验收标准（DoD）**：
+- 完整跑通 PRD 中的 **T3（同 Tab 跑偏回退）**、**T4（跨 Tab 连环跑偏切回并关页）**；
+- 点击「再看 2 分钟」并模拟 Service Worker 休眠后，2 分钟到点依然准确复弹遮罩；
+- **此时已达到可装进主力浏览器日用的 Alpha 版本**。
+
+---
+
+### Phase 4｜收尾输出与 Obsidian Markdown 导出（预计 0.5 天）
+
+**目标**：补齐「完成任务 → 一句话沉淀 + 正事链接 → 丢进 Obsidian」的闭环体验。
+
+- [ ] **4.1 实现 Markdown 生成与导出模块（`src/core/markdown.ts`）**：
+  - 按 PRD 规范生成干净 Markdown（日期时间、意图、时长、一句话结论、勾选项参考链接）。
+  - 实现一键复制到剪贴板与 `Blob` 触发 `.md` 文件下载（自动清洗文件名非法字符）。
+  - 补齐 `tests/markdown.test.ts`。
+- [ ] **4.2 实现收尾弹窗（`src/components/WrapUpModal.tsx`）**：
+  - 在「完成任务」或专注倒计时归零（且设置开启收尾）时弹出。
+  - 输入 20 字结论 + 勾选/取消本次会话记录的 `on_track` 参考链接；提交后写入 `SessionLog`（保留最近 100 条），展示「一键复制 Markdown」「下载 `.md`」「完成关闭」。
+- [ ] **4.3 Popup 历史记录视图**：
+  - 在 Popup 中新增「最近记录」折叠/切换面板，支持快速回看近期专注记录并随时一键复制 Markdown。
+
+**Phase 4 验收标准（DoD）**：
+- 跑通 **T8**：完成一次含 3 个正事页面的专注会话，勾选其中 2 个链接并写下结论，复制粘贴进 Obsidian 排版整洁无乱码；下载 `.md` 文件名与内容正确。
+
+---
+
+### Phase 5｜实景联调、Prompt 调优与 7 天自用打磨（预计 0.5 天 + 7 天自用）
+
+**目标**：按 PRD 测试矩阵逐项通关，在真实高频网站打磨防误杀与拉回手感。
+
+- [ ] **5.1 完整执行 PRD 第 6.2 节 T1–T8 端到端测试矩阵**。
+- [ ] **5.2 高危站点实测适配微调**：
+  - 实测 **B 站、YouTube、X、小红书、淘宝** 五大站点：确认 SPA 切视频时标题提取不拿到上一页旧标题、侧边推荐栏文字不被误抽进正文。
+  - 实测搜索宽限期在各站点搜索框聚焦时的顺延效果。
+- [ ] **5.3 Prompt 误杀/漏拦校准**：
+  - 收集 10~15 个容易边界模糊的真实页面（如 B 站硬核科普、知乎技术问答、GitHub Discussions、X 技术大佬 thread），微调 Prompt 与正文抽取权重。
+- [ ] **5.4 打包发布本地正式版并开启 7 天 Dogfooding**：
+  - 运行 `npm run build` 生成稳定包，导入主力浏览器连续使用 7 天，记录所有误杀、卡顿或交互摩擦点作为 v1.1 迭代输入。
+
+---
+
+## 3. 关键工程避坑清单（开发前必读）
+
+1. **MV3 Service Worker 休眠陷阱**：
+   - Chrome 会在闲置约 30 秒后杀掉 Background Service Worker。**严禁**用内存变量保存当前专注状态，也**严禁**用 `setTimeout` 管理专注倒计时或「再看 2 分钟」——必须统一读写 `chrome.storage.local` 并使用 `chrome.alarms`。
+2. **Shadow DOM 与 Tailwind CSS 隔离陷阱**：
+   - 使用 Tailwind 时，宿主页的 `html { font-size: 10px }`（部分网站如 B 站或旧版站会改根字号）会导致 Shadow DOM 内的 `rem` 尺寸缩放异常。建议在 Shadow Root 外层或 Tailwind 配置中将核心尺寸显式使用 `px`（或借助 `postcss-rem-to-pixel` 仅对 content UI 转 `px`），确保在所有网站视觉尺寸完全一致。
+3. **BYOK 请求必须走 Background Service Worker**：
+   - 不要在 Content Script 里直接 `fetch` 模型 API（会被宿主页 CSP 或 CORS 拦截）；所有 LLM 请求统一经由 `background.ts` 发出。
+4. **SPA 标题与正文延迟更新**：
+   - B 站与 YouTube 在点击推荐视频时，URL 会先于 `<title>` 和视频标题 DOM 更新 300–600ms。Content Script 检测到 URL 变化后必须防抖等待（并在检测到 `<title>` 仍与上一 URL 相同且未超时时额外等待一次 `MutationObserver`），避免把旧视频的标题配新视频的 URL 发给 AI。
+5. **正文提取避开推荐侧边栏**：
+   - 在 B 站/YouTube 视频页，右侧推荐列表包含大量娱乐标题；提取器应对 `bilibili.com/video/` 优先抓 `h1.video-title` + `.video-desc-container` + 标签，对 `youtube.com/watch` 优先抓 `h1.ytd-watch-metadata` + `#description-inline-expander`，其它网站回退通用正文清洗逻辑，可极大降低误杀率。
