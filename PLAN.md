@@ -87,17 +87,17 @@ lock-in-pls/
 
 **目标**：让扩展拥有可用的配置入口、稳定的三态切换（`idle` / `focusing` / `leisure`）和页面内 Shadow DOM 基础 UI。
 
-- [ ] **1.1 实现 Options 设置页（`entrypoints/options`）**：
+- [x] **1.1 实现 Options 设置页（`entrypoints/options`）**：
   - BYOK 表单：预设服务商下拉（OpenAI / Gemini OpenAI-Compat / DeepSeek / OpenRouter / 自定义）、Base URL、API Key（密码掩码）、Model Name。
   - **「测试连接」按钮**：发最小 JSON 探针到后台测试接口，展示往返耗时或精准报错原因。
   - 高危站点列表、隐私直通规则列表、偏好时长（45s 宽限 / 60s 滚动重检 / 30s 软提醒 / 收尾开关）增删与保存。
-- [ ] **1.2 实现 Background 会话状态机（`src/core/session-engine.ts` + `entrypoints/background.ts`）**：
+- [x] **1.2 实现 Background 会话状态机（`src/core/session-engine.ts` + `entrypoints/background.ts`）**：
   - 实现 `startFocus`、`switchIntent`、`finishFocus`、`cancelFocus`、`startLeisure`、`endLeisure`。
   - 接入 `chrome.alarms` 管理专注倒计时与休闲模式自动过期（绝不使用易失的 `setTimeout`）。
   - 响应全局快捷键打开意图卡片，并更新扩展图标 Badge（如专注中显示绿点/剩余分钟，休闲态显示浅灰标记）。
-- [ ] **1.3 实现 Popup 面板（`entrypoints/popup`）**：
+- [x] **1.3 实现 Popup 面板（`entrypoints/popup`）**：
   - 按 `idle` / `focusing` / `leisure` 三态渲染对应操作界面；支持高频意图快选、实时倒计时与跳转 Options 页。
-- [ ] **1.4 搭建 Content Script Shadow DOM 容器与基础组件**：
+- [x] **1.4 搭建 Content Script Shadow DOM 容器与基础组件**：
   - 用 WXT `createShadowRootUi`（`cssInjectionMode: 'ui'`）挂载独立 React 根节点，隔离宿主样式。
   - 实现 `StatusPill.tsx`（常驻极简状态条，支持展开快捷菜单与收起）。
   - 实现 `IntentCard.tsx`（`idle` 态访问高危站弹出，包含高频意图、输入框、时长与「纯休闲 15/30 分钟」出口）。
