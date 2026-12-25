@@ -20,6 +20,13 @@ export interface HighRiskSiteRule {
   feedPaths: string[];
 }
 
+/** 页面常驻极简状态条停靠角落 */
+export type PillCorner =
+  | 'top-left'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-right';
+
 export interface UserPreferences {
   /** 首页/搜索过渡宽限期时长（秒），默认 45 */
   gracePeriodSec: number;
@@ -31,6 +38,8 @@ export interface UserPreferences {
   snoozeSec: number;
   /** 完成任务时是否弹出收尾输出卡片，默认 true */
   enableWrapUp: boolean;
+  /** 常驻状态条停靠角落，默认 'bottom-right' */
+  pillCorner?: PillCorner;
 }
 
 /** 1. 用户配置 */

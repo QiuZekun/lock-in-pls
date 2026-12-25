@@ -37,6 +37,7 @@ function installPhase3MockChromeEnv() {
   const storageListeners = new Set<StorageChangeListener>();
   const alarms = new Map<string, chrome.alarms.Alarm>();
   const tabs = new Map<number, MockTabRecord>();
+  const tabBackStacks = new Map<number, string[]>();
   const sentTabMessages: Array<{ tabId: number; message: unknown }> = [];
   let focusedWindowId: number | null = null;
 
@@ -175,6 +176,40 @@ function installPhase3MockChromeEnv() {
     ),
     remove: vi.fn(async (tabId: number) => {
       tabs.delete(tabId);
+      tabBackStacks.delete(tabId);
+    }),
+    query: vi.fn(
+      async (queryInfo?: {
+        windowId?: number;
+        currentWindow?: boolean;
+        active?: boolean;
+      }) => {
+        let all = Array.from(tabs.values());
+        if (typeof queryInfo?.windowId === 'number') {
+          all = all.filter((t) => t.windowId === queryInfo.windowId);
+        } else if (queryInfo?.currentWindow) {
+          const targetWin = focusedWindowId ?? all[0]?.windowId;
+          if (targetWin !== undefined) {
+            all = all.filter((t) => t.windowId === targetWin);
+          }
+        }
+        if (typeof queryInfo?.active === 'boolean') {
+          all = all.filter((t) => t.active === queryInfo.active);
+        }
+        return all.map((t) => ({ ...t }));
+      },
+    ),
+    goBack: vi.fn(async (tabId?: number) => {
+      if (tabId === undefined || !tabs.has(tabId)) {
+        throw new Error(`No tab with id: ${String(tabId)}`);
+      }
+      const stack = tabBackStacks.get(tabId);
+      if (!stack || stack.length === 0) {
+        throw new Error('Cannot find a next page in history.');
+      }
+      const prevUrl = stack.pop()!;
+      const current = tabs.get(tabId)!;
+      tabs.set(tabId, { ...current, url: prevUrl });
     }),
     sendMessage: vi.fn(async (tabId: number, message: unknown) => {
       sentTabMessages.push({ tabId, message });
@@ -233,8 +268,17 @@ function installPhase3MockChromeEnv() {
     runtimeApi,
     sentTabMessages,
     getFocusedWindowId: () => focusedWindowId,
-    seedTab: (tabId: number, url: string, windowId = 1, active = false) => {
+    seedTab: (
+      tabId: number,
+      url: string,
+      windowId = 1,
+      active = false,
+      backStack?: string[],
+    ) => {
       tabs.set(tabId, { id: tabId, url, windowId, active });
+      if (backStack !== undefined) {
+        tabBackStacks.set(tabId, [...backStack]);
+      }
     },
   };
 }
@@ -313,13 +357,14 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
       expect(expiredDuplicate.shouldShowShield).toBe(true);
       expect(expiredDuplicate.runtimeState.session?.nudgeCount).toBe(1);
 
-      // User clicks "回到正事" on the shield -> resets off-track count without double-counting nudgeCount
+      // User clicks "回到正事" on the shield (single tab without back history) -> falls back to chrome://newtab without double-counting nudgeCount
       const fallback = await backToWork(
         10,
         { currentUrl: 'https://www.bilibili.com/video/BV1funny' },
         t0 + 38_000,
       );
-      expect(fallback.strategy).toBe('open_focus_home');
+      expect(fallback.strategy).toBe('close_or_newtab');
+      expect(fallback.targetUrl).toBe('chrome://newtab');
       expect(fallback.runtimeState.session?.nudgeCount).toBe(1);
       expect(fallback.runtimeState.session?.consecutiveOffTrackCount).toBe(0);
     });
@@ -477,7 +522,7 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
       expect(res.runtimeState.session?.consecutiveOffTrackCount).toBe(0);
     });
 
-    it('Case B -> Case C degradation: automatically falls back to focus-home.html when previous on_track tab was already closed', async () => {
+    it('Case B -> Case C degradation: degrades cleanly when previous on_track tab was closed (closes off-track tab if other tabs exist in window)', async () => {
       const t0 = 1_700_000_000_000;
       await startFocus('阅读 React 19 发布说明', undefined, t0);
 
@@ -494,11 +539,12 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
         t0 + 5_000,
       );
 
-      // Simulate user closing tab 3 manually without handleTabRemoved firing yet
+      // Simulate user closing tab 3 manually without handleTabRemoved firing yet, while tab 4 (neutral/other tab) remains in window 1
       env.tabs.delete(3);
+      env.seedTab(4, 'https://google.com/', 1, false);
 
-      // User opens new tab 9 and goes off_track
-      env.seedTab(9, 'https://www.jd.com/', 1, true);
+      // User opens brand-new tab 9 (no back history) and goes off_track
+      env.seedTab(9, 'https://www.jd.com/', 1, true, []);
       stubLlmVerdict('off_track', '电商首页闲逛');
       await evaluatePageCheck(
         9,
@@ -517,41 +563,53 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
         t0 + 65_000,
       );
 
-      expect(res.strategy).toBe('open_focus_home');
-      expect(res.targetUrl).toBe(
-        'chrome-extension://test-ext-id/focus-home.html',
-      );
-      expect(env.tabsApi.update).toHaveBeenCalledWith(9, {
-        url: 'chrome-extension://test-ext-id/focus-home.html',
-      });
-      expect(env.tabsApi.remove).not.toHaveBeenCalled();
+      expect(env.tabsApi.goBack).toHaveBeenCalledWith(9);
+      expect(res.strategy).toBe('close_or_newtab');
+      expect(res.targetTabId).toBe(9);
+      expect(res.targetUrl).toBeUndefined();
+      expect(env.tabsApi.remove).toHaveBeenCalledWith(9);
+      expect(env.tabs.has(9)).toBe(false);
+      expect(env.tabs.has(4)).toBe(true);
       // Dead lastOnTrackTabId (3) is cleaned up
       expect(res.runtimeState.session?.lastOnTrackTabId).toBeUndefined();
       expect(res.runtimeState.session?.consecutiveOffTrackCount).toBe(0);
     });
 
-    it('Case C (open_focus_home): navigates to focus-home.html when session has no prior on_track history or feed scrolled off-track on same URL', async () => {
+    it('Case C.1 (history_go_back): prefers chrome.tabs.goBack(currentTabId) when tab has back history (including scrolled feed on same URL)', async () => {
       const t0 = 1_700_000_000_000;
       await startFocus('调研 WebGPU 渲染管线', undefined, t0);
 
-      // Brand-new session directly visits off-track page on tab 4
-      env.seedTab(4, 'https://www.xiaohongshu.com/explore', 1, true);
-      const noHistoryRes = await backToWork(
+      // Tab 4 navigated from Google search to Xiaohongshu explore before any on_track verdict was recorded
+      env.seedTab(
+        4,
+        'https://www.xiaohongshu.com/explore',
+        1,
+        true,
+        ['https://www.google.com/search?q=webgpu+pipeline'],
+      );
+
+      const goBackRes = await backToWork(
         4,
         { currentUrl: 'https://www.xiaohongshu.com/explore' },
         t0 + 50_000,
       );
 
-      expect(noHistoryRes.strategy).toBe('open_focus_home');
-      expect(noHistoryRes.targetUrl).toBe(
-        'chrome-extension://test-ext-id/focus-home.html',
-      );
+      expect(goBackRes.strategy).toBe('history_go_back');
+      expect(goBackRes.targetTabId).toBe(4);
+      expect(env.tabsApi.goBack).toHaveBeenCalledWith(4);
+      expect(env.tabsApi.remove).not.toHaveBeenCalled();
       expect(env.tabs.get(4)?.url).toBe(
-        'chrome-extension://test-ext-id/focus-home.html',
+        'https://www.google.com/search?q=webgpu+pipeline',
       );
 
-      // Same-URL feed edge case: x.com/home passed initially, then scrolled off-track on the exact same normalized URL -> must NOT loop to x.com/home
-      env.seedTab(6, 'https://x.com/home', 1, true);
+      // Same-URL feed edge case: x.com/home passed initially, then scrolled off-track on the exact same normalized URL -> uses goBack instead of looping to x.com/home
+      env.seedTab(
+        6,
+        'https://x.com/home',
+        1,
+        true,
+        ['https://gpuweb.github.io/gpuweb/'],
+      );
       stubLlmVerdict('on_track', '首屏技术推文');
       await evaluatePageCheck(
         6,
@@ -582,10 +640,47 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
         { currentUrl: 'https://x.com/home?utm_source=timeline' },
         t0 + 170_000,
       );
-      expect(feedFallback.strategy).toBe('open_focus_home');
-      expect(env.tabs.get(6)?.url).toBe(
-        'chrome-extension://test-ext-id/focus-home.html',
+      expect(feedFallback.strategy).toBe('history_go_back');
+      expect(env.tabs.get(6)?.url).toBe('https://gpuweb.github.io/gpuweb/');
+    });
+
+    it('Case C.2 (close_or_newtab): closes current tab when >1 tabs exist in window, or navigates to chrome://newtab when it is the last tab in window', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('编写 TypeScript 编译器插件', undefined, t0);
+
+      // Multi-tab window (window 1 has tab 30 and tab 31; tab 31 has no back history)
+      env.seedTab(30, 'chrome://newtab', 1, false, []);
+      env.seedTab(31, 'https://weibo.com/hot', 1, true, []);
+
+      const multiTabRes = await backToWork(
+        31,
+        { currentUrl: 'https://weibo.com/hot' },
+        t0 + 20_000,
       );
+      expect(multiTabRes.strategy).toBe('close_or_newtab');
+      expect(multiTabRes.targetTabId).toBe(31);
+      expect(multiTabRes.targetUrl).toBeUndefined();
+      expect(env.tabsApi.remove).toHaveBeenCalledWith(31);
+      expect(env.tabs.has(31)).toBe(false);
+      expect(env.tabs.has(30)).toBe(true);
+
+      // Single-tab window (window 2 only has tab 40 with no back history -> must NOT close window 2, navigates to chrome://newtab)
+      env.tabsApi.remove.mockClear();
+      env.seedTab(40, 'https://www.douyin.com/', 2, true, []);
+
+      const singleTabRes = await backToWork(
+        40,
+        { currentUrl: 'https://www.douyin.com/' },
+        t0 + 40_000,
+      );
+      expect(singleTabRes.strategy).toBe('close_or_newtab');
+      expect(singleTabRes.targetTabId).toBe(40);
+      expect(singleTabRes.targetUrl).toBe('chrome://newtab');
+      expect(env.tabsApi.remove).not.toHaveBeenCalled();
+      expect(env.tabsApi.update).toHaveBeenCalledWith(40, {
+        url: 'chrome://newtab',
+      });
+      expect(env.tabs.get(40)?.url).toBe('chrome://newtab');
     });
   });
 

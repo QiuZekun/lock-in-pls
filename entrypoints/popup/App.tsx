@@ -34,6 +34,8 @@ import {
   mergeIntentSuggestions,
 } from '../../src/utils/time';
 
+const API_GUIDE_DISMISSED_KEY = 'lock-in-pls:api-guide-dismissed';
+
 const DURATION_OPTIONS: ReadonlyArray<{
   label: string;
   value: number | undefined;
@@ -44,6 +46,26 @@ const DURATION_OPTIONS: ReadonlyArray<{
   { label: '60 分钟', value: 60 },
 ];
 
+function readApiGuideDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(API_GUIDE_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeApiGuideDismissed(dismissed: boolean): void {
+  try {
+    if (dismissed) {
+      window.localStorage.setItem(API_GUIDE_DISMISSED_KEY, '1');
+    } else {
+      window.localStorage.removeItem(API_GUIDE_DISMISSED_KEY);
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments
+  }
+}
+
 export function App() {
   const [loaded, setLoaded] = useState(false);
   const [runtimeState, setRuntimeState] = useState<RuntimeState>(
@@ -52,6 +74,9 @@ export function App() {
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_USER_SETTINGS);
   const [sessionLogs, setSessionLogs] = useState<SessionLog[]>([]);
   const [now, setNow] = useState(() => Date.now());
+  const [apiGuideDismissed, setApiGuideDismissed] = useState(
+    readApiGuideDismissed,
+  );
 
   // 视图切换：主控面板 vs 最近记录 vs Popup 内嵌收尾
   const [showHistory, setShowHistory] = useState(false);
@@ -84,6 +109,10 @@ export function App() {
     if (stateRes.ok) {
       setRuntimeState(stateRes.data.runtimeState);
       setSettings(stateRes.data.settings);
+      if (stateRes.data.settings.api.apiKey.trim()) {
+        writeApiGuideDismissed(false);
+        setApiGuideDismissed(false);
+      }
     }
     if (logsRes.ok) {
       setSessionLogs(logsRes.data.logs);
@@ -100,6 +129,10 @@ export function App() {
     });
     const unsubSettings = onUserSettingsChanged((next) => {
       setSettings(next);
+      if (next.api.apiKey.trim()) {
+        writeApiGuideDismissed(false);
+        setApiGuideDismissed(false);
+      }
     });
     const unsubLogs = onSessionLogsChanged((next) => {
       setSessionLogs(next);
@@ -180,6 +213,11 @@ export function App() {
     if (chrome.runtime?.openOptionsPage) {
       void chrome.runtime.openOptionsPage();
     }
+  };
+
+  const handleDismissApiGuide = () => {
+    writeApiGuideDismissed(true);
+    setApiGuideDismissed(true);
   };
 
   const handleStartFocus = async () => {
@@ -382,12 +420,19 @@ export function App() {
     }));
   };
 
+  const modeBadgeClass =
+    runtimeState.mode === 'focusing'
+      ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-300'
+      : runtimeState.mode === 'leisure'
+        ? 'border-white/10 bg-slate-800/80 text-slate-300'
+        : 'border-white/10 bg-slate-900 text-slate-400';
+
   const modeDotClass =
     runtimeState.mode === 'focusing'
       ? 'bg-emerald-400'
       : runtimeState.mode === 'leisure'
         ? 'bg-slate-400'
-        : 'bg-slate-600';
+        : 'bg-slate-500';
 
   const modeLabel =
     runtimeState.mode === 'focusing'
@@ -396,25 +441,41 @@ export function App() {
         ? '纯休闲'
         : '空闲';
 
+  const showApiKeyGuide =
+    loaded &&
+    !settings.api.apiKey.trim() &&
+    !apiGuideDismissed &&
+    wrapUpSession === null;
+
   return (
     <main className="w-[360px] bg-slate-950 p-4 text-slate-100 select-none">
       {/* 顶部栏 */}
-      <header className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+      <header className="flex items-center justify-between border-b border-white/10 pb-3">
         <div className="flex items-center gap-2">
-          <span
-            className={`inline-block h-2.5 w-2.5 rounded-full ${modeDotClass}`}
+          <img
+            src="/icon/32.png"
+            alt=""
+            width={20}
+            height={20}
+            className="h-5 w-5 shrink-0 rounded-[5px]"
           />
-          <span className="text-base font-semibold tracking-tight text-slate-50">
+          <span className="text-sm font-semibold tracking-tight text-slate-50">
             lock-in-pls
           </span>
-          <span className="text-sm text-slate-400">· {modeLabel}</span>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${modeBadgeClass}`}
+          >
+            <span className={`inline-block h-1.5 w-1.5 rounded-full ${modeDotClass}`} />
+            {modeLabel}
+          </span>
         </div>
+
         <div className="flex items-center gap-1">
           {wrapUpSession === null && (
             <button
               type="button"
               onClick={() => setShowHistory((prev) => !prev)}
-              className={`cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors duration-150 ${
+              className={`cursor-pointer rounded-lg px-2 py-1 text-xs font-medium transition-colors duration-150 ${
                 showHistory
                   ? 'bg-emerald-500/15 text-emerald-300'
                   : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
@@ -428,15 +489,55 @@ export function App() {
           <button
             type="button"
             onClick={openOptions}
-            className="cursor-pointer rounded-md px-2 py-1 text-xs font-medium text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
+            className="cursor-pointer rounded-lg px-2 py-1 text-xs font-medium text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
           >
             设置
           </button>
         </div>
       </header>
 
+      {/* 未配置 API Key 柔和一次性引导条 */}
+      {showApiKeyGuide && (
+        <div className="mt-3 flex items-center justify-between gap-1.5 rounded-xl border border-amber-400/25 bg-amber-500/10 py-2 pr-1.5 pl-3">
+          <button
+            type="button"
+            onClick={() => {
+              handleDismissApiGuide();
+              openOptions();
+            }}
+            className="flex-1 cursor-pointer text-left text-xs leading-snug text-amber-200/95 transition-colors duration-150 hover:text-amber-100"
+          >
+            尚未配置 AI 接口，目前仅放行不检测 ·{' '}
+            <span className="font-semibold text-amber-300 underline decoration-amber-400/50 underline-offset-2">
+              去配置 →
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={handleDismissApiGuide}
+            aria-label="关闭提示"
+            title="不再提示"
+            className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-amber-300/70 transition-colors duration-150 hover:bg-amber-500/15 hover:text-amber-200"
+          >
+            <svg
+              viewBox="0 0 16 16"
+              fill="none"
+              className="h-3.5 w-3.5"
+              aria-hidden="true"
+            >
+              <path
+                d="M4.5 4.5l7 7M11.5 4.5l-7 7"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+      )}
+
       {errorMsg && (
-        <p className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+        <p className="mt-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
           {errorMsg}
         </p>
       )}
@@ -470,19 +571,19 @@ export function App() {
             <button
               type="button"
               onClick={() => setShowHistory(false)}
-              className="cursor-pointer rounded-md px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
+              className="cursor-pointer rounded-lg px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
             >
               ← 返回
             </button>
           </div>
 
           {sessionLogs.length === 0 ? (
-            <div className="rounded-xl border border-slate-800/90 bg-slate-900/50 px-4 py-8 text-center">
+            <div className="rounded-2xl border border-white/10 bg-slate-900/50 px-4 py-8 text-center">
               <p className="text-sm font-medium text-slate-300">
-                暂无历史收尾记录
+                还没有收尾笔记
               </p>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
-                完成专注任务并保存小结后，历史笔记会显示在这里，随时可一键复制 Markdown 或下载 .md 文件。
+                完成一次专注并保存小结后，历史记录会保存在这里，随时可复制 Markdown 或下载 .md 文件。
               </p>
             </div>
           ) : (
@@ -495,13 +596,13 @@ export function App() {
                 return (
                   <li
                     key={log.id}
-                    className="rounded-xl border border-slate-800/90 bg-slate-900/55 p-3"
+                    className="rounded-2xl border border-white/10 bg-slate-900/55 p-3"
                   >
                     <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
                       <span className="tabular-nums">
                         {formatLocalDateTime(log.endedAt)}
                       </span>
-                      <span className="rounded-full border border-slate-800 bg-slate-900 px-2 py-0.5 text-xs text-emerald-300 tabular-nums">
+                      <span className="rounded-full border border-white/10 bg-slate-900 px-2 py-0.5 text-xs text-emerald-300 tabular-nums">
                         {log.durationMin} 分钟
                       </span>
                     </div>
@@ -516,17 +617,17 @@ export function App() {
                       </p>
                     ) : (
                       <p className="mt-1 text-xs text-slate-500 italic">
-                        未填写文字结论
+                        未填写文字小结
                       </p>
                     )}
 
                     {/* 操作按钮栏 */}
-                    <div className="mt-2.5 flex items-center justify-between gap-1.5 border-t border-slate-800/80 pt-2">
+                    <div className="mt-2.5 flex items-center justify-between gap-1.5 border-t border-white/10 pt-2">
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
                           onClick={() => void handleCopyLogMarkdown(log)}
-                          className={`cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors duration-150 ${
+                          className={`cursor-pointer rounded-lg px-2 py-1 text-xs font-medium transition-colors duration-150 ${
                             isCopied
                               ? 'bg-emerald-500/20 text-emerald-300'
                               : 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
@@ -537,7 +638,7 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => handleDownloadLogMarkdown(log)}
-                          className="cursor-pointer rounded-md border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-300 transition-colors duration-150 hover:border-slate-700 hover:bg-slate-800 hover:text-slate-100"
+                          className="cursor-pointer rounded-lg border border-white/10 bg-slate-900 px-2 py-1 text-xs text-slate-300 transition-colors duration-150 hover:border-white/20 hover:bg-slate-800 hover:text-slate-100"
                         >
                           下载 .md
                         </button>
@@ -547,7 +648,7 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => toggleExpandLogRefs(log.id)}
-                          className="cursor-pointer rounded-md px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-800 hover:text-slate-200"
+                          className="cursor-pointer rounded-lg px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-800 hover:text-slate-200"
                         >
                           {isExpanded
                             ? '收起链接'
@@ -562,7 +663,7 @@ export function App() {
 
                     {/* 展开参考链接列表 */}
                     {isExpanded && log.refs.length > 0 && (
-                      <ul className="mt-2 space-y-1 rounded-lg border border-slate-800/80 bg-slate-950/70 p-2">
+                      <ul className="mt-2 space-y-1 rounded-xl border border-white/10 bg-slate-950/70 p-2">
                         {log.refs.map((ref, idx) => (
                           <li key={`${ref.url}-${idx}`}>
                             <a
@@ -570,7 +671,7 @@ export function App() {
                               target="_blank"
                               rel="noreferrer"
                               title={ref.url}
-                              className="block rounded px-1.5 py-1 transition-colors duration-150 hover:bg-slate-900"
+                              className="block rounded-lg px-1.5 py-1 transition-colors duration-150 hover:bg-slate-900"
                             >
                               <span className="block truncate text-xs font-medium text-emerald-300">
                                 {ref.title || ref.url}
@@ -594,7 +695,7 @@ export function App() {
         <section className="mt-4 space-y-4">
           <div>
             <div className="flex items-baseline justify-between gap-3">
-              <span className="text-sm text-slate-400">
+              <span className="text-xs font-medium text-slate-400">
                 {runtimeState.session.endAt !== undefined
                   ? '剩余专注时间'
                   : '已专注时长'}
@@ -632,14 +733,14 @@ export function App() {
                       setEditingIntent(false);
                     }
                   }}
-                  placeholder="输入新专注意图..."
-                  className="w-full appearance-none rounded-lg border border-emerald-500/70 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+                  placeholder="输入接下来准备推进的正事..."
+                  className="w-full appearance-none rounded-xl border border-emerald-500/70 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
                 />
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"
                     onClick={() => setEditingIntent(false)}
-                    className="cursor-pointer rounded-md px-3 py-1.5 text-sm text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
+                    className="cursor-pointer rounded-lg px-3 py-1.5 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
                   >
                     取消
                   </button>
@@ -647,16 +748,16 @@ export function App() {
                     type="button"
                     onClick={() => void handleSwitchIntent()}
                     disabled={!draftIntent.trim() || busy}
-                    className="cursor-pointer rounded-md bg-emerald-500 px-3 py-1.5 text-sm font-medium text-slate-950 transition-colors duration-150 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="cursor-pointer rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors duration-150 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     确认切换
                   </button>
                 </div>
               </div>
             ) : (
-              <div className="mt-3 rounded-xl border border-slate-800/90 bg-slate-900/60 px-3.5 py-3">
-                <p className="text-sm text-slate-400">当前意图</p>
-                <p className="mt-1 text-base font-medium break-words text-slate-50 select-text">
+              <div className="mt-3 rounded-2xl border border-white/10 bg-slate-900/60 px-3.5 py-3">
+                <p className="text-xs font-medium text-slate-400">当前意图</p>
+                <p className="mt-1 text-base leading-snug font-medium break-words text-slate-50 select-text">
                   {runtimeState.session.intent}
                 </p>
               </div>
@@ -664,15 +765,15 @@ export function App() {
           </div>
 
           {/* 放行与拉回统计 */}
-          <div className="grid grid-cols-2 divide-x divide-slate-800 rounded-xl border border-slate-800/90 bg-slate-900/40 py-2.5">
+          <div className="grid grid-cols-2 divide-x divide-white/10 rounded-2xl border border-white/10 bg-slate-900/45 py-2.5">
             <div className="px-3.5">
-              <p className="text-sm text-slate-400">本次放行</p>
+              <p className="text-xs text-slate-400">本次放行</p>
               <p className="mt-0.5 text-lg font-semibold text-slate-100 tabular-nums">
                 {countAllowedPages(runtimeState.session)}
               </p>
             </div>
             <div className="px-3.5">
-              <p className="text-sm text-slate-400">拉回次数</p>
+              <p className="text-xs text-slate-400">拉回次数</p>
               <p className="mt-0.5 text-lg font-semibold text-slate-100 tabular-nums">
                 {runtimeState.session.nudgeCount}
               </p>
@@ -685,7 +786,7 @@ export function App() {
               type="button"
               onClick={() => void handleCompleteFocus()}
               disabled={busy}
-              className="w-full cursor-pointer rounded-lg bg-emerald-500 py-2.5 text-sm font-semibold text-slate-950 transition-colors duration-150 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+              className="w-full cursor-pointer rounded-xl bg-emerald-500 py-2.5 text-sm font-semibold text-slate-950 transition-colors duration-150 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
             >
               完成任务
             </button>
@@ -697,7 +798,7 @@ export function App() {
                   setEditingIntent(true);
                 }}
                 disabled={busy}
-                className="cursor-pointer rounded-lg border border-slate-800 bg-slate-900 py-2 text-sm font-medium text-slate-200 transition-colors duration-150 hover:border-slate-700 hover:bg-slate-800 disabled:opacity-60"
+                className="cursor-pointer rounded-xl border border-white/10 bg-slate-900 py-2 text-sm font-medium text-slate-200 transition-colors duration-150 hover:border-white/20 hover:bg-slate-800 disabled:opacity-60"
               >
                 切换意图
               </button>
@@ -705,7 +806,7 @@ export function App() {
                 type="button"
                 onClick={() => void handleCancelFocus()}
                 disabled={busy}
-                className="cursor-pointer rounded-lg border border-slate-800 bg-slate-900 py-2 text-sm font-medium text-slate-400 transition-colors duration-150 hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-60"
+                className="cursor-pointer rounded-xl border border-white/10 bg-slate-900 py-2 text-sm font-medium text-slate-400 transition-colors duration-150 hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-60"
               >
                 结束专注
               </button>
@@ -715,13 +816,13 @@ export function App() {
       ) : runtimeState.mode === 'leisure' ? (
         /* ======================== LEISURE 态 ======================== */
         <section className="mt-4 space-y-4">
-          <div className="rounded-xl border border-slate-800/90 bg-slate-900/50 px-4 py-5 text-center">
-            <p className="text-sm text-slate-400">剩余纯休闲时间</p>
+          <div className="rounded-2xl border border-white/10 bg-slate-900/50 px-4 py-5 text-center">
+            <p className="text-xs font-medium text-slate-400">剩余纯休闲时间</p>
             <p className="mt-1.5 text-3xl font-semibold tracking-tight text-slate-100 tabular-nums">
               {formatRemainingMs((runtimeState.leisureEndAt ?? now) - now)}
             </p>
-            <p className="mt-2 text-sm text-slate-400">
-              休闲期间访问高危站点不会弹窗或触发检测。
+            <p className="mt-2 text-xs leading-relaxed text-slate-400">
+              休息期间打开娱乐或社交站点不会打扰你，到点自动恢复空闲。
             </p>
           </div>
 
@@ -730,15 +831,15 @@ export function App() {
               type="button"
               onClick={() => void handleEndLeisure(false)}
               disabled={busy}
-              className="w-full cursor-pointer rounded-lg bg-emerald-500 py-2.5 text-sm font-semibold text-slate-950 transition-colors duration-150 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+              className="w-full cursor-pointer rounded-xl bg-emerald-500 py-2.5 text-sm font-semibold text-slate-950 transition-colors duration-150 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
             >
-              提前结束休闲
+              结束休闲并开启专注
             </button>
             <button
               type="button"
               onClick={() => void handleEndLeisure(true)}
               disabled={busy}
-              className="w-full cursor-pointer rounded-lg border border-slate-800 bg-slate-900 py-2 text-sm font-medium text-slate-300 transition-colors duration-150 hover:border-slate-700 hover:bg-slate-800 disabled:opacity-60"
+              className="w-full cursor-pointer rounded-xl border border-white/10 bg-slate-900 py-2 text-sm font-medium text-slate-300 transition-colors duration-150 hover:border-white/20 hover:bg-slate-800 disabled:opacity-60"
             >
               返回空闲
             </button>
@@ -778,7 +879,7 @@ export function App() {
                 }
               }}
               placeholder="例如：查电路仿真报错 / 看 React 文档"
-              className="mt-1.5 w-full appearance-none rounded-lg border border-slate-800 bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 transition-colors duration-150 focus:border-emerald-500 focus:outline-none"
+              className="mt-1.5 w-full appearance-none rounded-xl border border-white/12 bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 transition-colors duration-150 focus:border-emerald-500 focus:outline-none"
             />
           </div>
 
@@ -795,10 +896,10 @@ export function App() {
                       setIntentInput(tag);
                       idleInputRef.current?.focus();
                     }}
-                    className={`cursor-pointer rounded-md border px-2.5 py-1 text-sm transition-colors duration-150 ${
+                    className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors duration-150 ${
                       selected
                         ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
-                        : 'border-slate-800 bg-slate-900/80 text-slate-300 hover:border-slate-700 hover:text-slate-100'
+                        : 'border-white/10 bg-slate-900/80 text-slate-300 hover:border-white/20 hover:text-slate-100'
                     }`}
                   >
                     {tag}
@@ -810,11 +911,13 @@ export function App() {
 
           {/* 倒计时分段切换 */}
           <div>
-            <span className="block text-sm text-slate-400">专注时长</span>
+            <span className="block text-xs font-medium text-slate-400">
+              专注时长
+            </span>
             <div
               role="radiogroup"
               aria-label="专注时长"
-              className="mt-1.5 grid grid-cols-4 rounded-lg border border-slate-800 bg-slate-900 p-0.5"
+              className="mt-1.5 grid grid-cols-4 rounded-xl border border-white/10 bg-slate-900 p-0.5"
             >
               {DURATION_OPTIONS.map((opt) => {
                 const active = durationMin === opt.value;
@@ -825,7 +928,7 @@ export function App() {
                     role="radio"
                     aria-checked={active}
                     onClick={() => setDurationMin(opt.value)}
-                    className={`cursor-pointer rounded-md py-1.5 text-sm font-medium transition-colors duration-150 ${
+                    className={`cursor-pointer rounded-lg py-1.5 text-xs font-medium transition-colors duration-150 ${
                       active
                         ? 'bg-slate-800 text-emerald-300'
                         : 'text-slate-400 hover:text-slate-200'
@@ -843,19 +946,19 @@ export function App() {
             type="button"
             onClick={() => void handleStartFocus()}
             disabled={!intentInput.trim() || busy}
-            className="w-full cursor-pointer rounded-lg bg-emerald-500 py-2.5 text-sm font-semibold text-slate-950 transition-colors duration-150 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
+            className="w-full cursor-pointer rounded-xl bg-emerald-500 py-2.5 text-sm font-semibold text-slate-950 transition-colors duration-150 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
           >
-            {busy ? '开启中...' : '开始专注'}
+            {busy ? '正在开启...' : '开始专注'}
           </button>
 
           {/* 底部纯休闲快捷入口 & 最近记录快捷入口 */}
-          <footer className="flex items-center justify-between border-t border-slate-800/80 pt-3">
+          <footer className="flex items-center justify-between border-t border-white/10 pt-3">
             <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => void handleStartLeisure(15)}
                 disabled={busy}
-                className="cursor-pointer rounded-md px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
+                className="cursor-pointer rounded-lg px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
               >
                 纯休闲 15 分钟
               </button>
@@ -863,7 +966,7 @@ export function App() {
                 type="button"
                 onClick={() => void handleStartLeisure(30)}
                 disabled={busy}
-                className="cursor-pointer rounded-md px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
+                className="cursor-pointer rounded-lg px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
               >
                 纯休闲 30 分钟
               </button>
@@ -871,7 +974,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setShowHistory(true)}
-              className="cursor-pointer rounded-md px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-emerald-300"
+              className="cursor-pointer rounded-lg px-2 py-1 text-xs text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-emerald-300"
             >
               最近记录
             </button>

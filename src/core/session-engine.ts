@@ -1092,7 +1092,9 @@ export interface BackToWorkResult {
  * 三级「智能回退」（严格遵循 PRD 3.3 情形 A / B / C 优先级）：
  * - 情形 A（同 Tab 跑偏）：当前 Tab 存在上一正事 URL 且归一化后不等于当前跑偏页 -> 同 Tab 退回上一正事 URL；
  * - 情形 B（跨 Tab 跑偏）：存在其他存活的最近正事 Tab -> 激活该正事 Tab 并聚焦窗口，同时关闭当前跑偏 Tab；若原正事 Tab 已关则自动降级进入情形 C；
- * - 情形 C（尚无存活正事记录）：将当前跑偏 Tab 导航至内置 focus-home.html。
+ * - 情形 C（尚无存活正事记录）：
+ *   1. 优先执行 chrome.tabs.goBack(currentTabId) 回退一级（history_go_back）；
+ *   2. 若当前 Tab 退无可退（无后退历史），检查当前窗口标签页数：多于 1 个则关闭当前跑偏 Tab，仅剩最后 1 个则导航至 chrome://newtab（close_or_newtab）。
  */
 export async function backToWork(
   currentTabId: number | undefined,
@@ -1101,6 +1103,7 @@ export async function backToWork(
 ): Promise<BackToWorkResult> {
   const { runtimeState: current } = await reconcileExpiredState(now);
 
+  let currentTabSnapshot: chrome.tabs.Tab | undefined;
   let effectiveCurrentUrl = payload?.currentUrl?.trim() ?? '';
   if (
     !effectiveCurrentUrl &&
@@ -1109,8 +1112,8 @@ export async function backToWork(
     chrome.tabs?.get
   ) {
     try {
-      const currentTab = await chrome.tabs.get(currentTabId);
-      effectiveCurrentUrl = currentTab?.url?.trim() ?? '';
+      currentTabSnapshot = await chrome.tabs.get(currentTabId);
+      effectiveCurrentUrl = currentTabSnapshot?.url?.trim() ?? '';
     } catch {
       // Ignore tab lookup failure
     }
@@ -1278,20 +1281,91 @@ export async function backToWork(
     }
   }
 
-  // 3. 情形 C：尚无任何存活正事记录（或原正事 Tab 已关闭降级）-> 导航至内置专注中转页
-  const focusHomeUrl =
-    typeof chrome !== 'undefined' && typeof chrome.runtime?.getURL === 'function'
-      ? chrome.runtime.getURL('focus-home.html')
-      : 'chrome-extension://lock-in-pls/focus-home.html';
+  // 3. 情形 C：尚无任何存活正事记录（或原正事 Tab 已关闭降级）
+  // 3.1 优先尝试原标签页后退一级（回到跑偏前的上一页面）
+  if (
+    currentTabId !== undefined &&
+    typeof chrome !== 'undefined' &&
+    typeof chrome.tabs?.goBack === 'function'
+  ) {
+    try {
+      await chrome.tabs.goBack(currentTabId);
+      const runtimeState = await resetOffTrackAfterFallback(
+        deadOnTrackTabId !== undefined ? { deadOnTrackTabId } : undefined,
+      );
+      return {
+        strategy: 'history_go_back',
+        targetTabId: currentTabId,
+        runtimeState,
+      };
+    } catch {
+      // 当前 Tab 无后退历史（例如新开标签页直达跑偏页），降级走关页或新标签页兜底
+    }
+  }
 
+  // 3.2 退无可退：若当前窗口存在多个 Tab 则直接关闭跑偏 Tab（不误关整个窗口）；仅剩最后 1 个 Tab 则回退至 chrome://newtab
+  if (currentTabId !== undefined && typeof chrome !== 'undefined') {
+    if (!currentTabSnapshot && typeof chrome.tabs?.get === 'function') {
+      try {
+        currentTabSnapshot = await chrome.tabs.get(currentTabId);
+      } catch {
+        // Ignore lookup error
+      }
+    }
+
+    let tabsInWindowCount = 0;
+    if (typeof chrome.tabs?.query === 'function') {
+      try {
+        const winId = currentTabSnapshot?.windowId;
+        const queried =
+          typeof winId === 'number'
+            ? await chrome.tabs.query({ windowId: winId })
+            : await chrome.tabs.query({ currentWindow: true });
+        tabsInWindowCount =
+          typeof winId === 'number'
+            ? queried.filter(
+                (tab) => tab.windowId === undefined || tab.windowId === winId,
+              ).length
+            : queried.length;
+      } catch {
+        tabsInWindowCount = 0;
+      }
+    }
+
+    if (tabsInWindowCount > 1 && typeof chrome.tabs?.remove === 'function') {
+      if (chrome.alarms?.clear) {
+        try {
+          await chrome.alarms.clear(buildSnoozeAlarmName(currentTabId));
+        } catch {
+          // Ignore alarm clear error
+        }
+      }
+      try {
+        await chrome.tabs.remove(currentTabId);
+        const runtimeState = await resetOffTrackAfterFallback({
+          closedOffTrackTabId: currentTabId,
+          ...(deadOnTrackTabId !== undefined ? { deadOnTrackTabId } : {}),
+        });
+        return {
+          strategy: 'close_or_newtab',
+          targetTabId: currentTabId,
+          runtimeState,
+        };
+      } catch {
+        // 若关闭失败则继续回退至 chrome://newtab
+      }
+    }
+  }
+
+  const newTabUrl = 'chrome://newtab';
   if (
     currentTabId !== undefined &&
     typeof chrome !== 'undefined' &&
     chrome.tabs?.update
   ) {
-    await chrome.tabs.update(currentTabId, { url: focusHomeUrl });
+    await chrome.tabs.update(currentTabId, { url: newTabUrl });
   } else if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
-    await chrome.tabs.create({ url: focusHomeUrl });
+    await chrome.tabs.create({ url: newTabUrl });
   }
 
   const runtimeState = await resetOffTrackAfterFallback(
@@ -1299,8 +1373,8 @@ export async function backToWork(
   );
 
   return {
-    strategy: 'open_focus_home',
-    targetUrl: focusHomeUrl,
+    strategy: 'close_or_newtab',
+    targetUrl: newTabUrl,
     ...(currentTabId !== undefined ? { targetTabId: currentTabId } : {}),
     runtimeState,
   };

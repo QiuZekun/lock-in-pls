@@ -145,6 +145,7 @@ describe('chrome.storage.local typed storage wrapper', () => {
         softNudgeSec: 30,
         snoozeSec: 120,
         enableWrapUp: true,
+        pillCorner: 'bottom-right',
       });
       expect(settings.highRiskDomains.map((r) => r.domain)).toEqual([
         'bilibili.com',
@@ -235,6 +236,48 @@ describe('chrome.storage.local typed storage wrapper', () => {
 
       const settings = await getUserSettings();
       expect(settings).toEqual(DEFAULT_USER_SETTINGS);
+    });
+
+    it('persists valid pillCorner values and safely falls back to bottom-right on missing or invalid values', async () => {
+      // Legacy stored settings without pillCorner field -> defaults to 'bottom-right'
+      mockStorage.setRaw(STORAGE_KEYS.USER_SETTINGS, {
+        preferences: {
+          gracePeriodSec: 45,
+        },
+      });
+      expect((await getUserSettings()).preferences.pillCorner).toBe(
+        'bottom-right',
+      );
+
+      // Persist each valid corner and preserve across sibling preference updates
+      for (const corner of [
+        'top-left',
+        'top-right',
+        'bottom-left',
+        'bottom-right',
+      ] as const) {
+        const updated = await updateUserSettings({
+          preferences: { pillCorner: corner },
+        });
+        expect(updated.preferences.pillCorner).toBe(corner);
+        expect((await getUserSettings()).preferences.pillCorner).toBe(corner);
+      }
+
+      await updateUserSettings({ preferences: { pillCorner: 'top-left' } });
+      const afterSiblingPatch = await updateUserSettings({
+        preferences: { softNudgeSec: 25 },
+      });
+      expect(afterSiblingPatch.preferences.pillCorner).toBe('top-left');
+
+      // Corrupted pillCorner in raw storage falls back to 'bottom-right'
+      mockStorage.setRaw(STORAGE_KEYS.USER_SETTINGS, {
+        preferences: {
+          pillCorner: 'center-floating-invalid',
+        },
+      });
+      expect((await getUserSettings()).preferences.pillCorner).toBe(
+        'bottom-right',
+      );
     });
 
     it('serializes concurrent updateUserSettings calls without lost updates', async () => {

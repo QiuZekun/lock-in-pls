@@ -23,7 +23,7 @@ export interface WrapUpSaveInput {
 
 export interface WrapUpModalProps {
   session: SessionState;
-  /** modal: 页面 Shadow DOM / Focus Home 居中浮层；embedded: Popup 内嵌紧凑面板 */
+  /** modal: 页面 Shadow DOM 居中浮层；embedded: Popup 内嵌紧凑面板 */
   variant?: 'modal' | 'embedded';
   onSave: (input: WrapUpSaveInput) => Promise<SessionLog>;
   onSkip: (sessionSnapshot: SessionState) => Promise<void>;
@@ -297,7 +297,7 @@ export function WrapUpModal({
       className={
         isEmbedded
           ? 'mt-3 space-y-3.5 text-slate-100'
-          : 'w-full max-w-[468px] rounded-2xl border border-slate-800 bg-slate-950/96 p-5 text-slate-100 shadow-2xl backdrop-blur-xl'
+          : 'lip-surface-card lip-modal-in w-full max-w-[468px] rounded-2xl p-5 text-slate-100'
       }
     >
       {phase === 'edit' ? (
@@ -376,7 +376,7 @@ export function WrapUpModal({
                 }
               }}
               placeholder="可留空；例如：补 GND 参考点后仿真收敛正常"
-              className="w-full appearance-none rounded-xl border border-slate-700/90 bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 transition-colors duration-150 focus:border-emerald-500 focus:outline-none"
+              className="w-full appearance-none rounded-xl border border-white/12 bg-slate-900/95 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 transition-colors duration-150 focus:border-emerald-500 focus:outline-none"
             />
           </div>
 
@@ -414,12 +414,12 @@ export function WrapUpModal({
             </div>
 
             {refs.length === 0 ? (
-              <div className="rounded-xl border border-slate-800/90 bg-slate-900/50 px-3.5 py-3 text-xs leading-relaxed text-slate-400">
+              <div className="rounded-xl border border-white/10 bg-slate-900/55 px-3.5 py-3 text-xs leading-relaxed text-slate-400">
                 本次专注暂无记录到的正事网页链接，可直接保存文字小结。
               </div>
             ) : (
               <ul
-                className={`space-y-1.5 overflow-y-auto rounded-xl border border-slate-800/90 bg-slate-900/50 p-2 ${
+                className={`space-y-1.5 overflow-y-auto rounded-xl border border-white/10 bg-slate-900/55 p-2 ${
                   isEmbedded ? 'max-h-36' : 'max-h-44'
                 }`}
               >
@@ -466,7 +466,7 @@ export function WrapUpModal({
               type="button"
               onClick={() => void handleSkip()}
               disabled={busyAction !== null}
-              className="w-full cursor-pointer rounded-xl border border-slate-800 bg-slate-900/90 py-2 text-xs font-medium text-slate-400 transition-colors duration-150 hover:border-slate-700 hover:bg-slate-800 hover:text-slate-200 disabled:cursor-not-allowed disabled:opacity-50"
+              className="w-full cursor-pointer rounded-xl border border-white/10 bg-slate-900/90 py-2 text-xs font-medium text-slate-400 transition-colors duration-150 hover:border-white/20 hover:bg-slate-800 hover:text-slate-200 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {busyAction === 'skip' ? '正在结束...' : '跳过直接结束'}
             </button>
@@ -496,7 +496,7 @@ export function WrapUpModal({
           {/* Markdown 预览框 */}
           <div className={isEmbedded ? '' : 'mt-3.5'}>
             <pre
-              className={`overflow-y-auto rounded-xl border border-slate-800/95 bg-slate-900/80 p-3 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap text-slate-200 select-text ${
+              className={`overflow-y-auto rounded-xl border border-white/10 bg-slate-900/80 p-3 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap text-slate-200 select-text ${
                 isEmbedded ? 'max-h-44' : 'max-h-56'
               }`}
             >
@@ -526,7 +526,7 @@ export function WrapUpModal({
                 className={`cursor-pointer rounded-xl border px-3 py-2.5 text-xs font-medium transition-colors duration-150 ${
                   downloaded
                     ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
-                    : 'border-slate-700 bg-slate-900 text-slate-100 hover:border-slate-600 hover:bg-slate-800'
+                    : 'border-white/12 bg-slate-900 text-slate-100 hover:border-white/20 hover:bg-slate-800'
                 }`}
               >
                 {downloaded ? '已触发下载 ✓' : '下载 .md 文件'}
@@ -537,7 +537,7 @@ export function WrapUpModal({
               ref={closeBtnRef}
               type="button"
               onClick={onClose}
-              className="w-full cursor-pointer rounded-xl border border-slate-800 bg-slate-900/70 py-2 text-xs font-medium text-slate-300 transition-colors duration-150 hover:border-slate-700 hover:bg-slate-800 hover:text-slate-100"
+              className="w-full cursor-pointer rounded-xl border border-white/10 bg-slate-900/75 py-2 text-xs font-medium text-slate-300 transition-colors duration-150 hover:border-white/20 hover:bg-slate-800 hover:text-slate-100"
             >
               完成关闭（Enter / Esc）
             </button>
@@ -564,7 +564,7 @@ export function WrapUpModal({
           inputRef.current?.focus();
         }
       }}
-      className="fixed inset-0 z-[2147483646] flex items-center justify-center bg-slate-950/72 p-4 backdrop-blur-xs select-none"
+      className="lip-backdrop-in pointer-events-auto fixed inset-0 z-[2147483646] flex items-center justify-center bg-slate-950/72 p-4 backdrop-blur-sm select-none"
     >
       {cardBody}
     </div>

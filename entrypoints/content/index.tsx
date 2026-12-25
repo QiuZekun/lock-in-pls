@@ -21,6 +21,7 @@ import { isPrivacyUrl } from '../../src/core/privacy';
 import {
   onRuntimeStateChanged,
   onUserSettingsChanged,
+  updateUserSettings,
 } from '../../src/core/storage';
 import {
   classifyPage,
@@ -36,6 +37,7 @@ import type {
   StatusPillPayload,
 } from '../../src/types/messages';
 import type {
+  PillCorner,
   RuntimeState,
   SessionLog,
   SessionState,
@@ -917,7 +919,26 @@ export default defineContentScript({
       if (!res.ok) {
         throw new Error(res.error);
       }
+      intentCard = { ...intentCard, open: false };
       applyIncomingRuntimeState(res.data.runtimeState);
+    };
+
+    const handlePillCornerChange = async (nextCorner: PillCorner) => {
+      settings = {
+        ...settings,
+        preferences: {
+          ...settings.preferences,
+          pillCorner: nextCorner,
+        },
+      };
+      scheduleUiSync();
+      try {
+        await updateUserSettings({
+          preferences: { pillCorner: nextCorner },
+        });
+      } catch {
+        // Ignore transient storage write errors
+      }
     };
 
     const handleCompleteFocus = async () => {
@@ -1149,6 +1170,13 @@ export default defineContentScript({
         !isCurrentPagePrivacy &&
         wrapUpSession === null;
 
+      const activePillCorner: PillCorner =
+        settings.preferences.pillCorner ?? 'bottom-right';
+      const isSwitchShortcut =
+        intentCard.source === 'shortcut' &&
+        runtimeState.mode === 'focusing' &&
+        Boolean(runtimeState.session);
+
       reactRoot.render(
         <React.StrictMode>
           {showFocusingUi && runtimeState.session && (
@@ -1156,6 +1184,8 @@ export default defineContentScript({
               session={runtimeState.session}
               indicator={pillOverride?.indicator ?? 'on_track'}
               reason={pillOverride?.reason}
+              corner={activePillCorner}
+              onCornerChange={handlePillCornerChange}
               onSwitchIntent={handleSwitchIntent}
               onCompleteFocus={handleCompleteFocus}
               onCancelFocus={handleCancelFocus}
@@ -1170,6 +1200,7 @@ export default defineContentScript({
                 intent={runtimeState.session.intent}
                 reason={activeIntervention.reason}
                 countdownSec={activeIntervention.countdownSec}
+                offsetBelowTopRightPill={activePillCorner === 'top-right'}
                 onBackToWork={handleBackToWork}
                 onWhitelist={handleWhitelistCurrentPage}
                 onExpired={handleSoftNudgeExpired}
@@ -1185,9 +1216,11 @@ export default defineContentScript({
                 endAt={runtimeState.session.endAt}
                 trigger={activeIntervention.trigger}
                 snoozeSec={settings.preferences.snoozeSec}
+                onTrackRefs={runtimeState.session.onTrackRefs}
                 onBackToWork={handleBackToWork}
                 onWhitelist={handleWhitelistCurrentPage}
                 onSnooze={handleSnoozeCurrentPage}
+                onSwitchIntent={handleSwitchIntent}
               />
             )}
           {wrapUpSession !== null && !isCurrentPagePrivacy && (
@@ -1204,14 +1237,16 @@ export default defineContentScript({
             activeIntervention.kind !== 'fullscreen_shield' && (
               <IntentCard
                 source={intentCard.source}
+                mode={isSwitchShortcut ? 'switch' : 'start'}
                 matchedDomain={intentCard.matchedDomain}
                 initialIntent={
-                  intentCard.source === 'shortcut' && runtimeState.session
+                  isSwitchShortcut && runtimeState.session
                     ? runtimeState.session.intent
                     : ''
                 }
                 suggestions={suggestions}
                 onStartFocus={handleStartFocus}
+                onSwitchIntent={handleSwitchIntent}
                 onStartLeisure={handleStartLeisure}
                 onDismiss={handleDismissIntentCard}
               />
@@ -1296,11 +1331,12 @@ export default defineContentScript({
       const previousIntent = runtimeState.session?.intent;
       runtimeState = nextState;
 
-      // 其他标签页或 Popup 已进入专注/休闲态时，自动关闭当前打开的意图声明卡片
+      // 其他标签页或 Popup 已进入专注/休闲态或已切换意图时，自动关闭当前打开的意图声明卡片
       if (nextState.mode !== 'idle' && intentCard.open) {
         if (
           intentCard.source === 'high_risk_idle' ||
-          previousMode !== nextState.mode
+          previousMode !== nextState.mode ||
+          previousIntent !== nextState.session?.intent
         ) {
           intentCard = { ...intentCard, open: false };
         }
@@ -1434,11 +1470,29 @@ export default defineContentScript({
           break;
         }
         case 'UI_OPEN_INTENT_CARD': {
+          // 全屏遮罩或收尾弹窗激活期间，快捷键不可绕过当前门禁
+          if (
+            activeIntervention.kind === 'fullscreen_shield' ||
+            wrapUpSession !== null
+          ) {
+            return;
+          }
+          // 高危站空闲门禁开启期间不可被快捷键覆盖或关闭
           if (
             intentCard.open &&
             intentCard.source === 'high_risk_idle' &&
             runtimeState.mode === 'idle'
           ) {
+            scheduleUiSync();
+            return;
+          }
+          // 快捷键触发时：若快捷键意图卡已打开，再次按 ⌥⇧L 直接收起关闭（真正 toggle）
+          if (
+            intentCard.open &&
+            intentCard.source === 'shortcut' &&
+            message.payload.source === 'shortcut'
+          ) {
+            intentCard = { ...intentCard, open: false };
             scheduleUiSync();
             return;
           }
