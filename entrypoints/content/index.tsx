@@ -6,18 +6,59 @@ import {
   DEFAULT_RUNTIME_STATE,
   DEFAULT_USER_SETTINGS,
 } from '../../src/constants/defaults';
+import {
+  extractPageSnippet,
+  extractViewportSnippet,
+} from '../../src/core/extractor';
 import { sendBackgroundMessage } from '../../src/core/messaging';
+import { isPrivacyUrl } from '../../src/core/privacy';
 import {
   onRuntimeStateChanged,
   onUserSettingsChanged,
 } from '../../src/core/storage';
+import {
+  classifyPage,
+  normalizeUrlForCache,
+  sanitizeUrlForLlm,
+  type PageClassification,
+} from '../../src/core/url';
 import type {
+  CheckPageRequestPayload,
   ContentUiCommandMessage,
+  StatusPillIndicator,
   StatusPillPayload,
 } from '../../src/types/messages';
-import type { RuntimeState, UserSettings } from '../../src/types/state';
+import type { RuntimeState, SessionState, UserSettings } from '../../src/types/state';
 import { mergeIntentSuggestions } from '../../src/utils/time';
 import './style.css';
+
+/** SPA 路由切换后的 DOM 稳定防抖时长（ms） */
+const SPA_DOM_SETTLE_DEBOUNCE_MS = 700;
+
+/** SPA 切换后若 <title> 仍与上一 URL 相同，额外等待 MutationObserver 的上限（ms） */
+const TITLE_MUTATION_MAX_WAIT_MS = 800;
+
+/** 专注态轻量 URL 轮询兜底间隔（ms） */
+const URL_POLL_INTERVAL_MS = 1_000;
+
+/** 信息流可见停留累计采样步长（ms） */
+const FEED_TICK_INTERVAL_MS = 1_000;
+
+/** 搜索框输入顺延宽限期的节流间隔（ms） */
+const GRACE_EXTEND_THROTTLE_MS = 400;
+
+const NON_TEXT_INPUT_TYPES = new Set<string>([
+  'button',
+  'submit',
+  'reset',
+  'checkbox',
+  'radio',
+  'range',
+  'color',
+  'file',
+  'hidden',
+  'image',
+]);
 
 interface IntentCardUiState {
   open: boolean;
@@ -38,6 +79,68 @@ function isInputLikeElement(target: EventTarget | null): boolean {
   );
 }
 
+function isHostSearchOrInputEvent(event: Event): boolean {
+  const path =
+    typeof event.composedPath === 'function'
+      ? event.composedPath()
+      : event.target
+        ? [event.target]
+        : [];
+
+  // 排除扩展自身 Shadow DOM 内部元素的聚焦与输入
+  for (const node of path) {
+    if (node instanceof Element) {
+      if (
+        node.tagName.toLowerCase() === 'lock-in-pls-ui' ||
+        node.hasAttribute('data-lock-in-pls-root')
+      ) {
+        return false;
+      }
+    }
+  }
+
+  const candidate = path[0] ?? event.target;
+  if (!(candidate instanceof HTMLElement)) {
+    return false;
+  }
+
+  const tag = candidate.tagName;
+  if (tag === 'TEXTAREA') {
+    return true;
+  }
+
+  if (tag === 'INPUT') {
+    const inputType = (
+      (candidate as HTMLInputElement).type || 'text'
+    ).toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+
+  if (
+    candidate.isContentEditable ||
+    candidate.getAttribute('contenteditable') === 'true'
+  ) {
+    return true;
+  }
+
+  const role = candidate.getAttribute('role')?.toLowerCase();
+  return role === 'searchbox' || role === 'combobox' || role === 'textbox';
+}
+
+function createLocalPillPayload(
+  session: SessionState,
+  indicator: StatusPillIndicator,
+  reason?: string,
+): StatusPillPayload {
+  return {
+    indicator,
+    intent: session.intent,
+    startedAt: session.startedAt,
+    ...(session.endAt !== undefined ? { endAt: session.endAt } : {}),
+    ...(reason ? { reason } : {}),
+  };
+}
+
 export default defineContentScript({
   matches: ['http://*/*', 'https://*/*'],
   cssInjectionMode: 'ui',
@@ -45,6 +148,7 @@ export default defineContentScript({
     let runtimeState: RuntimeState = { ...DEFAULT_RUNTIME_STATE };
     let settings: UserSettings = { ...DEFAULT_USER_SETTINGS };
     let pillOverride: StatusPillPayload | null = null;
+    let isCurrentPagePrivacy = false;
     let intentCard: IntentCardUiState = {
       open: false,
       source: 'high_risk_idle',
@@ -54,6 +158,636 @@ export default defineContentScript({
     let reactRoot: Root | null = null;
     let mountQueue: Promise<void> = Promise.resolve();
 
+    // ======================== 页面检测与定时器运行态 ========================
+    let trackedRawUrl = window.location.href;
+    let trackedNormalizedUrl = normalizeUrlForCache(trackedRawUrl);
+    let lastStableTitle = document.title;
+
+    let currentClassification: PageClassification = classifyPage(
+      trackedRawUrl,
+      settings.highRiskDomains,
+    );
+
+    let checkSequence = 0;
+    let pendingRouteKey: string | null = null;
+    let inFlightRouteKey: string | null = null;
+    let activeGraceRouteKey: string | null = null;
+    let graceCompletedRouteKey: string | null = null;
+    let lastGraceExtendAt = 0;
+
+    let settleDebounceTimer: number | null = null;
+    let titleWaitTimer: number | null = null;
+    let titleObserver: MutationObserver | null = null;
+    let graceTimer: number | null = null;
+    let feedTickTimer: number | null = null;
+    let urlPollTimer: number | null = null;
+
+    let feedAccumulatedMs = 0;
+    let lastFeedTickAt = Date.now();
+
+    const buildRouteSessionKey = (normalizedUrl: string): string | null => {
+      if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
+        return null;
+      }
+      return `${runtimeState.session.id}::${runtimeState.session.intent}::${normalizedUrl}`;
+    };
+
+    const clearTitleObserver = () => {
+      if (titleObserver) {
+        titleObserver.disconnect();
+        titleObserver = null;
+      }
+      if (titleWaitTimer !== null) {
+        window.clearTimeout(titleWaitTimer);
+        titleWaitTimer = null;
+      }
+    };
+
+    const clearPendingSettle = () => {
+      if (settleDebounceTimer !== null) {
+        window.clearTimeout(settleDebounceTimer);
+        settleDebounceTimer = null;
+      }
+      clearTitleObserver();
+      pendingRouteKey = null;
+    };
+
+    const clearGracePeriod = () => {
+      if (graceTimer !== null) {
+        window.clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      activeGraceRouteKey = null;
+    };
+
+    const clearFeedRecheck = () => {
+      if (feedTickTimer !== null) {
+        window.clearInterval(feedTickTimer);
+        feedTickTimer = null;
+      }
+      feedAccumulatedMs = 0;
+    };
+
+    const clearUrlPoll = () => {
+      if (urlPollTimer !== null) {
+        window.clearInterval(urlPollTimer);
+        urlPollTimer = null;
+      }
+    };
+
+    const stopAllDetection = () => {
+      checkSequence += 1;
+      clearPendingSettle();
+      clearGracePeriod();
+      clearFeedRecheck();
+      clearUrlPoll();
+      inFlightRouteKey = null;
+      graceCompletedRouteKey = null;
+    };
+
+    const ensureUrlPollRunning = () => {
+      if (urlPollTimer !== null || ctx.isInvalid) return;
+      urlPollTimer = window.setInterval(() => {
+        if (ctx.isInvalid || runtimeState.mode !== 'focusing') {
+          clearUrlPoll();
+          return;
+        }
+        if (window.location.href !== trackedRawUrl) {
+          handleUrlChangeDetected();
+        }
+      }, URL_POLL_INTERVAL_MS);
+    };
+
+    const startFeedRecheckLoopIfNeeded = () => {
+      if (
+        ctx.isInvalid ||
+        runtimeState.mode !== 'focusing' ||
+        !runtimeState.session ||
+        isCurrentPagePrivacy ||
+        !currentClassification.isFeed ||
+        activeGraceRouteKey !== null
+      ) {
+        clearFeedRecheck();
+        return;
+      }
+
+      if (feedTickTimer !== null) {
+        return;
+      }
+
+      feedAccumulatedMs = 0;
+      lastFeedTickAt = Date.now();
+
+      feedTickTimer = window.setInterval(() => {
+        if (
+          ctx.isInvalid ||
+          runtimeState.mode !== 'focusing' ||
+          !runtimeState.session ||
+          isCurrentPagePrivacy ||
+          !currentClassification.isFeed ||
+          activeGraceRouteKey !== null
+        ) {
+          clearFeedRecheck();
+          return;
+        }
+
+        const now = Date.now();
+        const rawDelta = Math.max(0, now - lastFeedTickAt);
+        lastFeedTickAt = now;
+
+        if (
+          document.visibilityState !== 'visible' ||
+          inFlightRouteKey !== null ||
+          pendingRouteKey !== null
+        ) {
+          return;
+        }
+
+        // 限制单步累加最大 2.5s，避免系统休眠唤醒后误判已连续浏览 60s
+        feedAccumulatedMs += Math.min(rawDelta, 2_500);
+        const thresholdMs =
+          Math.max(5, settings.preferences.feedRecheckSec) * 1_000;
+
+        if (feedAccumulatedMs >= thresholdMs) {
+          feedAccumulatedMs = 0;
+          void runCheckPageRequest({
+            useViewport: true,
+            isFeedRecheck: true,
+          });
+        }
+      }, FEED_TICK_INTERVAL_MS);
+    };
+
+    const runCheckPageRequest = async (options: {
+      useViewport: boolean;
+      isFeedRecheck: boolean;
+    }): Promise<void> => {
+      if (
+        ctx.isInvalid ||
+        runtimeState.mode !== 'focusing' ||
+        !runtimeState.session
+      ) {
+        return;
+      }
+
+      const targetUrl = window.location.href;
+
+      // Layer 1 前置硬拦截：命中隐私直通时零正文读取、零网络请求、不挂载 StatusPill
+      if (isPrivacyUrl(targetUrl, settings.customPrivacyRules)) {
+        enterPrivacyPassThrough();
+        return;
+      }
+
+      const normalizedUrl = normalizeUrlForCache(targetUrl);
+      const routeKey = buildRouteSessionKey(normalizedUrl);
+      if (!routeKey) return;
+
+      // 防止同一路由并发发起重复 CHECK_PAGE 请求
+      if (inFlightRouteKey === routeKey && !options.isFeedRecheck) {
+        return;
+      }
+
+      const seq = ++checkSequence;
+      inFlightRouteKey = routeKey;
+      pendingRouteKey = null;
+
+      const classification = classifyPage(targetUrl, settings.highRiskDomains);
+      currentClassification = classification;
+
+      const activeSession = runtimeState.session;
+      lastStableTitle = document.title || lastStableTitle;
+
+      // 1. 请求前将 StatusPill 切为蓝色脉冲「语义检测中」
+      pillOverride = createLocalPillPayload(
+        activeSession,
+        'checking',
+        '正在分析当前页面语义...',
+      );
+      scheduleUiSync();
+
+      // 2. 提取最小必要正文片段（常规内容抽取 vs 视口可见文本抽取）
+      let snippet = options.useViewport
+        ? extractViewportSnippet(document, window)
+        : extractPageSnippet(document, targetUrl);
+
+      if (!snippet && options.useViewport) {
+        snippet = extractPageSnippet(document, targetUrl);
+      }
+
+      const requestPayload: CheckPageRequestPayload = {
+        url: targetUrl,
+        title: document.title || '',
+        pageType: options.isFeedRecheck ? 'feed' : classification.pageType,
+        snippet,
+        ...(options.isFeedRecheck ? { isFeedRecheck: true } : {}),
+      };
+
+      const res = await sendBackgroundMessage({
+        type: 'CHECK_PAGE',
+        payload: requestPayload,
+      });
+
+      if (inFlightRouteKey === routeKey) {
+        inFlightRouteKey = null;
+      }
+
+      // 若等待期间会话已结束、已切到新页面或已有更新序号的检测，丢弃过期结果
+      if (
+        ctx.isInvalid ||
+        seq !== checkSequence ||
+        runtimeState.mode !== 'focusing' ||
+        !runtimeState.session
+      ) {
+        return;
+      }
+
+      if (isPrivacyUrl(window.location.href, settings.customPrivacyRules)) {
+        enterPrivacyPassThrough();
+        return;
+      }
+
+      if (!res.ok) {
+        pillOverride = createLocalPillPayload(
+          runtimeState.session,
+          'degraded',
+          '检测服务暂不可用，已放行',
+        );
+        console.info('[lock-in-pls] Check result', {
+          layer: 'llm',
+          status: 'uncertain',
+          degraded: true,
+          intervention: 'none',
+          pageType: requestPayload.pageType,
+          isFeedRecheck: Boolean(requestPayload.isFeedRecheck),
+          reason: '检测服务暂不可用，已放行',
+          url: sanitizeUrlForLlm(targetUrl),
+        });
+        scheduleUiSync();
+        startFeedRecheckLoopIfNeeded();
+        return;
+      }
+
+      if (res.data.layer === 'privacy') {
+        enterPrivacyPassThrough();
+        return;
+      }
+
+      const verdict = res.data.verdict;
+      const resolvedIndicator: StatusPillIndicator =
+        res.data.pill?.indicator ??
+        (verdict?.degraded
+          ? 'degraded'
+          : verdict?.status === 'off_track'
+            ? 'off_track'
+            : 'on_track');
+
+      const resolvedReason = res.data.pill?.reason ?? verdict?.reason;
+
+      pillOverride =
+        res.data.pill ??
+        createLocalPillPayload(
+          runtimeState.session,
+          resolvedIndicator,
+          resolvedReason,
+        );
+
+      // 3. 输出干净的结构化控制台日志（绝不包含 API Key，URL 经脱敏处理）
+      console.info('[lock-in-pls] Check result', {
+        layer: res.data.layer,
+        status: verdict?.status ?? 'on_track',
+        degraded: Boolean(verdict?.degraded),
+        intervention: res.data.intervention,
+        pageType: requestPayload.pageType,
+        isFeedRecheck: Boolean(requestPayload.isFeedRecheck),
+        reason: resolvedReason ?? '',
+        url: sanitizeUrlForLlm(targetUrl),
+      });
+
+      scheduleUiSync();
+      startFeedRecheckLoopIfNeeded();
+    };
+
+    const startGracePeriod = (routeKey: string) => {
+      if (
+        ctx.isInvalid ||
+        runtimeState.mode !== 'focusing' ||
+        !runtimeState.session
+      ) {
+        return;
+      }
+
+      clearPendingSettle();
+      clearFeedRecheck();
+
+      const graceSec = settings.preferences.gracePeriodSec;
+      if (!Number.isFinite(graceSec) || graceSec <= 0) {
+        graceCompletedRouteKey = routeKey;
+        void runCheckPageRequest({
+          useViewport: true,
+          isFeedRecheck: false,
+        });
+        return;
+      }
+
+      activeGraceRouteKey = routeKey;
+      pillOverride = createLocalPillPayload(
+        runtimeState.session,
+        'grace',
+        `搜索过渡宽限中（${Math.round(graceSec)}s）`,
+      );
+      scheduleUiSync();
+
+      const armGraceTimeout = () => {
+        if (graceTimer !== null) {
+          window.clearTimeout(graceTimer);
+        }
+        const durationMs =
+          Math.max(1, settings.preferences.gracePeriodSec) * 1_000;
+
+        graceTimer = window.setTimeout(() => {
+          graceTimer = null;
+          if (
+            ctx.isInvalid ||
+            activeGraceRouteKey !== routeKey ||
+            runtimeState.mode !== 'focusing' ||
+            !runtimeState.session
+          ) {
+            return;
+          }
+
+          activeGraceRouteKey = null;
+          graceCompletedRouteKey = routeKey;
+
+          // 宽限期满仍停留在首页/搜索/信息流，立即采用视口可见文本送检一次
+          void runCheckPageRequest({
+            useViewport: true,
+            isFeedRecheck: false,
+          });
+        }, durationMs);
+      };
+
+      armGraceTimeout();
+    };
+
+    const extendGracePeriodOnUserInput = () => {
+      if (
+        activeGraceRouteKey === null ||
+        runtimeState.mode !== 'focusing' ||
+        !runtimeState.session
+      ) {
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastGraceExtendAt < GRACE_EXTEND_THROTTLE_MS) {
+        return;
+      }
+      lastGraceExtendAt = now;
+
+      const activeKey = activeGraceRouteKey;
+      if (graceTimer !== null) {
+        window.clearTimeout(graceTimer);
+      }
+
+      const graceSec = Math.max(1, settings.preferences.gracePeriodSec);
+      pillOverride = createLocalPillPayload(
+        runtimeState.session,
+        'grace',
+        `搜索输入中，已顺延宽限（${Math.round(graceSec)}s）`,
+      );
+      scheduleUiSync();
+
+      graceTimer = window.setTimeout(() => {
+        graceTimer = null;
+        if (
+          ctx.isInvalid ||
+          activeGraceRouteKey !== activeKey ||
+          runtimeState.mode !== 'focusing' ||
+          !runtimeState.session
+        ) {
+          return;
+        }
+        activeGraceRouteKey = null;
+        graceCompletedRouteKey = activeKey;
+        void runCheckPageRequest({
+          useViewport: true,
+          isFeedRecheck: false,
+        });
+      }, graceSec * 1_000);
+    };
+
+    const scheduleSettledContentCheck = (
+      routeKey: string,
+      options: { isSpaTransition: boolean; previousTitle?: string },
+    ) => {
+      clearGracePeriod();
+      clearFeedRecheck();
+      clearPendingSettle();
+
+      pendingRouteKey = routeKey;
+      const seq = ++checkSequence;
+
+      settleDebounceTimer = window.setTimeout(() => {
+        settleDebounceTimer = null;
+        if (
+          ctx.isInvalid ||
+          seq !== checkSequence ||
+          runtimeState.mode !== 'focusing' ||
+          !runtimeState.session
+        ) {
+          return;
+        }
+
+        const prevTitleTrimmed = options.previousTitle?.trim() ?? '';
+        const currentTitleTrimmed = document.title.trim();
+
+        // SPA 切换后若 document.title 仍与上一 URL 相同，最多额外用 MutationObserver 等待 800ms
+        if (
+          options.isSpaTransition &&
+          prevTitleTrimmed.length > 0 &&
+          currentTitleTrimmed === prevTitleTrimmed
+        ) {
+          let settled = false;
+          const finishWait = () => {
+            if (settled) return;
+            settled = true;
+            clearTitleObserver();
+            if (
+              ctx.isInvalid ||
+              seq !== checkSequence ||
+              runtimeState.mode !== 'focusing'
+            ) {
+              return;
+            }
+            void runCheckPageRequest({
+              useViewport: false,
+              isFeedRecheck: false,
+            });
+          };
+
+          if (typeof MutationObserver !== 'undefined') {
+            const observeTarget =
+              document.querySelector('title') ??
+              document.head ??
+              document.documentElement;
+
+            if (observeTarget) {
+              titleObserver = new MutationObserver(() => {
+                if (document.title.trim() !== prevTitleTrimmed) {
+                  finishWait();
+                }
+              });
+              titleObserver.observe(observeTarget, {
+                subtree: true,
+                childList: true,
+                characterData: true,
+              });
+            }
+          }
+
+          titleWaitTimer = window.setTimeout(
+            finishWait,
+            TITLE_MUTATION_MAX_WAIT_MS,
+          );
+          return;
+        }
+
+        void runCheckPageRequest({
+          useViewport: false,
+          isFeedRecheck: false,
+        });
+      }, SPA_DOM_SETTLE_DEBOUNCE_MS);
+    };
+
+    function enterPrivacyPassThrough() {
+      isCurrentPagePrivacy = true;
+      pillOverride = null;
+      stopAllDetection();
+      scheduleUiSync();
+    }
+
+    const evaluateFocusingRoute = (options: {
+      trigger: 'init' | 'state_change' | 'spa_nav' | 'tab_activated' | 'settings_change';
+      previousTitle?: string;
+    }) => {
+      if (ctx.isInvalid) return;
+
+      if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
+        isCurrentPagePrivacy = false;
+        stopAllDetection();
+        scheduleUiSync();
+        return;
+      }
+
+      const currentUrl = window.location.href;
+      trackedRawUrl = currentUrl;
+      trackedNormalizedUrl = normalizeUrlForCache(currentUrl);
+
+      // Layer 1 隐私直通校验：命中即停止一切检测并卸载 StatusPill
+      if (isPrivacyUrl(currentUrl, settings.customPrivacyRules)) {
+        enterPrivacyPassThrough();
+        return;
+      }
+
+      isCurrentPagePrivacy = false;
+      ensureUrlPollRunning();
+
+      currentClassification = classifyPage(
+        currentUrl,
+        settings.highRiskDomains,
+      );
+
+      const routeKey = buildRouteSessionKey(trackedNormalizedUrl);
+      if (!routeKey) return;
+
+      // 若该路由已有正在等待防抖、宽限或飞行中的请求，避免并发重复触发
+      if (
+        pendingRouteKey === routeKey ||
+        inFlightRouteKey === routeKey ||
+        activeGraceRouteKey === routeKey
+      ) {
+        scheduleUiSync();
+        return;
+      }
+
+      // 命中高危站首页 / 信息流 / 搜索结果页且本轮尚未走过宽限期 -> 启动 45s 宽限期
+      if (
+        currentClassification.isGraceEligible &&
+        graceCompletedRouteKey !== routeKey
+      ) {
+        startGracePeriod(routeKey);
+        return;
+      }
+
+      // tab_activated：
+      // - 普通内容页：直接送检（命中后台 Layer 2 缓存极速返回并更新最近正事 Tab，或对 degraded/off_track 重检）
+      // - 信息流页：已完成首检且非 degraded 时交由 60s 可见停留重检接管，避免切 Tab 频繁消耗 Token
+      if (options.trigger === 'tab_activated') {
+        if (
+          currentClassification.isFeed &&
+          pillOverride !== null &&
+          pillOverride.indicator !== 'degraded'
+        ) {
+          startFeedRecheckLoopIfNeeded();
+          scheduleUiSync();
+          return;
+        }
+        clearGracePeriod();
+        void runCheckPageRequest({
+          useViewport: currentClassification.isFeed,
+          isFeedRecheck: false,
+        });
+        return;
+      }
+
+      scheduleUiSync();
+      scheduleSettledContentCheck(routeKey, {
+        isSpaTransition: options.trigger === 'spa_nav',
+        previousTitle: options.previousTitle,
+      });
+    };
+
+    function handleUrlChangeDetected() {
+      const nextRawUrl = window.location.href;
+      if (nextRawUrl === trackedRawUrl) {
+        return;
+      }
+
+      const prevNormalizedUrl = trackedNormalizedUrl;
+      const prevTitle = lastStableTitle;
+
+      trackedRawUrl = nextRawUrl;
+      trackedNormalizedUrl = normalizeUrlForCache(nextRawUrl);
+
+      if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
+        lastStableTitle = document.title || lastStableTitle;
+        return;
+      }
+
+      if (isPrivacyUrl(nextRawUrl, settings.customPrivacyRules)) {
+        enterPrivacyPassThrough();
+        return;
+      }
+
+      // 仅追踪参数或纯锚点 hash 变化时，不重复触发检测
+      if (trackedNormalizedUrl === prevNormalizedUrl && !isCurrentPagePrivacy) {
+        lastStableTitle = document.title || lastStableTitle;
+        return;
+      }
+
+      // 真实 SPA 路由切换：重置旧路由挂起状态并启动新路由判定
+      clearPendingSettle();
+      clearGracePeriod();
+      clearFeedRecheck();
+      inFlightRouteKey = null;
+
+      evaluateFocusingRoute({
+        trigger: 'spa_nav',
+        previousTitle: prevTitle,
+      });
+    }
+
+    // ======================== UI 事件回调 ========================
     const handleStartFocus = async (intent: string, durationMin?: number) => {
       const res = await sendBackgroundMessage({
         type: 'START_FOCUS',
@@ -65,9 +799,8 @@ export default defineContentScript({
       if (!res.ok) {
         throw new Error(res.error);
       }
-      runtimeState = res.data.runtimeState;
       intentCard = { ...intentCard, open: false };
-      scheduleUiSync();
+      applyIncomingRuntimeState(res.data.runtimeState);
     };
 
     const handleStartLeisure = async (durationMin: number) => {
@@ -78,9 +811,8 @@ export default defineContentScript({
       if (!res.ok) {
         throw new Error(res.error);
       }
-      runtimeState = res.data.runtimeState;
       intentCard = { ...intentCard, open: false };
-      scheduleUiSync();
+      applyIncomingRuntimeState(res.data.runtimeState);
     };
 
     const handleSwitchIntent = async (nextIntent: string) => {
@@ -91,30 +823,24 @@ export default defineContentScript({
       if (!res.ok) {
         throw new Error(res.error);
       }
-      runtimeState = res.data.runtimeState;
-      pillOverride = null;
-      scheduleUiSync();
+      applyIncomingRuntimeState(res.data.runtimeState);
     };
 
     const handleCompleteFocus = async () => {
-      // Phase 1: 直接调用 COMPLETE_FOCUS 正常结束并回到 idle，留给 Phase 4 接管收尾弹窗
+      // Phase 1/2: 直接调用 COMPLETE_FOCUS 正常结束并回到 idle，留给 Phase 4 接管收尾弹窗
       const res = await sendBackgroundMessage({
         type: 'COMPLETE_FOCUS',
         payload: { skipWrapUp: true },
       });
       if (res.ok) {
-        runtimeState = res.data.runtimeState;
-        pillOverride = null;
-        scheduleUiSync();
+        applyIncomingRuntimeState(res.data.runtimeState);
       }
     };
 
     const handleCancelFocus = async () => {
       const res = await sendBackgroundMessage({ type: 'CANCEL_FOCUS' });
       if (res.ok) {
-        runtimeState = res.data.runtimeState;
-        pillOverride = null;
-        scheduleUiSync();
+        applyIncomingRuntimeState(res.data.runtimeState);
       }
     };
 
@@ -130,9 +856,8 @@ export default defineContentScript({
     const handleTimerExpired = () => {
       void sendBackgroundMessage({ type: 'GET_STATE' }).then((res) => {
         if (res.ok) {
-          runtimeState = res.data.runtimeState;
           settings = res.data.settings;
-          scheduleUiSync();
+          applyIncomingRuntimeState(res.data.runtimeState);
         }
       });
     };
@@ -146,7 +871,9 @@ export default defineContentScript({
       );
 
       const showPill =
-        runtimeState.mode === 'focusing' && Boolean(runtimeState.session);
+        runtimeState.mode === 'focusing' &&
+        Boolean(runtimeState.session) &&
+        !isCurrentPagePrivacy;
 
       reactRoot.render(
         <React.StrictMode>
@@ -183,9 +910,12 @@ export default defineContentScript({
     const syncUiMount = async () => {
       if (ctx.isInvalid) return;
 
-      const shouldMount =
-        (runtimeState.mode === 'focusing' && Boolean(runtimeState.session)) ||
-        intentCard.open;
+      const showPill =
+        runtimeState.mode === 'focusing' &&
+        Boolean(runtimeState.session) &&
+        !isCurrentPagePrivacy;
+
+      const shouldMount = showPill || intentCard.open;
 
       if (!shouldMount) {
         if (shadowUi) {
@@ -233,15 +963,16 @@ export default defineContentScript({
       renderReactTree();
     };
 
-    const scheduleUiSync = () => {
+    function scheduleUiSync() {
       mountQueue = mountQueue
         .catch(() => undefined)
         .then(() => syncUiMount());
-    };
+    }
 
-    const applyIncomingRuntimeState = (nextState: RuntimeState) => {
+    function applyIncomingRuntimeState(nextState: RuntimeState) {
       const previousMode = runtimeState.mode;
       const previousSessionId = runtimeState.session?.id;
+      const previousIntent = runtimeState.session?.intent;
       runtimeState = nextState;
 
       // 其他标签页或 Popup 已进入专注/休闲态时，自动关闭当前打开的意图声明卡片
@@ -254,27 +985,98 @@ export default defineContentScript({
         }
       }
 
-      if (
-        nextState.mode !== 'focusing' ||
-        nextState.session?.id !== previousSessionId
-      ) {
+      if (nextState.mode !== 'focusing' || !nextState.session) {
         pillOverride = null;
+        isCurrentPagePrivacy = false;
+        stopAllDetection();
+        scheduleUiSync();
+        return;
+      }
+
+      const sessionChanged =
+        previousMode !== 'focusing' ||
+        previousSessionId !== nextState.session.id ||
+        previousIntent !== nextState.session.intent;
+
+      if (sessionChanged) {
+        pillOverride = null;
+        stopAllDetection();
+        // 仅当前台可见标签页或当前交互页立即启动检测；后台非活跃 Tab 留待 onActivated 按需检测
+        if (document.visibilityState === 'visible') {
+          evaluateFocusingRoute({ trigger: 'state_change' });
+        } else {
+          isCurrentPagePrivacy = isPrivacyUrl(
+            window.location.href,
+            settings.customPrivacyRules,
+          );
+          scheduleUiSync();
+        }
+        return;
       }
 
       scheduleUiSync();
+    }
+
+    // ======================== 全局事件监听绑定 ========================
+    const handleHostUserInput = (event: Event) => {
+      if (activeGraceRouteKey === null) return;
+      if (isHostSearchOrInputEvent(event)) {
+        extendGracePeriodOnUserInput();
+      }
     };
 
-    // 1. 监听 chrome.storage.onChanged 实时同步多标签页状态与预设列表
+    const handleVisibilityChange = () => {
+      lastFeedTickAt = Date.now();
+      if (
+        document.visibilityState === 'visible' &&
+        runtimeState.mode === 'focusing' &&
+        runtimeState.session
+      ) {
+        if (window.location.href !== trackedRawUrl) {
+          handleUrlChangeDetected();
+        }
+      }
+    };
+
+    window.addEventListener('popstate', handleUrlChangeDetected);
+    window.addEventListener('hashchange', handleUrlChangeDetected);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('focusin', handleHostUserInput, true);
+    document.addEventListener('input', handleHostUserInput, true);
+    document.addEventListener('keydown', handleHostUserInput, true);
+    document.addEventListener('compositionupdate', handleHostUserInput, true);
+
+    // 1. 监听 chrome.storage.onChanged 实时同步多标签页状态与预设/隐私规则列表
     const unsubRuntime = onRuntimeStateChanged((next) => {
       applyIncomingRuntimeState(next);
     });
 
     const unsubSettings = onUserSettingsChanged((next) => {
+      const prevPrivacyRules = settings.customPrivacyRules;
       settings = next;
+
+      if (runtimeState.mode === 'focusing' && runtimeState.session) {
+        const nextIsPrivacy = isPrivacyUrl(
+          window.location.href,
+          next.customPrivacyRules,
+        );
+        if (nextIsPrivacy) {
+          enterPrivacyPassThrough();
+          return;
+        }
+        if (isCurrentPagePrivacy && prevPrivacyRules !== next.customPrivacyRules) {
+          isCurrentPagePrivacy = false;
+          if (document.visibilityState === 'visible') {
+            evaluateFocusingRoute({ trigger: 'settings_change' });
+            return;
+          }
+        }
+      }
+
       scheduleUiSync();
     });
 
-    // 2. 监听 Background 主动下发的 UI 指令（快捷键呼出意图卡、状态广播等）
+    // 2. 监听 Background 主动下发的 UI 指令与导航/切页检测通知
     const handleRuntimeMessage = (rawMessage: unknown) => {
       if (
         typeof rawMessage !== 'object' ||
@@ -292,7 +1094,6 @@ export default defineContentScript({
           break;
         }
         case 'UI_OPEN_INTENT_CARD': {
-          // 若当前正处于高危站强制门禁态，避免被快捷键降级为可 Esc 关闭的普通浮卡
           if (
             intentCard.open &&
             intentCard.source === 'high_risk_idle' &&
@@ -310,8 +1111,32 @@ export default defineContentScript({
           break;
         }
         case 'UI_UPDATE_STATUS_PILL': {
-          pillOverride = message.payload;
-          scheduleUiSync();
+          if (!isCurrentPagePrivacy) {
+            pillOverride = message.payload;
+            scheduleUiSync();
+          }
+          break;
+        }
+        case 'UI_TRIGGER_PAGE_CHECK': {
+          if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
+            return;
+          }
+          if (message.payload.reason === 'history_state_updated') {
+            if (window.location.href !== trackedRawUrl) {
+              handleUrlChangeDetected();
+            } else if (
+              isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+            ) {
+              enterPrivacyPassThrough();
+            }
+            return;
+          }
+          // reason === 'tab_activated'
+          if (window.location.href !== trackedRawUrl) {
+            handleUrlChangeDetected();
+            return;
+          }
+          evaluateFocusingRoute({ trigger: 'tab_activated' });
           break;
         }
         default:
@@ -322,6 +1147,18 @@ export default defineContentScript({
     chrome.runtime.onMessage.addListener(handleRuntimeMessage);
 
     ctx.onInvalidated(() => {
+      stopAllDetection();
+      window.removeEventListener('popstate', handleUrlChangeDetected);
+      window.removeEventListener('hashchange', handleUrlChangeDetected);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('focusin', handleHostUserInput, true);
+      document.removeEventListener('input', handleHostUserInput, true);
+      document.removeEventListener('keydown', handleHostUserInput, true);
+      document.removeEventListener(
+        'compositionupdate',
+        handleHostUserInput,
+        true,
+      );
       unsubRuntime();
       unsubSettings();
       chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
@@ -332,7 +1169,7 @@ export default defineContentScript({
       }
     });
 
-    // 3. 初始化：拉取当前全局状态，若处于 idle 态则检查当前页面是否为高危站点
+    // 3. 初始化：拉取当前全局状态并按模式分流
     void (async () => {
       const stateRes = await sendBackgroundMessage({ type: 'GET_STATE' });
       if (ctx.isInvalid) return;
@@ -340,6 +1177,19 @@ export default defineContentScript({
       if (stateRes.ok) {
         runtimeState = stateRes.data.runtimeState;
         settings = stateRes.data.settings;
+      }
+
+      if (runtimeState.mode === 'focusing' && runtimeState.session) {
+        if (isPrivacyUrl(window.location.href, settings.customPrivacyRules)) {
+          enterPrivacyPassThrough();
+          return;
+        }
+        if (document.visibilityState === 'visible') {
+          evaluateFocusingRoute({ trigger: 'init' });
+        } else {
+          scheduleUiSync();
+        }
+        return;
       }
 
       if (runtimeState.mode === 'idle') {

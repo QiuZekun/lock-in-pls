@@ -112,21 +112,21 @@ lock-in-pls/
 
 **目标**：跑通核心「页面内容 → 三层漏斗 → 精准 JSON 判定」，重点解决误杀、SPA 切换与无限滚动信息流问题。
 
-- [ ] **2.1 Layer 1 隐私直通引擎（`src/core/privacy.ts`）**：
+- [x] **2.1 Layer 1 隐私直通引擎（`src/core/privacy.ts`）**：
   - 拦截浏览器内部协议、`localhost`/局域网 IP、默认敏感域名（网银/支付/邮箱/登录授权）及用户自定义规则。
   - 补齐 `tests/privacy.test.ts` 覆盖边界 URL。
-- [ ] **2.2 Layer 2 URL 归一化与站点分类器（`src/core/url.ts`）**：
+- [x] **2.2 Layer 2 URL 归一化与站点分类器（`src/core/url.ts`）**：
   - 剥离追踪 query（`utm_*`、`spm_id_from`、`vd_source` 等），保留内容核心参数（`?v=`、`?p=`、`?q=`、`?keyword=`）。
   - 精准识别高危站点的 `homepage`、`search`、`feed`、`content` 四种页面类型。
   - 实现会话级通过缓存（普通内容页缓存命中跳过；信息流页明确**不走永久通过缓存**）。
   - 补齐 `tests/url.test.ts`。
-- [ ] **2.3 Content Script 正文抽取与 SPA / 宽限 / 滚动调度（`src/core/extractor.ts` + `entrypoints/content`）**：
+- [x] **2.3 Content Script 正文抽取与 SPA / 宽限 / 滚动调度（`src/core/extractor.ts` + `entrypoints/content`）**：
   - **常规提取**：剥离 `script/style/nav/footer/aside`，优先提取主内容区 300–500 字纯文本 + 标题 + URL。
   - **视口提取**：筛选 `getBoundingClientRect()` 落在当前浏览器视口内的可见文本节点，拼接 300–500 字（用于 X / 小红书 / B 站首页信息流重检）。
   - **SPA 监听与防抖**：结合后台 `webNavigation.onHistoryStateUpdated` 与前台 URL 轮询/History 钩子，加 700ms 防抖等待 `<title>` 与正文稳定。
   - **45 秒首页/搜索宽限期**：进入高危首页或搜索页启动 45s 宽限计时；检测到搜索框 `focus`/`input` 自动顺延；跳转进内容页立即取消宽限并检测。
   - **60 秒信息流周期重检**：停留在信息流页面且标签页可见（`document.visibilityState === 'visible'`）时，累计满 60 秒触发视口文本重新送检。
-- [ ] **2.4 Layer 3 LLM 语义判定客户端（`src/core/llm.ts`）**：
+- [x] **2.4 Layer 3 LLM 语义判定客户端（`src/core/llm.ts`）**：
   - 定义极简 `AiJudgeProvider` 接口（V1 仅实现 `ByokOpenAiProvider`，配合 `api.mode = 'byok'`），零多余代码，为未来扩展托管订阅 Plan 留出干净接入点。
   - 编写结构化 System Prompt（强化「跨站查资料放行、拿不准输出 `uncertain`」原则）。
   - 使用 `AbortController` 实现 **5 秒硬超时**；实现容错 JSON 提取器（兼容模型外包 ```json 代码块的情况）。

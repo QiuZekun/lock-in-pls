@@ -77,6 +77,8 @@ export interface SessionState {
   endAt?: number;
   /** 连续跑偏计数（>= 2 直接触发全屏遮罩） */
   consecutiveOffTrackCount: number;
+  /** 最近一次判为 off_track 的归一化 URL（避免同一跑偏页重检重复累加连续计数） */
+  lastOffTrackNormalizedUrl?: string;
   /** 本次拉回次数 */
   nudgeCount: number;
   /** 最近一次正事 Tab ID */

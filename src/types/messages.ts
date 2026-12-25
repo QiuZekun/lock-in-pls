@@ -213,6 +213,13 @@ export type ContentUiCommandMessage =
       payload: StatusPillPayload;
     }
   | {
+      type: 'UI_TRIGGER_PAGE_CHECK';
+      payload: {
+        reason: 'tab_activated' | 'history_state_updated';
+        url?: string;
+      };
+    }
+  | {
       type: 'UI_SHOW_SOFT_NUDGE';
       payload: { url: string; reason: string; countdownSec: number };
     }

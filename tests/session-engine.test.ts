@@ -5,6 +5,7 @@ import {
   checkIdleHighRisk,
   completeFocus,
   endLeisure,
+  evaluatePageCheck,
   getStateSnapshot,
   handleSessionAlarm,
   reconcileExpiredState,
@@ -547,6 +548,333 @@ describe('Phase 1 session-engine & BYOK connection probe', () => {
         expect(result.error).toContain('超时');
         expect(result.error).toContain('5 秒');
       }
+    });
+  });
+
+  describe('Phase 2 evaluatePageCheck 3-layer detection funnel', () => {
+    function stubLlmVerdict(status: 'on_track' | 'off_track' | 'uncertain', reason: string) {
+      const fetchMock = vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({ status, reason }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      return fetchMock;
+    }
+
+    it('short-circuits in non-focusing modes and on Layer 1 privacy URLs with zero LLM calls', async () => {
+      const fetchMock = stubLlmVerdict('off_track', '不应被调用');
+      await updateUserSettings({
+        api: { apiKey: 'sk-test' },
+        customPrivacyRules: ['internal.corp.com'],
+      });
+
+      // Idle mode -> no intervention, no fetch
+      const idleRes = await evaluatePageCheck(1, {
+        url: 'https://www.bilibili.com/video/BV1fun',
+        title: '搞笑视频',
+        pageType: 'content',
+        snippet: '搞笑段子合集',
+      });
+      expect(idleRes.intervention).toBe('none');
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Focusing mode + Layer 1 privacy URLs -> layer: 'privacy', zero fetch
+      await startFocus('查 React 文档', undefined, 1_700_000_000_000);
+
+      for (const privacyUrl of [
+        'http://localhost:5173/app',
+        'https://mail.google.com/mail/u/0/',
+        'https://github.com/login',
+        'https://wiki.internal.corp.com/architecture',
+      ]) {
+        const res = await evaluatePageCheck(1, {
+          url: privacyUrl,
+          title: 'Private',
+          pageType: 'content',
+          snippet: '',
+        });
+        expect(res).toEqual({
+          layer: 'privacy',
+          intervention: 'none',
+        });
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('hits Layer 2 snooze, whitelist, and normalized passedUrlCache while deduplicating onTrackRefs', async () => {
+      const t0 = 1_700_000_000_000;
+      await updateUserSettings({ api: { apiKey: 'sk-test' } });
+      await startFocus('查电路仿真报错', undefined, t0);
+
+      // Seed snoozedTab (tab 7) and whitelistUrl
+      await updateRuntimeState((prev) => ({
+        ...prev,
+        session: prev.session
+          ? {
+              ...prev.session,
+              snoozedTabs: { 7: t0 + 120_000 },
+              whitelistUrls: ['https://www.bilibili.com/video/BV1whitelisted'],
+            }
+          : undefined,
+      }));
+
+      const fetchMock = stubLlmVerdict('on_track', 'LTspice 接地收敛教程');
+
+      // 1. Snooze hit on tab 7 before expiry
+      const snoozeRes = await evaluatePageCheck(
+        7,
+        {
+          url: 'https://weibo.com/12345/post',
+          title: '微博帖子',
+          pageType: 'content',
+          snippet: '随便看看',
+        },
+        t0 + 30_000,
+      );
+      expect(snoozeRes.layer).toBe('snooze');
+      expect(snoozeRes.intervention).toBe('none');
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // 2. Whitelist hit (even when URL carries tracking query parameters)
+      const whitelistRes = await evaluatePageCheck(
+        2,
+        {
+          url: 'https://www.bilibili.com/video/BV1whitelisted/?spm_id_from=333.999&vd_source=xyz',
+          title: '手动白名单视频',
+          pageType: 'content',
+          snippet: '跨学科参考内容',
+        },
+        t0 + 31_000,
+      );
+      expect(whitelistRes.layer).toBe('whitelist');
+      expect(whitelistRes.intervention).toBe('none');
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // 3. First visit to tutorial video -> Layer 3 LLM -> cached + recorded in onTrackRefs & tab history
+      const firstTutorial = await evaluatePageCheck(
+        5,
+        {
+          url: 'https://www.bilibili.com/video/BV1ltspice/?spm_id_from=333.1007',
+          title: 'LTspice 收敛调试教程',
+          pageType: 'content',
+          snippet: '讲解 Timestep too small 解决方案',
+        },
+        t0 + 40_000,
+      );
+      expect(firstTutorial.layer).toBe('llm');
+      expect(firstTutorial.verdict?.status).toBe('on_track');
+      expect(firstTutorial.pill?.indicator).toBe('on_track');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // 4. Second visit with different tracking params & anchor -> hits Layer 2 cache, zero extra LLM call
+      const secondTutorial = await evaluatePageCheck(
+        5,
+        {
+          url: 'https://www.bilibili.com/video/BV1ltspice?utm_source=share#reply1',
+          title: 'LTspice 收敛调试教程',
+          pageType: 'content',
+          snippet: '讲解 Timestep too small 解决方案',
+        },
+        t0 + 50_000,
+      );
+      expect(secondTutorial.layer).toBe('cache');
+      expect(secondTutorial.verdict?.reason).toBe('LTspice 接地收敛教程');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      const state = await getRuntimeState();
+      expect(state.session?.lastOnTrackTabId).toBe(5);
+      expect(state.session?.tabLastOnTrackUrl[5]).toBe(
+        'https://www.bilibili.com/video/BV1ltspice?utm_source=share#reply1',
+      );
+      expect(state.session?.onTrackRefs).toEqual([
+        {
+          title: 'LTspice 收敛调试教程',
+          url: 'https://www.bilibili.com/video/BV1ltspice',
+          visitedAt: t0 + 40_000,
+        },
+      ]);
+    });
+
+    it('never caches infinite-scroll feed pages in passedUrlCache so 60s viewport rechecks catch scrolled off_track content', async () => {
+      const t0 = 1_700_000_000_000;
+      await updateUserSettings({ api: { apiKey: 'sk-test' } });
+      await startFocus('关注 Vite 8 发布技术讨论', undefined, t0);
+
+      // Initial post-grace check on x.com/home sees technical posts -> on_track
+      const fetchFirst = stubLlmVerdict('on_track', '首屏为 Vite 8 技术讨论');
+      const firstFeedCheck = await evaluatePageCheck(
+        3,
+        {
+          url: 'https://x.com/home',
+          title: 'Home / X',
+          pageType: 'feed',
+          snippet: 'Evan You: Vite 8 beta benchmarks and Rolldown integration',
+        },
+        t0 + 45_000,
+      );
+      expect(firstFeedCheck.layer).toBe('llm');
+      expect(firstFeedCheck.verdict?.status).toBe('on_track');
+      expect(fetchFirst).toHaveBeenCalledTimes(1);
+
+      // Feed URL MUST NOT be stored in passedUrlCache
+      const afterFirstState = await getRuntimeState();
+      expect(afterFirstState.session?.passedUrlCache).toEqual({});
+
+      // 60s later user scrolled into unrelated celebrity gossip -> recheck calls LLM instead of hitting cache
+      const fetchSecond = stubLlmVerdict('off_track', '视口内均为娱乐八卦帖子');
+      const recheckRes = await evaluatePageCheck(
+        3,
+        {
+          url: 'https://x.com/home',
+          title: 'Home / X',
+          pageType: 'feed',
+          snippet: '娱乐八卦热搜大盘点 搞笑段子合集',
+          isFeedRecheck: true,
+        },
+        t0 + 105_000,
+      );
+      expect(recheckRes.layer).toBe('llm');
+      expect(recheckRes.verdict?.status).toBe('off_track');
+      expect(recheckRes.pill?.indicator).toBe('off_track');
+      expect(recheckRes.intervention).toBe('soft_nudge');
+      expect(fetchSecond).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not cache degraded Fail-Open verdicts, allowing automatic recovery after API Key is configured', async () => {
+      const t0 = 1_700_000_000_000;
+      // Start with empty API key -> degraded uncertain
+      await updateUserSettings({ api: { apiKey: '' } });
+      await startFocus('阅读 TypeScript 手册', undefined, t0);
+
+      const degradedRes = await evaluatePageCheck(
+        1,
+        {
+          url: 'https://www.typescriptlang.org/docs/handbook/2/generics.html',
+          title: 'TypeScript: Documentation - Generics',
+          pageType: 'content',
+          snippet: 'Generics allow creating reusable type-safe components.',
+        },
+        t0 + 5_000,
+      );
+
+      expect(degradedRes.layer).toBe('llm');
+      expect(degradedRes.verdict?.status).toBe('uncertain');
+      expect(degradedRes.verdict?.degraded).toBe(true);
+      expect(degradedRes.pill?.indicator).toBe('degraded');
+      expect(degradedRes.intervention).toBe('none');
+      expect((await getRuntimeState()).session?.passedUrlCache).toEqual({});
+
+      // User configures API Key -> re-checking the exact same URL invokes LLM and caches non-degraded verdict
+      await updateUserSettings({ api: { apiKey: 'sk-fixed-key' } });
+      const fetchMock = stubLlmVerdict('uncertain', '内容中性偏技术，默认放行');
+
+      const recoveredRes = await evaluatePageCheck(
+        1,
+        {
+          url: 'https://www.typescriptlang.org/docs/handbook/2/generics.html',
+          title: 'TypeScript: Documentation - Generics',
+          pageType: 'content',
+          snippet: 'Generics allow creating reusable type-safe components.',
+        },
+        t0 + 15_000,
+      );
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(recoveredRes.layer).toBe('llm');
+      expect(recoveredRes.verdict?.degraded).toBeUndefined();
+      expect(recoveredRes.pill?.indicator).toBe('on_track');
+
+      // Non-degraded uncertain IS cached on subsequent check
+      const cachedUncertain = await evaluatePageCheck(
+        1,
+        {
+          url: 'https://www.typescriptlang.org/docs/handbook/2/generics.html',
+          title: 'TypeScript: Documentation - Generics',
+          pageType: 'content',
+          snippet: 'Generics allow creating reusable type-safe components.',
+        },
+        t0 + 20_000,
+      );
+      expect(cachedUncertain.layer).toBe('cache');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('tracks consecutiveOffTrackCount across distinct off_track URLs without double-counting the same normalized URL, and resets on on_track', async () => {
+      const t0 = 1_700_000_000_000;
+      await updateUserSettings({ api: { apiKey: 'sk-test' } });
+      await startFocus('写后端接口', undefined, t0);
+
+      stubLlmVerdict('off_track', '网购逛街与后端开发无关');
+
+      // 1st off_track page -> count = 1 -> soft_nudge
+      const firstOff = await evaluatePageCheck(
+        10,
+        {
+          url: 'https://item.taobao.com/item.htm?id=1001&spm=a21bo',
+          title: '新款休闲运动鞋',
+          pageType: 'content',
+          snippet: '限时折扣包邮',
+        },
+        t0 + 10_000,
+      );
+      expect(firstOff.intervention).toBe('soft_nudge');
+      expect(firstOff.softNudgeSec).toBe(30);
+      expect((await getRuntimeState()).session?.consecutiveOffTrackCount).toBe(1);
+
+      // Re-checking the SAME normalized URL (with different tracking query) must NOT increment count to 2
+      const duplicateOff = await evaluatePageCheck(
+        10,
+        {
+          url: 'https://item.taobao.com/item.htm?id=1001&utm_source=copy',
+          title: '新款休闲运动鞋',
+          pageType: 'content',
+          snippet: '限时折扣包邮',
+        },
+        t0 + 12_000,
+      );
+      expect(duplicateOff.intervention).toBe('soft_nudge');
+      expect((await getRuntimeState()).session?.consecutiveOffTrackCount).toBe(1);
+
+      // 2nd DIFFERENT off_track page -> count = 2 -> fullscreen_shield
+      const secondOff = await evaluatePageCheck(
+        11,
+        {
+          url: 'https://www.bilibili.com/video/BV1funny999',
+          title: '爆笑段子合集',
+          pageType: 'content',
+          snippet: '年度搞笑视频盘点',
+        },
+        t0 + 20_000,
+      );
+      expect(secondOff.intervention).toBe('fullscreen_shield');
+      expect(secondOff.shieldTrigger).toBe('consecutive_off_track');
+      expect((await getRuntimeState()).session?.consecutiveOffTrackCount).toBe(2);
+
+      // Returning to an on_track page resets consecutiveOffTrackCount to 0
+      stubLlmVerdict('on_track', 'Node.js 官方 API 文档');
+      const backOnTrack = await evaluatePageCheck(
+        12,
+        {
+          url: 'https://nodejs.org/api/http.html',
+          title: 'HTTP | Node.js Docs',
+          pageType: 'content',
+          snippet: 'http.createServer documentation',
+        },
+        t0 + 30_000,
+      );
+      expect(backOnTrack.intervention).toBe('none');
+      expect((await getRuntimeState()).session?.consecutiveOffTrackCount).toBe(0);
     });
   });
 });
