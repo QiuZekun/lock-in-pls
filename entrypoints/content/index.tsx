@@ -5,6 +5,10 @@ import { IntentCard } from '../../src/components/IntentCard';
 import { SoftNudgeToast } from '../../src/components/SoftNudgeToast';
 import { StatusPill } from '../../src/components/StatusPill';
 import {
+  WrapUpModal,
+  type WrapUpSaveInput,
+} from '../../src/components/WrapUpModal';
+import {
   DEFAULT_RUNTIME_STATE,
   DEFAULT_USER_SETTINGS,
 } from '../../src/constants/defaults';
@@ -31,8 +35,16 @@ import type {
   StatusPillIndicator,
   StatusPillPayload,
 } from '../../src/types/messages';
-import type { RuntimeState, SessionState, UserSettings } from '../../src/types/state';
-import { mergeIntentSuggestions } from '../../src/utils/time';
+import type {
+  RuntimeState,
+  SessionLog,
+  SessionState,
+  UserSettings,
+} from '../../src/types/state';
+import {
+  computeSessionDurationMin,
+  mergeIntentSuggestions,
+} from '../../src/utils/time';
 import './style.css';
 
 /** SPA 路由切换后的 DOM 稳定防抖时长（ms） */
@@ -176,6 +188,7 @@ export default defineContentScript({
       source: 'high_risk_idle',
     };
     let activeIntervention: ActiveInterventionState = { kind: 'none' };
+    let wrapUpSession: SessionState | null = null;
 
     let shadowUi: ShadowRootContentScriptUi<Root> | null = null;
     let reactRoot: Root | null = null;
@@ -732,6 +745,7 @@ export default defineContentScript({
       isCurrentPagePrivacy = true;
       pillOverride = null;
       activeIntervention = { kind: 'none' };
+      wrapUpSession = null;
       stopAllDetection();
       scheduleUiSync();
     }
@@ -907,7 +921,17 @@ export default defineContentScript({
     };
 
     const handleCompleteFocus = async () => {
-      // Phase 1/2: 直接调用 COMPLETE_FOCUS 正常结束并回到 idle，留给 Phase 4 接管收尾弹窗
+      if (settings.preferences.enableWrapUp && runtimeState.session) {
+        const snapshot = runtimeState.session;
+        activeIntervention = { kind: 'none' };
+        pillOverride = null;
+        intentCard = { ...intentCard, open: false };
+        stopAllDetection();
+        wrapUpSession = snapshot;
+        scheduleUiSync();
+        return;
+      }
+
       const res = await sendBackgroundMessage({
         type: 'COMPLETE_FOCUS',
         payload: { skipWrapUp: true },
@@ -915,6 +939,60 @@ export default defineContentScript({
       if (res.ok) {
         applyIncomingRuntimeState(res.data.runtimeState);
       }
+    };
+
+    const handleSaveWrapUp = async ({
+      takeaway,
+      refs,
+      sessionSnapshot,
+    }: WrapUpSaveInput): Promise<SessionLog> => {
+      const res = await sendBackgroundMessage({
+        type: 'COMPLETE_FOCUS',
+        payload: {
+          takeaway,
+          refs,
+          sessionSnapshot,
+        },
+      });
+      if (!res.ok) {
+        throw new Error(res.error);
+      }
+      applyIncomingRuntimeState(res.data.runtimeState);
+      if (res.data.log) {
+        return res.data.log;
+      }
+      const endedAt = Date.now();
+      return {
+        id: sessionSnapshot.id,
+        intent: sessionSnapshot.intent,
+        startedAt: sessionSnapshot.startedAt,
+        endedAt,
+        durationMin: computeSessionDurationMin(sessionSnapshot, endedAt),
+        takeaway,
+        refs,
+        nudgeCount: sessionSnapshot.nudgeCount,
+      };
+    };
+
+    const handleSkipWrapUp = async (sessionSnapshot: SessionState) => {
+      const res = await sendBackgroundMessage({
+        type: 'COMPLETE_FOCUS',
+        payload: {
+          skipWrapUp: true,
+          sessionSnapshot,
+        },
+      });
+      wrapUpSession = null;
+      if (res.ok) {
+        applyIncomingRuntimeState(res.data.runtimeState);
+      } else {
+        scheduleUiSync();
+      }
+    };
+
+    const handleCloseWrapUp = () => {
+      wrapUpSession = null;
+      scheduleUiSync();
     };
 
     const handleCancelFocus = async () => {
@@ -1068,7 +1146,8 @@ export default defineContentScript({
       const showFocusingUi =
         runtimeState.mode === 'focusing' &&
         Boolean(runtimeState.session) &&
-        !isCurrentPagePrivacy;
+        !isCurrentPagePrivacy &&
+        wrapUpSession === null;
 
       reactRoot.render(
         <React.StrictMode>
@@ -1111,21 +1190,32 @@ export default defineContentScript({
                 onSnooze={handleSnoozeCurrentPage}
               />
             )}
-          {intentCard.open && activeIntervention.kind !== 'fullscreen_shield' && (
-            <IntentCard
-              source={intentCard.source}
-              matchedDomain={intentCard.matchedDomain}
-              initialIntent={
-                intentCard.source === 'shortcut' && runtimeState.session
-                  ? runtimeState.session.intent
-                  : ''
-              }
-              suggestions={suggestions}
-              onStartFocus={handleStartFocus}
-              onStartLeisure={handleStartLeisure}
-              onDismiss={handleDismissIntentCard}
+          {wrapUpSession !== null && !isCurrentPagePrivacy && (
+            <WrapUpModal
+              key={wrapUpSession.id}
+              session={wrapUpSession}
+              onSave={handleSaveWrapUp}
+              onSkip={handleSkipWrapUp}
+              onClose={handleCloseWrapUp}
             />
           )}
+          {intentCard.open &&
+            wrapUpSession === null &&
+            activeIntervention.kind !== 'fullscreen_shield' && (
+              <IntentCard
+                source={intentCard.source}
+                matchedDomain={intentCard.matchedDomain}
+                initialIntent={
+                  intentCard.source === 'shortcut' && runtimeState.session
+                    ? runtimeState.session.intent
+                    : ''
+                }
+                suggestions={suggestions}
+                onStartFocus={handleStartFocus}
+                onStartLeisure={handleStartLeisure}
+                onDismiss={handleDismissIntentCard}
+              />
+            )}
         </React.StrictMode>,
       );
     };
@@ -1136,9 +1226,13 @@ export default defineContentScript({
       const showFocusingUi =
         runtimeState.mode === 'focusing' &&
         Boolean(runtimeState.session) &&
-        !isCurrentPagePrivacy;
+        !isCurrentPagePrivacy &&
+        wrapUpSession === null;
 
-      const shouldMount = showFocusingUi || intentCard.open;
+      const shouldMount =
+        showFocusingUi ||
+        intentCard.open ||
+        (wrapUpSession !== null && !isCurrentPagePrivacy);
 
       if (!shouldMount) {
         if (shadowUi) {
@@ -1155,10 +1249,11 @@ export default defineContentScript({
           position: 'inline',
           anchor: 'body',
           onMount: (shadowContainer) => {
-            // 在 React 挂载节点外层兜底拦截输入框与全屏门禁遮罩的键盘事件冒泡，杜绝触发宿主页快捷键
+            // 在 React 挂载节点外层兜底拦截输入框、全屏门禁遮罩及收尾弹窗的键盘事件冒泡，杜绝触发宿主页快捷键
             const stopKeyboardPropagation = (event: Event) => {
               if (
                 activeIntervention.kind === 'fullscreen_shield' ||
+                wrapUpSession !== null ||
                 isInputLikeElement(event.target)
               ) {
                 event.stopPropagation();
@@ -1429,6 +1524,23 @@ export default defineContentScript({
             activeIntervention = { kind: 'none' };
             scheduleUiSync();
           }
+          break;
+        }
+        case 'UI_OPEN_WRAP_UP': {
+          if (
+            isCurrentPagePrivacy ||
+            isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+          ) {
+            return;
+          }
+          activeIntervention = { kind: 'none' };
+          pillOverride = null;
+          intentCard = { ...intentCard, open: false };
+          stopAllDetection();
+          if (wrapUpSession?.id !== message.payload.session.id) {
+            wrapUpSession = message.payload.session;
+          }
+          scheduleUiSync();
           break;
         }
         case 'UI_TRIGGER_PAGE_CHECK': {

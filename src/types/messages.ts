@@ -116,7 +116,12 @@ export interface BackgroundRequestMap {
     response: { runtimeState: RuntimeState };
   };
   COMPLETE_FOCUS: {
-    request: { takeaway?: string; refs?: SessionLogRef[]; skipWrapUp?: boolean };
+    request: {
+      takeaway?: string;
+      refs?: SessionLogRef[];
+      skipWrapUp?: boolean;
+      sessionSnapshot?: SessionState;
+    };
     response: { runtimeState: RuntimeState; log?: SessionLog };
   };
   CANCEL_FOCUS: {

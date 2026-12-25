@@ -174,14 +174,14 @@ lock-in-pls/
 
 **目标**：补齐「完成任务 → 一句话沉淀 + 正事链接 → 丢进 Obsidian」的闭环体验。
 
-- [ ] **4.1 实现 Markdown 生成与导出模块（`src/core/markdown.ts`）**：
+- [x] **4.1 实现 Markdown 生成与导出模块（`src/core/markdown.ts`）**：
   - 按 PRD 规范生成干净 Markdown（日期时间、意图、时长、一句话结论、勾选项参考链接）。
   - 实现一键复制到剪贴板与 `Blob` 触发 `.md` 文件下载（自动清洗文件名非法字符）。
   - 补齐 `tests/markdown.test.ts`。
-- [ ] **4.2 实现收尾弹窗（`src/components/WrapUpModal.tsx`）**：
+- [x] **4.2 实现收尾弹窗（`src/components/WrapUpModal.tsx`）**：
   - 在「完成任务」或专注倒计时归零（且设置开启收尾）时弹出。
   - 输入 20 字结论 + 勾选/取消本次会话记录的 `on_track` 参考链接；提交后写入 `SessionLog`（保留最近 100 条），展示「一键复制 Markdown」「下载 `.md`」「完成关闭」。
-- [ ] **4.3 Popup 历史记录视图**：
+- [x] **4.3 Popup 历史记录视图**：
   - 在 Popup 中新增「最近记录」折叠/切换面板，支持快速回看近期专注记录并随时一键复制 Markdown。
 
 **Phase 4 验收标准（DoD）**：
