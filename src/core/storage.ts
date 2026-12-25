@@ -213,6 +213,10 @@ function cloneSessionState(raw: Record<string, unknown>): SessionState | undefin
       ? { endAt: raw.endAt }
       : {}),
     consecutiveOffTrackCount: pickFiniteNumber(raw.consecutiveOffTrackCount, 0),
+    ...(typeof raw.lastOffTrackNormalizedUrl === 'string' &&
+    raw.lastOffTrackNormalizedUrl.length > 0
+      ? { lastOffTrackNormalizedUrl: raw.lastOffTrackNormalizedUrl }
+      : {}),
     nudgeCount: pickFiniteNumber(raw.nudgeCount, 0),
     ...(typeof raw.lastOnTrackTabId === 'number' &&
     Number.isInteger(raw.lastOnTrackTabId)

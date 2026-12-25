@@ -1,0 +1,260 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  ByokOpenAiProvider,
+  createAiJudgeProvider,
+  JUDGE_SYSTEM_PROMPT,
+  parseJudgeJsonOutput,
+} from '../src/core/llm';
+import type { ApiConfig } from '../src/types/state';
+
+const VALID_API: ApiConfig = {
+  mode: 'byok',
+  baseUrl: 'https://api.openai.com/v1/',
+  apiKey: 'sk-live-secret-key-do-not-leak',
+  model: 'gpt-4o-mini',
+};
+
+describe('Layer 3 BYOK LLM semantic judge client', () => {
+  describe('parseJudgeJsonOutput tolerant JSON extractor', () => {
+    it('parses bare JSON, ```json code fences, <think> blocks, and prose-wrapped JSON while clamping 25-char reasons', () => {
+      expect(
+        parseJudgeJsonOutput(
+          '{"status":"on_track","reason":"LTspice 收敛报错排查教程"}',
+        ),
+      ).toEqual({
+        status: 'on_track',
+        reason: 'LTspice 收敛报错排查教程',
+      });
+
+      expect(
+        parseJudgeJsonOutput(
+          '```json\n{\n  "status": "off_track",\n  "reason": "明星八卦娱乐热搜与当前编程意图无关"\n}\n```',
+        ),
+      ).toEqual({
+        status: 'off_track',
+        reason: '明星八卦娱乐热搜与当前编程意图无关',
+      });
+
+      expect(
+        parseJudgeJsonOutput(
+          '<think>用户正在查 React Hooks，页面标题不太明确，按宁漏勿杀原则输出 uncertain</think>\n结果如下：{"status":"uncertain","reason":"摘要较短难以确认关联性，按宁漏勿杀默认放行不打断用户当前阅读"}，完毕。',
+        ),
+      ).toEqual({
+        status: 'uncertain',
+        // Clamped to 25 Unicode characters
+        reason: '摘要较短难以确认关联性，按宁漏勿杀默认放行不打断用',
+      });
+
+      expect(
+        Array.from(
+          parseJudgeJsonOutput(
+            '{"status":"on_track","reason":"这是一段超过二十五个汉字的超长判定理由用来验证截断逻辑是否严格生效"}',
+          )!.reason,
+        ).length,
+      ).toBeLessThanOrEqual(25);
+
+      expect(parseJudgeJsonOutput('{"status":"invalid_enum","reason":"x"}')).toBeNull();
+      expect(parseJudgeJsonOutput('完全不是 JSON 文本')).toBeNull();
+    });
+  });
+
+  describe('ByokOpenAiProvider & createAiJudgeProvider', () => {
+    it('sends sanitized URL and PRD system prompt, returning structured VerdictRecord', async () => {
+      const fixedNow = 1_700_000_050_000;
+      const fetchMock = vi.fn(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          expect(String(input)).toBe(
+            'https://api.openai.com/v1/chat/completions',
+          );
+          expect(init?.method).toBe('POST');
+          expect(
+            (init?.headers as Record<string, string>).Authorization,
+          ).toBe(`Bearer ${VALID_API.apiKey}`);
+
+          const parsedBody = JSON.parse(String(init?.body)) as {
+            model: string;
+            messages: Array<{ role: string; content: string }>;
+          };
+          expect(parsedBody.model).toBe('gpt-4o-mini');
+          expect(parsedBody.messages[0]?.content).toBe(JUDGE_SYSTEM_PROMPT);
+          expect(parsedBody.messages[0]?.content).toContain('宁漏勿杀');
+          expect(parsedBody.messages[0]?.content).toContain('uncertain');
+
+          // Sensitive query params must be stripped before reaching the LLM
+          const userPrompt = parsedBody.messages[1]?.content ?? '';
+          expect(userPrompt).toContain('查电路仿真报错');
+          expect(userPrompt).toContain('keyword=ltspice');
+          expect(userPrompt).not.toContain('secret_token_999');
+
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content:
+                      '```json\n{"status":"on_track","reason":"搜索 LTspice 仿真收敛资料"}\n```',
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        },
+      );
+
+      const provider = createAiJudgeProvider(VALID_API, {
+        now: () => fixedNow,
+        fetchImpl: fetchMock,
+      });
+      expect(provider).toBeInstanceOf(ByokOpenAiProvider);
+
+      const verdict = await provider.judge({
+        intent: '查电路仿真报错',
+        url: 'https://search.bilibili.com/all?keyword=ltspice&token=secret_token_999&spm_id_from=333.1007',
+        title: 'ltspice - 哔哩哔哩搜索',
+        pageType: 'search',
+        snippet: 'LTspice Timestep too small 收敛失败常见原因与 GND 接地排查教程',
+      });
+
+      expect(verdict).toEqual({
+        status: 'on_track',
+        reason: '搜索 LTspice 仿真收敛资料',
+        judgedAt: fixedNow,
+      });
+      expect(verdict.degraded).toBeUndefined();
+    });
+
+    it('fails open (uncertain + degraded: true) without calling fetch when API Key is missing', async () => {
+      const fetchMock = vi.fn();
+      const provider = createAiJudgeProvider(
+        { ...VALID_API, apiKey: '   ' },
+        { now: () => 1_000, fetchImpl: fetchMock },
+      );
+
+      const verdict = await provider.judge({
+        intent: '写代码',
+        url: 'https://example.com',
+        title: 'Example',
+        pageType: 'content',
+        snippet: 'Hello world',
+      });
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(verdict.status).toBe('uncertain');
+      expect(verdict.degraded).toBe(true);
+      expect(verdict.reason).toContain('API Key');
+    });
+
+    it('fails open on 5-second AbortController timeout without throwing', async () => {
+      vi.useFakeTimers();
+
+      const fetchMock = vi.fn(
+        (_input: RequestInfo | URL, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }),
+      );
+
+      const provider = createAiJudgeProvider(VALID_API, {
+        timeoutMs: 5_000,
+        now: () => 2_000,
+        fetchImpl: fetchMock,
+      });
+
+      const pending = provider.judge({
+        intent: '看文档',
+        url: 'https://react.dev',
+        title: 'React',
+        pageType: 'content',
+        snippet: 'React documentation',
+      });
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      const verdict = await pending;
+      vi.useRealTimers();
+
+      expect(verdict).toEqual({
+        status: 'uncertain',
+        reason: 'AI 检测超时，已默认放行',
+        judgedAt: 2_000,
+        degraded: true,
+      });
+    });
+
+    it('fails open on HTTP 401/500, network failure, and unparseable JSON output', async () => {
+      const makeProvider = (impl: typeof fetch) =>
+        createAiJudgeProvider(VALID_API, {
+          now: () => 3_000,
+          fetchImpl: impl,
+        });
+
+      const http401 = await makeProvider(async () =>
+        new Response('Unauthorized', { status: 401 }),
+      ).judge({
+        intent: '查报错',
+        url: 'https://stackoverflow.com/q/1',
+        title: 'SO',
+        pageType: 'content',
+        snippet: 'StackOverflow answer',
+      });
+      expect(http401.status).toBe('uncertain');
+      expect(http401.degraded).toBe(true);
+      expect(http401.reason).toContain('未授权');
+      expect(http401.reason).not.toContain(VALID_API.apiKey);
+
+      const http500 = await makeProvider(async () =>
+        new Response('Internal Server Error', { status: 502 }),
+      ).judge({
+        intent: '查报错',
+        url: 'https://stackoverflow.com/q/1',
+        title: 'SO',
+        pageType: 'content',
+        snippet: 'StackOverflow answer',
+      });
+      expect(http500.status).toBe('uncertain');
+      expect(http500.degraded).toBe(true);
+
+      const netErr = await makeProvider(async () => {
+        throw new TypeError('Failed to fetch');
+      }).judge({
+        intent: '查报错',
+        url: 'https://stackoverflow.com/q/1',
+        title: 'SO',
+        pageType: 'content',
+        snippet: 'StackOverflow answer',
+      });
+      expect(netErr).toEqual({
+        status: 'uncertain',
+        reason: '网络连接异常，已默认放行',
+        judgedAt: 3_000,
+        degraded: true,
+      });
+
+      const badJson = await makeProvider(async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '抱歉，我无法按格式回答' } }],
+          }),
+          { status: 200 },
+        ),
+      ).judge({
+        intent: '查报错',
+        url: 'https://stackoverflow.com/q/1',
+        title: 'SO',
+        pageType: 'content',
+        snippet: 'StackOverflow answer',
+      });
+      expect(badJson).toEqual({
+        status: 'uncertain',
+        reason: '模型返回格式异常，已放行',
+        judgedAt: 3_000,
+        degraded: true,
+      });
+    });
+  });
+});

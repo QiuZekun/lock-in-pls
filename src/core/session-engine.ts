@@ -1,13 +1,26 @@
 import { MAX_RECENT_INTENTS } from '../constants/defaults';
-import type { StateSnapshot, TestConnectionResult } from '../types/messages';
+import type {
+  CheckPageRequestPayload,
+  CheckPageResponsePayload,
+  DetectedPageType,
+  InterventionAction,
+  StateSnapshot,
+  StatusPillIndicator,
+  StatusPillPayload,
+  TestConnectionResult,
+} from '../types/messages';
 import type {
   ApiConfig,
   HighRiskSiteRule,
+  OnTrackRef,
   RuntimeState,
   SessionLog,
   SessionLogRef,
   SessionState,
+  VerdictRecord,
 } from '../types/state';
+import { createAiJudgeProvider } from './llm';
+import { isPrivacyUrl } from './privacy';
 import {
   appendSessionLog,
   getRuntimeState,
@@ -16,6 +29,14 @@ import {
   updateRuntimeState,
   updateUserSettings,
 } from './storage';
+import {
+  classifyPage,
+  normalizeDomainRule,
+  normalizeUrlForCache,
+  sanitizeUrlForLlm,
+} from './url';
+
+export { normalizeDomainRule };
 
 /** chrome.alarms 定时任务名称常量 */
 export const ALARM_NAMES = {
@@ -50,27 +71,6 @@ export function prependRecentIntent(
       .map((item) => item.trim())
       .filter((item) => item.length > 0 && item !== trimmed),
   ].slice(0, MAX_RECENT_INTENTS);
-}
-
-/**
- * 清洗域名配置字符串（容错处理带协议、路径或首尾点号的输入）
- */
-export function normalizeDomainRule(rawDomain: string): string {
-  const trimmed = rawDomain.trim().toLowerCase();
-  if (!trimmed) return '';
-
-  let candidate = trimmed;
-  if (candidate.includes('://')) {
-    try {
-      candidate = new URL(candidate).hostname.toLowerCase();
-    } catch {
-      // keep raw candidate for fallback cleanup
-    }
-  } else if (candidate.includes('/')) {
-    candidate = candidate.split('/')[0] ?? '';
-  }
-
-  return candidate.replace(/^\.+|\.+$/g, '');
 }
 
 /**
@@ -292,10 +292,11 @@ export async function switchIntent(
     if (prev.mode !== 'focusing' || !prev.session) {
       return prev;
     }
+    const { lastOffTrackNormalizedUrl: _drop, ...restSession } = prev.session;
     return {
       mode: 'focusing',
       session: {
-        ...prev.session,
+        ...restSession,
         intent: trimmedIntent,
         consecutiveOffTrackCount: 0,
         passedUrlCache: {},
@@ -490,6 +491,321 @@ export async function checkIdleHighRisk(
     ...(matchedDomain ? { matchedDomain } : {}),
     expired,
     runtimeState,
+  };
+}
+
+function buildStatusPillPayload(
+  session: SessionState,
+  indicator: StatusPillIndicator,
+  reason?: string,
+): StatusPillPayload {
+  return {
+    indicator,
+    intent: session.intent,
+    startedAt: session.startedAt,
+    ...(session.endAt !== undefined ? { endAt: session.endAt } : {}),
+    ...(reason ? { reason } : {}),
+  };
+}
+
+function upsertOnTrackRef(
+  existing: readonly OnTrackRef[],
+  title: string,
+  normalizedUrl: string,
+  visitedAt: number,
+): OnTrackRef[] {
+  const cleanTitle = title.trim() || normalizedUrl;
+  const foundIdx = existing.findIndex(
+    (item) => normalizeUrlForCache(item.url) === normalizedUrl,
+  );
+
+  if (foundIdx === -1) {
+    return [
+      ...existing,
+      {
+        title: cleanTitle,
+        url: normalizedUrl,
+        visitedAt,
+      },
+    ];
+  }
+
+  return existing.map((item, idx) => {
+    if (idx !== foundIdx) return item;
+    if (item.title === item.url && cleanTitle !== normalizedUrl) {
+      return { ...item, title: cleanTitle };
+    }
+    return item;
+  });
+}
+
+/**
+ * 核心三层页面检测漏斗（Layer 1 隐私直通 -> Layer 2 会话特权与缓存 -> Layer 3 BYOK AI 判定）
+ */
+export async function evaluatePageCheck(
+  tabId: number | undefined,
+  payload: CheckPageRequestPayload,
+  now?: number,
+): Promise<CheckPageResponsePayload> {
+  const checkNow = now ?? Date.now();
+  const [{ runtimeState }, settings] = await Promise.all([
+    reconcileExpiredState(checkNow),
+    getUserSettings(),
+  ]);
+
+  // 0. 非 focusing 态直接放行无干预
+  if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
+    return {
+      layer: 'privacy',
+      intervention: 'none',
+    };
+  }
+
+  // 1. Layer 1｜隐私直通层
+  if (isPrivacyUrl(payload.url, settings.customPrivacyRules)) {
+    return {
+      layer: 'privacy',
+      intervention: 'none',
+    };
+  }
+
+  const sessionSnapshot = runtimeState.session;
+  const normalizedUrl = normalizeUrlForCache(payload.url);
+  const classification = classifyPage(payload.url, settings.highRiskDomains);
+  const isFeedPage =
+    classification.isFeed ||
+    payload.pageType === 'feed' ||
+    (classification.isHighRisk && payload.pageType === 'homepage') ||
+    Boolean(payload.isFeedRecheck);
+
+  // 2. Layer 2｜缓存与特权层：依次检查 snoozedTabs -> whitelistUrls -> 非信息流 passedUrlCache
+  if (tabId !== undefined) {
+    const snoozeUntil = sessionSnapshot.snoozedTabs[tabId];
+    if (typeof snoozeUntil === 'number' && snoozeUntil > checkNow) {
+      return {
+        layer: 'snooze',
+        pill: buildStatusPillPayload(
+          sessionSnapshot,
+          'on_track',
+          '暂停提醒倒计时中',
+        ),
+        intervention: 'none',
+      };
+    }
+  }
+
+  const isWhitelisted = sessionSnapshot.whitelistUrls.some(
+    (entry) =>
+      entry === normalizedUrl || normalizeUrlForCache(entry) === normalizedUrl,
+  );
+  if (isWhitelisted) {
+    const verdict: VerdictRecord = {
+      status: 'on_track',
+      reason: '已标记为本次会话正事',
+      judgedAt: checkNow,
+    };
+    return {
+      layer: 'whitelist',
+      verdict,
+      pill: buildStatusPillPayload(sessionSnapshot, 'on_track', verdict.reason),
+      intervention: 'none',
+    };
+  }
+
+  if (!isFeedPage) {
+    const cached = sessionSnapshot.passedUrlCache[normalizedUrl];
+    if (
+      cached &&
+      (cached.status === 'on_track' ||
+        (cached.status === 'uncertain' && !cached.degraded))
+    ) {
+      let activeSession = sessionSnapshot;
+      if (cached.status === 'on_track') {
+        const updated = await updateRuntimeState((prev) => {
+          if (
+            prev.mode !== 'focusing' ||
+            !prev.session ||
+            prev.session.id !== sessionSnapshot.id
+          ) {
+            return prev;
+          }
+          const { lastOffTrackNormalizedUrl: _drop, ...restSession } =
+            prev.session;
+          const nextTabLast =
+            tabId !== undefined
+              ? { ...prev.session.tabLastOnTrackUrl, [tabId]: payload.url }
+              : prev.session.tabLastOnTrackUrl;
+          return {
+            mode: 'focusing',
+            session: {
+              ...restSession,
+              consecutiveOffTrackCount: 0,
+              ...(tabId !== undefined ? { lastOnTrackTabId: tabId } : {}),
+              tabLastOnTrackUrl: nextTabLast,
+            },
+          };
+        });
+        if (updated.session) {
+          activeSession = updated.session;
+        }
+      }
+
+      return {
+        layer: 'cache',
+        verdict: cached,
+        pill: buildStatusPillPayload(activeSession, 'on_track', cached.reason),
+        intervention: 'none',
+      };
+    }
+  }
+
+  // 3. Layer 3｜AI 语义判定层
+  const effectivePageType: DetectedPageType = payload.isFeedRecheck
+    ? 'feed'
+    : payload.pageType || classification.pageType;
+
+  const provider = createAiJudgeProvider(settings.api, {
+    now: () => now ?? Date.now(),
+  });
+
+  const verdict = await provider.judge({
+    intent: sessionSnapshot.intent,
+    url: sanitizeUrlForLlm(payload.url),
+    title: payload.title,
+    pageType: effectivePageType,
+    snippet: payload.snippet,
+  });
+
+  let sessionStillMatches = false;
+  let computedOffTrackCount = 0;
+
+  const nextRuntimeState = await updateRuntimeState((prev) => {
+    if (
+      prev.mode !== 'focusing' ||
+      !prev.session ||
+      prev.session.id !== sessionSnapshot.id ||
+      prev.session.intent !== sessionSnapshot.intent
+    ) {
+      return prev;
+    }
+
+    sessionStillMatches = true;
+    const prevSession = prev.session;
+
+    if (verdict.status === 'on_track') {
+      const { lastOffTrackNormalizedUrl: _drop, ...restSession } = prevSession;
+      const nextTabLast =
+        tabId !== undefined
+          ? { ...prevSession.tabLastOnTrackUrl, [tabId]: payload.url }
+          : prevSession.tabLastOnTrackUrl;
+      const nextPassedCache = isFeedPage
+        ? prevSession.passedUrlCache
+        : { ...prevSession.passedUrlCache, [normalizedUrl]: verdict };
+
+      return {
+        mode: 'focusing',
+        session: {
+          ...restSession,
+          consecutiveOffTrackCount: 0,
+          ...(tabId !== undefined ? { lastOnTrackTabId: tabId } : {}),
+          tabLastOnTrackUrl: nextTabLast,
+          passedUrlCache: nextPassedCache,
+          onTrackRefs: upsertOnTrackRef(
+            prevSession.onTrackRefs,
+            payload.title,
+            normalizedUrl,
+            verdict.judgedAt,
+          ),
+        },
+      };
+    }
+
+    if (verdict.status === 'uncertain') {
+      // degraded 降级结果不写入 passedUrlCache，方便用户补好 Key 或恢复网络后自动重检
+      if (isFeedPage || verdict.degraded) {
+        return prev;
+      }
+      return {
+        mode: 'focusing',
+        session: {
+          ...prevSession,
+          passedUrlCache: {
+            ...prevSession.passedUrlCache,
+            [normalizedUrl]: verdict,
+          },
+        },
+      };
+    }
+
+    // verdict.status === 'off_track'：同一归一化 URL 不重复叠加连续跑偏计数
+    const isSameOffTrackUrl =
+      prevSession.lastOffTrackNormalizedUrl === normalizedUrl &&
+      prevSession.consecutiveOffTrackCount > 0;
+
+    const nextOffTrackCount = isSameOffTrackUrl
+      ? prevSession.consecutiveOffTrackCount
+      : prevSession.consecutiveOffTrackCount + 1;
+
+    computedOffTrackCount = nextOffTrackCount;
+
+    return {
+      mode: 'focusing',
+      session: {
+        ...prevSession,
+        consecutiveOffTrackCount: nextOffTrackCount,
+        lastOffTrackNormalizedUrl: normalizedUrl,
+      },
+    };
+  });
+
+  if (
+    !sessionStillMatches ||
+    nextRuntimeState.mode !== 'focusing' ||
+    !nextRuntimeState.session
+  ) {
+    return {
+      layer: 'llm',
+      verdict,
+      intervention: 'none',
+    };
+  }
+
+  const activeSession = nextRuntimeState.session;
+
+  if (verdict.status === 'on_track') {
+    return {
+      layer: 'llm',
+      verdict,
+      pill: buildStatusPillPayload(activeSession, 'on_track', verdict.reason),
+      intervention: 'none',
+    };
+  }
+
+  if (verdict.status === 'uncertain') {
+    const indicator: StatusPillIndicator = verdict.degraded
+      ? 'degraded'
+      : 'on_track';
+    return {
+      layer: 'llm',
+      verdict,
+      pill: buildStatusPillPayload(activeSession, indicator, verdict.reason),
+      intervention: 'none',
+    };
+  }
+
+  const isShield = computedOffTrackCount >= 2;
+  const intervention: InterventionAction = isShield
+    ? 'fullscreen_shield'
+    : 'soft_nudge';
+
+  return {
+    layer: 'llm',
+    verdict,
+    pill: buildStatusPillPayload(activeSession, 'off_track', verdict.reason),
+    intervention,
+    ...(isShield
+      ? { shieldTrigger: 'consecutive_off_track' }
+      : { softNudgeSec: settings.preferences.softNudgeSec }),
   };
 }
 

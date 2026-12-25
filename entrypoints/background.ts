@@ -1,8 +1,10 @@
+import { isPrivacyUrl } from '../src/core/privacy';
 import {
   cancelFocus,
   checkIdleHighRisk,
   completeFocus,
   endLeisure,
+  evaluatePageCheck,
   getStateSnapshot,
   handleSessionAlarm,
   reconcileExpiredState,
@@ -12,7 +14,7 @@ import {
   syncExtensionBadge,
   testApiConnection,
 } from '../src/core/session-engine';
-import { getSessionLogs } from '../src/core/storage';
+import { getSessionLogs, getUserSettings } from '../src/core/storage';
 import type {
   BackgroundRequestMessage,
   ContentUiCommandMessage,
@@ -20,7 +22,9 @@ import type {
 } from '../src/types/messages';
 import type { RuntimeState } from '../src/types/state';
 
-function isHttpTabUrl(url: string | undefined): boolean {
+const HISTORY_NOTIFY_DEDUP_MS = 250;
+
+function isHttpTabUrl(url: string | undefined): url is string {
   return Boolean(url && (url.startsWith('http://') || url.startsWith('https://')));
 }
 
@@ -66,6 +70,7 @@ async function initializeServiceWorkerState(): Promise<void> {
 
 async function dispatchBackgroundRequest(
   message: BackgroundRequestMessage,
+  sender: chrome.runtime.MessageSender,
 ): Promise<unknown> {
   switch (message.type) {
     case 'GET_STATE': {
@@ -132,6 +137,10 @@ async function dispatchBackgroundRequest(
       };
     }
 
+    case 'CHECK_PAGE': {
+      return evaluatePageCheck(sender.tab?.id, message.payload);
+    }
+
     case 'TEST_API_CONNECTION': {
       return testApiConnection(message.payload.api);
     }
@@ -143,6 +152,8 @@ async function dispatchBackgroundRequest(
 }
 
 export default defineBackground(() => {
+  const recentHistoryNotify = new Map<number, { url: string; at: number }>();
+
   void initializeServiceWorkerState();
 
   chrome.runtime.onInstalled.addListener(() => {
@@ -161,6 +172,94 @@ export default defineBackground(() => {
       }
     })();
   });
+
+  // 切 Tab 激活：按需通知当前激活的前台 Tab 同步状态并触发检测
+  if (chrome.tabs?.onActivated) {
+    chrome.tabs.onActivated.addListener((activeInfo) => {
+      void (async () => {
+        try {
+          const [{ runtimeState, expired }, settings] = await Promise.all([
+            reconcileExpiredState(),
+            getUserSettings(),
+          ]);
+
+          if (expired) {
+            await broadcastRuntimeState(runtimeState);
+            return;
+          }
+
+          if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
+            return;
+          }
+
+          const tab = await chrome.tabs.get(activeInfo.tabId);
+          if (!tab || !isHttpTabUrl(tab.url)) {
+            return;
+          }
+
+          if (isPrivacyUrl(tab.url, settings.customPrivacyRules)) {
+            return;
+          }
+
+          await sendTabUiCommand(activeInfo.tabId, {
+            type: 'UI_TRIGGER_PAGE_CHECK',
+            payload: {
+              reason: 'tab_activated',
+              url: tab.url,
+            },
+          });
+        } catch {
+          // Tab may be closed or inaccessible before get() resolves
+        }
+      })();
+    });
+  }
+
+  // SPA History 路由变更监听（仅处理主框架 frameId === 0，避免内嵌 iframe 误触）
+  if (chrome.webNavigation?.onHistoryStateUpdated) {
+    chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
+      if (details.frameId !== 0 || !isHttpTabUrl(details.url)) {
+        return;
+      }
+
+      const now = Date.now();
+      const last = recentHistoryNotify.get(details.tabId);
+      if (
+        last &&
+        last.url === details.url &&
+        now - last.at < HISTORY_NOTIFY_DEDUP_MS
+      ) {
+        return;
+      }
+      recentHistoryNotify.set(details.tabId, { url: details.url, at: now });
+
+      void (async () => {
+        const { runtimeState, expired } = await reconcileExpiredState();
+        if (expired) {
+          await broadcastRuntimeState(runtimeState);
+          return;
+        }
+
+        if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
+          return;
+        }
+
+        await sendTabUiCommand(details.tabId, {
+          type: 'UI_TRIGGER_PAGE_CHECK',
+          payload: {
+            reason: 'history_state_updated',
+            url: details.url,
+          },
+        });
+      })();
+    });
+  }
+
+  if (chrome.tabs?.onRemoved) {
+    chrome.tabs.onRemoved.addListener((tabId) => {
+      recentHistoryNotify.delete(tabId);
+    });
+  }
 
   chrome.commands.onCommand.addListener((command) => {
     if (command !== 'toggle-focus') return;
@@ -190,7 +289,7 @@ export default defineBackground(() => {
   chrome.runtime.onMessage.addListener(
     (
       rawMessage: unknown,
-      _sender: chrome.runtime.MessageSender,
+      sender: chrome.runtime.MessageSender,
       sendResponse: (response: MessageEnvelope<unknown>) => void,
     ) => {
       if (
@@ -205,6 +304,7 @@ export default defineBackground(() => {
         try {
           const data = await dispatchBackgroundRequest(
             rawMessage as BackgroundRequestMessage,
+            sender,
           );
           sendResponse({ ok: true, data });
         } catch (error) {
