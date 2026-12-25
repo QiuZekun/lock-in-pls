@@ -1,6 +1,8 @@
 import React from 'react';
 import ReactDOM, { type Root } from 'react-dom/client';
+import { FullscreenShield } from '../../src/components/FullscreenShield';
 import { IntentCard } from '../../src/components/IntentCard';
+import { SoftNudgeToast } from '../../src/components/SoftNudgeToast';
 import { StatusPill } from '../../src/components/StatusPill';
 import {
   DEFAULT_RUNTIME_STATE,
@@ -25,6 +27,7 @@ import {
 import type {
   CheckPageRequestPayload,
   ContentUiCommandMessage,
+  ShieldTriggerReason,
   StatusPillIndicator,
   StatusPillPayload,
 } from '../../src/types/messages';
@@ -65,6 +68,25 @@ interface IntentCardUiState {
   source: 'shortcut' | 'high_risk_idle';
   matchedDomain?: string;
 }
+
+type ActiveInterventionState =
+  | { kind: 'none' }
+  | {
+      kind: 'soft_nudge';
+      url: string;
+      normalizedUrl: string;
+      reason: string;
+      countdownSec: number;
+    }
+  | {
+      kind: 'fullscreen_shield';
+      url: string;
+      normalizedUrl: string;
+      intent: string;
+      reason: string;
+      startedAt: number;
+      trigger: ShieldTriggerReason;
+    };
 
 function isInputLikeElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
@@ -153,6 +175,7 @@ export default defineContentScript({
       open: false,
       source: 'high_risk_idle',
     };
+    let activeIntervention: ActiveInterventionState = { kind: 'none' };
 
     let shadowUi: ShadowRootContentScriptUi<Root> | null = null;
     let reactRoot: Root | null = null;
@@ -298,7 +321,8 @@ export default defineContentScript({
         if (
           document.visibilityState !== 'visible' ||
           inFlightRouteKey !== null ||
-          pendingRouteKey !== null
+          pendingRouteKey !== null ||
+          activeIntervention.kind === 'fullscreen_shield'
         ) {
           return;
         }
@@ -407,6 +431,7 @@ export default defineContentScript({
       }
 
       if (!res.ok) {
+        activeIntervention = { kind: 'none' };
         pillOverride = createLocalPillPayload(
           runtimeState.session,
           'degraded',
@@ -451,7 +476,51 @@ export default defineContentScript({
           resolvedReason,
         );
 
-      // 3. 输出干净的结构化控制台日志（绝不包含 API Key，URL 经脱敏处理）
+      // 3. 消费 intervention 指令更新页面软提醒或全屏遮罩
+      if (res.data.intervention === 'fullscreen_shield') {
+        activeIntervention = {
+          kind: 'fullscreen_shield',
+          url: targetUrl,
+          normalizedUrl,
+          intent: runtimeState.session.intent,
+          reason: resolvedReason || '当前页面内容与本次专注意图无关',
+          startedAt: runtimeState.session.startedAt,
+          trigger: res.data.shieldTrigger ?? 'consecutive_off_track',
+        };
+      } else if (res.data.intervention === 'soft_nudge') {
+        // 若当前已在展示全屏遮罩，保持门禁不降级为软提醒
+        if (activeIntervention.kind === 'fullscreen_shield') {
+          activeIntervention = {
+            ...activeIntervention,
+            url: targetUrl,
+            normalizedUrl,
+            intent: runtimeState.session.intent,
+            reason: resolvedReason || activeIntervention.reason,
+          };
+        } else if (
+          activeIntervention.kind === 'soft_nudge' &&
+          activeIntervention.normalizedUrl === normalizedUrl
+        ) {
+          activeIntervention = {
+            ...activeIntervention,
+            url: targetUrl,
+            reason: resolvedReason || activeIntervention.reason,
+          };
+        } else {
+          activeIntervention = {
+            kind: 'soft_nudge',
+            url: targetUrl,
+            normalizedUrl,
+            reason: resolvedReason || '当前页面疑似偏离专注意图',
+            countdownSec:
+              res.data.softNudgeSec ?? settings.preferences.softNudgeSec,
+          };
+        }
+      } else {
+        activeIntervention = { kind: 'none' };
+      }
+
+      // 4. 输出干净的结构化控制台日志（绝不包含 API Key，URL 经脱敏处理）
       console.info('[lock-in-pls] Check result', {
         layer: res.data.layer,
         status: verdict?.status ?? 'on_track',
@@ -662,6 +731,7 @@ export default defineContentScript({
     function enterPrivacyPassThrough() {
       isCurrentPagePrivacy = true;
       pillOverride = null;
+      activeIntervention = { kind: 'none' };
       stopAllDetection();
       scheduleUiSync();
     }
@@ -674,6 +744,7 @@ export default defineContentScript({
 
       if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
         isCurrentPagePrivacy = false;
+        activeIntervention = { kind: 'none' };
         stopAllDetection();
         scheduleUiSync();
         return;
@@ -723,6 +794,13 @@ export default defineContentScript({
       // - 普通内容页：直接送检（命中后台 Layer 2 缓存极速返回并更新最近正事 Tab，或对 degraded/off_track 重检）
       // - 信息流页：已完成首检且非 degraded 时交由 60s 可见停留重检接管，避免切 Tab 频繁消耗 Token
       if (options.trigger === 'tab_activated') {
+        if (
+          activeIntervention.kind === 'fullscreen_shield' &&
+          activeIntervention.normalizedUrl === trackedNormalizedUrl
+        ) {
+          scheduleUiSync();
+          return;
+        }
         if (
           currentClassification.isFeed &&
           pillOverride !== null &&
@@ -775,7 +853,9 @@ export default defineContentScript({
         return;
       }
 
-      // 真实 SPA 路由切换：重置旧路由挂起状态并启动新路由判定
+      // 真实 SPA 路由切换：清理旧页面软提醒/全屏遮罩与挂起状态，启动新路由判定
+      activeIntervention = { kind: 'none' };
+      pillOverride = null;
       clearPendingSettle();
       clearGracePeriod();
       clearFeedRecheck();
@@ -862,6 +942,121 @@ export default defineContentScript({
       });
     };
 
+    const handleSoftNudgeExpired = async () => {
+      if (
+        ctx.isInvalid ||
+        runtimeState.mode !== 'focusing' ||
+        !runtimeState.session ||
+        isCurrentPagePrivacy
+      ) {
+        activeIntervention = { kind: 'none' };
+        scheduleUiSync();
+        return;
+      }
+
+      const expiredUrl = window.location.href;
+      const expiredNormalizedUrl = normalizeUrlForCache(expiredUrl);
+      const currentReason =
+        activeIntervention.kind !== 'none'
+          ? activeIntervention.reason
+          : (pillOverride?.reason ?? '当前页面内容与本次专注意图无关');
+
+      const res = await sendBackgroundMessage({
+        type: 'SOFT_NUDGE_EXPIRED',
+        payload: { url: expiredUrl },
+      });
+
+      if (
+        ctx.isInvalid ||
+        runtimeState.mode !== 'focusing' ||
+        !runtimeState.session ||
+        isCurrentPagePrivacy ||
+        normalizeUrlForCache(window.location.href) !== expiredNormalizedUrl
+      ) {
+        return;
+      }
+
+      if (res.ok && res.data.shouldShowShield) {
+        pillOverride = createLocalPillPayload(
+          runtimeState.session,
+          'off_track',
+          currentReason,
+        );
+        activeIntervention = {
+          kind: 'fullscreen_shield',
+          url: expiredUrl,
+          normalizedUrl: expiredNormalizedUrl,
+          intent: runtimeState.session.intent,
+          reason: currentReason,
+          startedAt: runtimeState.session.startedAt,
+          trigger: 'soft_nudge_timeout',
+        };
+      } else {
+        activeIntervention = { kind: 'none' };
+      }
+
+      scheduleUiSync();
+    };
+
+    const handleBackToWork = async () => {
+      const currentUrl = window.location.href;
+      const res = await sendBackgroundMessage({
+        type: 'BACK_TO_WORK',
+        payload: { currentUrl },
+      });
+      if (res.ok) {
+        activeIntervention = { kind: 'none' };
+        scheduleUiSync();
+      }
+    };
+
+    const handleWhitelistCurrentPage = async () => {
+      const currentUrl = window.location.href;
+      const currentTitle = document.title || '';
+      const res = await sendBackgroundMessage({
+        type: 'WHITELIST_CURRENT_PAGE',
+        payload: { url: currentUrl, title: currentTitle },
+      });
+      if (res.ok) {
+        activeIntervention = { kind: 'none' };
+        if (res.data.runtimeState.session) {
+          pillOverride = createLocalPillPayload(
+            res.data.runtimeState.session,
+            'on_track',
+            '已标记为本次会话正事',
+          );
+        }
+        applyIncomingRuntimeState(res.data.runtimeState);
+      }
+    };
+
+    const handleSnoozeCurrentPage = async () => {
+      const currentUrl = window.location.href;
+      const currentReason =
+        activeIntervention.kind !== 'none'
+          ? activeIntervention.reason
+          : pillOverride?.reason;
+      const res = await sendBackgroundMessage({
+        type: 'SNOOZE_CURRENT_PAGE',
+        payload: {
+          url: currentUrl,
+          durationSec: settings.preferences.snoozeSec,
+          ...(currentReason ? { reason: currentReason } : {}),
+        },
+      });
+      if (res.ok) {
+        activeIntervention = { kind: 'none' };
+        if (res.data.runtimeState.session) {
+          pillOverride = createLocalPillPayload(
+            res.data.runtimeState.session,
+            'on_track',
+            '暂停提醒倒计时中',
+          );
+        }
+        applyIncomingRuntimeState(res.data.runtimeState);
+      }
+    };
+
     const renderReactTree = () => {
       if (!reactRoot) return;
 
@@ -870,14 +1065,14 @@ export default defineContentScript({
         settings.presetIntents,
       );
 
-      const showPill =
+      const showFocusingUi =
         runtimeState.mode === 'focusing' &&
         Boolean(runtimeState.session) &&
         !isCurrentPagePrivacy;
 
       reactRoot.render(
         <React.StrictMode>
-          {showPill && runtimeState.session && (
+          {showFocusingUi && runtimeState.session && (
             <StatusPill
               session={runtimeState.session}
               indicator={pillOverride?.indicator ?? 'on_track'}
@@ -888,7 +1083,35 @@ export default defineContentScript({
               onTimerExpired={handleTimerExpired}
             />
           )}
-          {intentCard.open && (
+          {showFocusingUi &&
+            runtimeState.session &&
+            activeIntervention.kind === 'soft_nudge' && (
+              <SoftNudgeToast
+                nudgeKey={`${runtimeState.session.id}::${runtimeState.session.intent}::${activeIntervention.normalizedUrl}`}
+                intent={runtimeState.session.intent}
+                reason={activeIntervention.reason}
+                countdownSec={activeIntervention.countdownSec}
+                onBackToWork={handleBackToWork}
+                onWhitelist={handleWhitelistCurrentPage}
+                onExpired={handleSoftNudgeExpired}
+              />
+            )}
+          {showFocusingUi &&
+            runtimeState.session &&
+            activeIntervention.kind === 'fullscreen_shield' && (
+              <FullscreenShield
+                intent={runtimeState.session.intent}
+                reason={activeIntervention.reason}
+                startedAt={runtimeState.session.startedAt}
+                endAt={runtimeState.session.endAt}
+                trigger={activeIntervention.trigger}
+                snoozeSec={settings.preferences.snoozeSec}
+                onBackToWork={handleBackToWork}
+                onWhitelist={handleWhitelistCurrentPage}
+                onSnooze={handleSnoozeCurrentPage}
+              />
+            )}
+          {intentCard.open && activeIntervention.kind !== 'fullscreen_shield' && (
             <IntentCard
               source={intentCard.source}
               matchedDomain={intentCard.matchedDomain}
@@ -910,12 +1133,12 @@ export default defineContentScript({
     const syncUiMount = async () => {
       if (ctx.isInvalid) return;
 
-      const showPill =
+      const showFocusingUi =
         runtimeState.mode === 'focusing' &&
         Boolean(runtimeState.session) &&
         !isCurrentPagePrivacy;
 
-      const shouldMount = showPill || intentCard.open;
+      const shouldMount = showFocusingUi || intentCard.open;
 
       if (!shouldMount) {
         if (shadowUi) {
@@ -932,9 +1155,12 @@ export default defineContentScript({
           position: 'inline',
           anchor: 'body',
           onMount: (shadowContainer) => {
-            // 在 React 挂载节点外层兜底拦截所有输入框键盘事件冒泡，杜绝触发宿主页快捷键
+            // 在 React 挂载节点外层兜底拦截输入框与全屏门禁遮罩的键盘事件冒泡，杜绝触发宿主页快捷键
             const stopKeyboardPropagation = (event: Event) => {
-              if (isInputLikeElement(event.target)) {
+              if (
+                activeIntervention.kind === 'fullscreen_shield' ||
+                isInputLikeElement(event.target)
+              ) {
                 event.stopPropagation();
               }
             };
@@ -987,6 +1213,7 @@ export default defineContentScript({
 
       if (nextState.mode !== 'focusing' || !nextState.session) {
         pillOverride = null;
+        activeIntervention = { kind: 'none' };
         isCurrentPagePrivacy = false;
         stopAllDetection();
         scheduleUiSync();
@@ -1000,6 +1227,7 @@ export default defineContentScript({
 
       if (sessionChanged) {
         pillOverride = null;
+        activeIntervention = { kind: 'none' };
         stopAllDetection();
         // 仅当前台可见标签页或当前交互页立即启动检测；后台非活跃 Tab 留待 onActivated 按需检测
         if (document.visibilityState === 'visible') {
@@ -1012,6 +1240,23 @@ export default defineContentScript({
           scheduleUiSync();
         }
         return;
+      }
+
+      // 若同一归一化 URL 已在其他标签页被标记为「这页算正事」，自动撤销本页软提醒或遮罩
+      if (activeIntervention.kind !== 'none') {
+        const targetNorm = activeIntervention.normalizedUrl;
+        const nowWhitelisted = nextState.session.whitelistUrls.some(
+          (entry) =>
+            entry === targetNorm || normalizeUrlForCache(entry) === targetNorm,
+        );
+        if (nowWhitelisted) {
+          activeIntervention = { kind: 'none' };
+          pillOverride = createLocalPillPayload(
+            nextState.session,
+            'on_track',
+            '已标记为本次会话正事',
+          );
+        }
       }
 
       scheduleUiSync();
@@ -1113,6 +1358,75 @@ export default defineContentScript({
         case 'UI_UPDATE_STATUS_PILL': {
           if (!isCurrentPagePrivacy) {
             pillOverride = message.payload;
+            scheduleUiSync();
+          }
+          break;
+        }
+        case 'UI_SHOW_SOFT_NUDGE': {
+          if (
+            runtimeState.mode !== 'focusing' ||
+            !runtimeState.session ||
+            isCurrentPagePrivacy ||
+            isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+          ) {
+            return;
+          }
+          const currentNorm = normalizeUrlForCache(window.location.href);
+          const targetNorm = normalizeUrlForCache(message.payload.url);
+          if (targetNorm && targetNorm !== currentNorm) {
+            return;
+          }
+          pillOverride = createLocalPillPayload(
+            runtimeState.session,
+            'off_track',
+            message.payload.reason,
+          );
+          if (activeIntervention.kind !== 'fullscreen_shield') {
+            activeIntervention = {
+              kind: 'soft_nudge',
+              url: window.location.href,
+              normalizedUrl: currentNorm,
+              reason: message.payload.reason,
+              countdownSec: message.payload.countdownSec,
+            };
+          }
+          scheduleUiSync();
+          break;
+        }
+        case 'UI_SHOW_FULLSCREEN_SHIELD': {
+          if (
+            isCurrentPagePrivacy ||
+            isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+          ) {
+            return;
+          }
+          const currentNorm = normalizeUrlForCache(window.location.href);
+          const targetNorm = normalizeUrlForCache(message.payload.url);
+          if (targetNorm && targetNorm !== currentNorm) {
+            return;
+          }
+          if (runtimeState.session) {
+            pillOverride = createLocalPillPayload(
+              runtimeState.session,
+              'off_track',
+              message.payload.reason,
+            );
+          }
+          activeIntervention = {
+            kind: 'fullscreen_shield',
+            url: window.location.href,
+            normalizedUrl: currentNorm,
+            intent: message.payload.intent,
+            reason: message.payload.reason,
+            startedAt: message.payload.startedAt,
+            trigger: message.payload.trigger,
+          };
+          scheduleUiSync();
+          break;
+        }
+        case 'UI_DISMISS_INTERVENTION': {
+          if (activeIntervention.kind !== 'none') {
+            activeIntervention = { kind: 'none' };
             scheduleUiSync();
           }
           break;

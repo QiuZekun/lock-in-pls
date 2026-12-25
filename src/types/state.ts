@@ -68,6 +68,13 @@ export interface OnTrackRef {
   visitedAt: number;
 }
 
+/** Tab 级 Snooze 持久化元数据（兼容 MV3 Service Worker 休眠唤醒后校验原跑偏页与理由） */
+export interface SnoozedTabMeta {
+  normalizedUrl: string;
+  reason: string;
+  snoozeUntil: number;
+}
+
 /** 专注会话运行态 */
 export interface SessionState {
   id: string;
@@ -79,6 +86,10 @@ export interface SessionState {
   consecutiveOffTrackCount: number;
   /** 最近一次判为 off_track 的归一化 URL（避免同一跑偏页重检重复累加连续计数） */
   lastOffTrackNormalizedUrl?: string;
+  /** 最近一次已计入 nudgeCount 的拦截页面归一化 URL（避免同一跑偏拦截事件重复累加） */
+  lastShieldCountedUrl?: string;
+  /** 当前会话判为 off_track 的归一化 URL -> 理由映射 */
+  offTrackReasons?: Record<string, string>;
   /** 本次拉回次数 */
   nudgeCount: number;
   /** 最近一次正事 Tab ID */
@@ -91,6 +102,8 @@ export interface SessionState {
   whitelistUrls: string[];
   /** tabId -> snooze 到期时间戳（ms） */
   snoozedTabs: Record<number, number>;
+  /** tabId -> snooze 时的原归一化 URL 与理由元数据 */
+  snoozedTabMeta?: Record<number, SnoozedTabMeta>;
   /** 收尾附带正事链接 */
   onTrackRefs: OnTrackRef[];
 }

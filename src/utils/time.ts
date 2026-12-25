@@ -1,5 +1,7 @@
+import type { SessionState } from '../types/state';
+
 /**
- * 计时格式化与意图标签合并工具函数
+ * 计时格式化、会话统计与意图标签合并工具函数
  */
 
 function formatSecondsAsClock(totalSeconds: number): string {
@@ -46,4 +48,39 @@ export function mergeIntentSuggestions(
   }
 
   return result;
+}
+
+/** 根据 settings.preferences.snoozeSec 动态格式化「再看 X 分钟/秒」按钮文案 */
+export function formatSnoozeButtonLabel(snoozeSec: number): string {
+  const safeSec =
+    Number.isFinite(snoozeSec) && snoozeSec > 0 ? Math.round(snoozeSec) : 120;
+
+  if (safeSec < 60) {
+    return `再看 ${safeSec} 秒`;
+  }
+
+  if (safeSec % 60 === 0) {
+    return `再看 ${safeSec / 60} 分钟`;
+  }
+
+  const mins = Math.floor(safeSec / 60);
+  const secs = safeSec % 60;
+  return `再看 ${mins} 分 ${secs} 秒`;
+}
+
+/** 统计当前专注会话已放行的去重页面数（缓存非跑偏页 + 白名单 + 正事参考链接） */
+export function countAllowedPages(session: SessionState): number {
+  const urls = new Set<string>();
+  for (const [url, verdict] of Object.entries(session.passedUrlCache)) {
+    if (verdict.status !== 'off_track') {
+      urls.add(url);
+    }
+  }
+  for (const url of session.whitelistUrls) {
+    urls.add(url);
+  }
+  for (const ref of session.onTrackRefs) {
+    urls.add(ref.url);
+  }
+  return urls.size;
 }

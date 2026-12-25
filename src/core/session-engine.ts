@@ -1,9 +1,11 @@
-import { MAX_RECENT_INTENTS } from '../constants/defaults';
+import { DEFAULT_PREFERENCES, MAX_RECENT_INTENTS } from '../constants/defaults';
 import type {
   CheckPageRequestPayload,
   CheckPageResponsePayload,
+  ContentUiCommandMessage,
   DetectedPageType,
   InterventionAction,
+  SmartFallbackStrategy,
   StateSnapshot,
   StatusPillIndicator,
   StatusPillPayload,
@@ -17,6 +19,7 @@ import type {
   SessionLog,
   SessionLogRef,
   SessionState,
+  SnoozedTabMeta,
   VerdictRecord,
 } from '../types/state';
 import { createAiJudgeProvider } from './llm';
@@ -44,6 +47,24 @@ export const ALARM_NAMES = {
   LEISURE_END: 'lock-in-pls:leisure-end',
   BADGE_TICK: 'lock-in-pls:badge-tick',
 } as const;
+
+export const SNOOZE_ALARM_PREFIX = 'lock-in-pls:snooze:';
+
+export function buildSnoozeAlarmName(tabId: number): string {
+  return `${SNOOZE_ALARM_PREFIX}${tabId}`;
+}
+
+export function parseSnoozeAlarmTabId(alarmName: string): number | undefined {
+  if (!alarmName.startsWith(SNOOZE_ALARM_PREFIX)) {
+    return undefined;
+  }
+  const raw = alarmName.slice(SNOOZE_ALARM_PREFIX.length);
+  if (!/^\d+$/.test(raw)) {
+    return undefined;
+  }
+  const tabId = Number(raw);
+  return Number.isSafeInteger(tabId) ? tabId : undefined;
+}
 
 export const API_TEST_TIMEOUT_MS = 5_000;
 
@@ -108,6 +129,47 @@ export function matchHighRiskDomain(
   return undefined;
 }
 
+async function clearAllSnoozeAlarms(): Promise<void> {
+  if (typeof chrome === 'undefined' || !chrome.alarms?.clear) {
+    return;
+  }
+
+  const alarmNamesToClear = new Set<string>();
+
+  if (typeof chrome.alarms.getAll === 'function') {
+    try {
+      const allAlarms = await chrome.alarms.getAll();
+      for (const alarm of allAlarms) {
+        if (alarm.name.startsWith(SNOOZE_ALARM_PREFIX)) {
+          alarmNamesToClear.add(alarm.name);
+        }
+      }
+    } catch {
+      // Fall back to persisted snoozedTabs keys below
+    }
+  }
+
+  try {
+    const current = await getRuntimeState();
+    if (current.session) {
+      for (const key of Object.keys(current.session.snoozedTabs)) {
+        const tabId = Number(key);
+        if (Number.isInteger(tabId)) {
+          alarmNamesToClear.add(buildSnoozeAlarmName(tabId));
+        }
+      }
+    }
+  } catch {
+    // Ignore storage read failure during teardown
+  }
+
+  if (alarmNamesToClear.size > 0) {
+    await Promise.all(
+      Array.from(alarmNamesToClear).map((name) => chrome.alarms.clear(name)),
+    );
+  }
+}
+
 async function clearSessionAlarms(): Promise<void> {
   if (typeof chrome === 'undefined' || !chrome.alarms?.clear) {
     return;
@@ -116,6 +178,7 @@ async function clearSessionAlarms(): Promise<void> {
     chrome.alarms.clear(ALARM_NAMES.FOCUS_END),
     chrome.alarms.clear(ALARM_NAMES.LEISURE_END),
     chrome.alarms.clear(ALARM_NAMES.BADGE_TICK),
+    clearAllSnoozeAlarms(),
   ]);
 }
 
@@ -288,11 +351,19 @@ export async function switchIntent(
     throw new Error('当前未处于专注状态，无法切换意图');
   }
 
+  await clearAllSnoozeAlarms();
+
   const runtimeState = await updateRuntimeState((prev) => {
     if (prev.mode !== 'focusing' || !prev.session) {
       return prev;
     }
-    const { lastOffTrackNormalizedUrl: _drop, ...restSession } = prev.session;
+    const {
+      lastOffTrackNormalizedUrl: _dropOffTrack,
+      lastShieldCountedUrl: _dropCounted,
+      offTrackReasons: _dropReasons,
+      snoozedTabMeta: _dropSnoozeMeta,
+      ...restSession
+    } = prev.session;
     return {
       mode: 'focusing',
       session: {
@@ -300,6 +371,7 @@ export async function switchIntent(
         intent: trimmedIntent,
         consecutiveOffTrackCount: 0,
         passedUrlCache: {},
+        snoozedTabs: {},
       },
     };
   });
@@ -424,13 +496,227 @@ export async function endLeisure(
   return runtimeState;
 }
 
+export interface HandleSessionAlarmResult {
+  runtimeState: RuntimeState;
+  expired: boolean;
+  snoozeShieldCommand?: {
+    tabId: number;
+    command: Extract<
+      ContentUiCommandMessage,
+      { type: 'UI_SHOW_FULLSCREEN_SHIELD' }
+    >;
+  };
+}
+
+function isHttpUrl(url: string | undefined): url is string {
+  return Boolean(
+    url && (url.startsWith('http://') || url.startsWith('https://')),
+  );
+}
+
+function isUrlWhitelisted(
+  whitelistUrls: readonly string[],
+  normalizedUrl: string,
+): boolean {
+  return whitelistUrls.some(
+    (entry) =>
+      entry === normalizedUrl || normalizeUrlForCache(entry) === normalizedUrl,
+  );
+}
+
+function omitNumericRecordKey<T>(
+  record: Record<number, T> | undefined,
+  keyToOmit: number,
+): Record<number, T> {
+  if (!record) return {};
+  const next: Record<number, T> = {};
+  for (const [k, v] of Object.entries(record)) {
+    const numKey = Number(k);
+    if (numKey !== keyToOmit) {
+      next[numKey] = v;
+    }
+  }
+  return next;
+}
+
+async function handleSnoozeExpiredAlarm(
+  tabId: number,
+  now: number,
+): Promise<HandleSessionAlarmResult> {
+  const reconciled = await reconcileExpiredState(now);
+  if (reconciled.expired) {
+    return reconciled;
+  }
+
+  const [current, settings] = await Promise.all([
+    getRuntimeState(),
+    getUserSettings(),
+  ]);
+
+  if (current.mode !== 'focusing' || !current.session) {
+    return { runtimeState: current, expired: false };
+  }
+
+  const existingSnoozeUntil = current.session.snoozedTabs[tabId];
+  // 若该 Tab 在旧 alarm 触发前已重新设置了更晚的 snooze，忽略本次旧 alarm
+  if (
+    typeof existingSnoozeUntil === 'number' &&
+    existingSnoozeUntil > now
+  ) {
+    return { runtimeState: current, expired: false };
+  }
+
+  const savedMeta: SnoozedTabMeta | undefined =
+    current.session.snoozedTabMeta?.[tabId];
+
+  // 先清理该 Tab 已到期的 snoozedTabs 与 snoozedTabMeta 记录
+  let nextState = await updateRuntimeState((prev) => {
+    if (prev.mode !== 'focusing' || !prev.session) {
+      return prev;
+    }
+    const currentUntil = prev.session.snoozedTabs[tabId];
+    if (typeof currentUntil === 'number' && currentUntil > now) {
+      return prev;
+    }
+    const nextSnoozedTabs = omitNumericRecordKey(
+      prev.session.snoozedTabs,
+      tabId,
+    );
+    const nextSnoozedMeta = omitNumericRecordKey(
+      prev.session.snoozedTabMeta,
+      tabId,
+    );
+    const { snoozedTabMeta: _dropMeta, ...restSession } = prev.session;
+    return {
+      mode: 'focusing',
+      session: {
+        ...restSession,
+        snoozedTabs: nextSnoozedTabs,
+        ...(Object.keys(nextSnoozedMeta).length > 0
+          ? { snoozedTabMeta: nextSnoozedMeta }
+          : {}),
+      },
+    };
+  });
+
+  if (
+    nextState.mode !== 'focusing' ||
+    !nextState.session ||
+    typeof chrome === 'undefined' ||
+    !chrome.tabs?.get
+  ) {
+    return { runtimeState: nextState, expired: false };
+  }
+
+  let tab: chrome.tabs.Tab | undefined;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    // Tab 已被关闭，直接结束
+    return { runtimeState: nextState, expired: false };
+  }
+
+  if (!tab || !isHttpUrl(tab.url)) {
+    return { runtimeState: nextState, expired: false };
+  }
+
+  if (isPrivacyUrl(tab.url, settings.customPrivacyRules)) {
+    return { runtimeState: nextState, expired: false };
+  }
+
+  const currentNormalizedUrl = normalizeUrlForCache(tab.url);
+  const expectedNormalizedUrl =
+    savedMeta?.normalizedUrl ?? nextState.session.lastOffTrackNormalizedUrl;
+
+  if (!expectedNormalizedUrl || currentNormalizedUrl !== expectedNormalizedUrl) {
+    return { runtimeState: nextState, expired: false };
+  }
+
+  if (isUrlWhitelisted(nextState.session.whitelistUrls, currentNormalizedUrl)) {
+    return { runtimeState: nextState, expired: false };
+  }
+
+  let shieldPayload:
+    | Extract<
+        ContentUiCommandMessage,
+        { type: 'UI_SHOW_FULLSCREEN_SHIELD' }
+      >['payload']
+    | undefined;
+
+  nextState = await updateRuntimeState((prev) => {
+    if (
+      prev.mode !== 'focusing' ||
+      !prev.session ||
+      isUrlWhitelisted(prev.session.whitelistUrls, currentNormalizedUrl)
+    ) {
+      return prev;
+    }
+
+    const reason =
+      savedMeta?.reason ||
+      prev.session.offTrackReasons?.[currentNormalizedUrl] ||
+      '暂时放行时间已到，请回到当前专注意图';
+
+    shieldPayload = {
+      url: tab.url!,
+      intent: prev.session.intent,
+      reason,
+      startedAt: prev.session.startedAt,
+      trigger: 'snooze_expired',
+    };
+
+    return {
+      mode: 'focusing',
+      session: {
+        ...prev.session,
+        nudgeCount: prev.session.nudgeCount + 1,
+        lastShieldCountedUrl: currentNormalizedUrl,
+      },
+    };
+  });
+
+  if (!shieldPayload) {
+    return { runtimeState: nextState, expired: false };
+  }
+
+  const command: Extract<
+    ContentUiCommandMessage,
+    { type: 'UI_SHOW_FULLSCREEN_SHIELD' }
+  > = {
+    type: 'UI_SHOW_FULLSCREEN_SHIELD',
+    payload: shieldPayload,
+  };
+
+  if (typeof chrome !== 'undefined' && chrome.tabs?.sendMessage) {
+    try {
+      await chrome.tabs.sendMessage(tabId, command);
+    } catch {
+      // Ignore when target tab content script is unavailable
+    }
+  }
+
+  return {
+    runtimeState: nextState,
+    expired: false,
+    snoozeShieldCommand: {
+      tabId,
+      command,
+    },
+  };
+}
+
 /**
- * 处理 chrome.alarms 到期回调
+ * 处理 chrome.alarms 到期回调（含专注/休闲到期、Badge 分钟刷新及 per-tab Snooze 到期复弹）
  */
 export async function handleSessionAlarm(
   alarmName: string,
   now: number = Date.now(),
-): Promise<{ runtimeState: RuntimeState; expired: boolean }> {
+): Promise<HandleSessionAlarmResult> {
+  const snoozeTabId = parseSnoozeAlarmTabId(alarmName);
+  if (snoozeTabId !== undefined) {
+    return handleSnoozeExpiredAlarm(snoozeTabId, now);
+  }
+
   if (
     alarmName !== ALARM_NAMES.FOCUS_END &&
     alarmName !== ALARM_NAMES.LEISURE_END &&
@@ -460,6 +746,563 @@ export async function handleSessionAlarm(
   }
 
   return result;
+}
+
+/**
+ * 标签页关闭清理：移除对应 Tab 的 snooze alarm 及会话内的 Tab 状态映射
+ */
+export async function handleTabRemoved(tabId: number): Promise<void> {
+  if (typeof chrome !== 'undefined' && chrome.alarms?.clear) {
+    try {
+      await chrome.alarms.clear(buildSnoozeAlarmName(tabId));
+    } catch {
+      // Ignore alarm clear error
+    }
+  }
+
+  const current = await getRuntimeState();
+  if (current.mode !== 'focusing' || !current.session) {
+    return;
+  }
+
+  const hasReference =
+    tabId in current.session.snoozedTabs ||
+    Boolean(
+      current.session.snoozedTabMeta && tabId in current.session.snoozedTabMeta,
+    ) ||
+    tabId in current.session.tabLastOnTrackUrl ||
+    current.session.lastOnTrackTabId === tabId;
+
+  if (!hasReference) {
+    return;
+  }
+
+  await updateRuntimeState((prev) => {
+    if (prev.mode !== 'focusing' || !prev.session) {
+      return prev;
+    }
+
+    const nextSnoozedTabs = omitNumericRecordKey(
+      prev.session.snoozedTabs,
+      tabId,
+    );
+    const nextSnoozedMeta = omitNumericRecordKey(
+      prev.session.snoozedTabMeta,
+      tabId,
+    );
+    const nextTabLastUrl = omitNumericRecordKey(
+      prev.session.tabLastOnTrackUrl,
+      tabId,
+    );
+
+    const {
+      lastOnTrackTabId: prevLastTabId,
+      snoozedTabMeta: _dropMeta,
+      ...restSession
+    } = prev.session;
+
+    return {
+      mode: 'focusing',
+      session: {
+        ...restSession,
+        ...(prevLastTabId !== undefined && prevLastTabId !== tabId
+          ? { lastOnTrackTabId: prevLastTabId }
+          : {}),
+        tabLastOnTrackUrl: nextTabLastUrl,
+        snoozedTabs: nextSnoozedTabs,
+        ...(Object.keys(nextSnoozedMeta).length > 0
+          ? { snoozedTabMeta: nextSnoozedMeta }
+          : {}),
+      },
+    };
+  });
+}
+
+/**
+ * 软提醒 30s 倒计时归零上报：
+ * 校验仍处于 focusing 态且当前归一化 URL 未在白名单、未处于有效 Snooze，
+ * 累加 nudgeCount（对同一跑偏拦截事件去重）并允许升级为全屏遮罩
+ */
+export async function handleSoftNudgeExpired(
+  tabId: number | undefined,
+  payload: { url: string },
+  now: number = Date.now(),
+): Promise<{ shouldShowShield: boolean; runtimeState: RuntimeState }> {
+  const [{ runtimeState: current }, settings] = await Promise.all([
+    reconcileExpiredState(now),
+    getUserSettings(),
+  ]);
+
+  if (current.mode !== 'focusing' || !current.session) {
+    return { shouldShowShield: false, runtimeState: current };
+  }
+
+  if (isPrivacyUrl(payload.url, settings.customPrivacyRules)) {
+    return { shouldShowShield: false, runtimeState: current };
+  }
+
+  const normalizedUrl = normalizeUrlForCache(payload.url);
+  if (!normalizedUrl) {
+    return { shouldShowShield: false, runtimeState: current };
+  }
+
+  if (isUrlWhitelisted(current.session.whitelistUrls, normalizedUrl)) {
+    return { shouldShowShield: false, runtimeState: current };
+  }
+
+  if (tabId !== undefined) {
+    const snoozeUntil = current.session.snoozedTabs[tabId];
+    if (typeof snoozeUntil === 'number' && snoozeUntil > now) {
+      return { shouldShowShield: false, runtimeState: current };
+    }
+  }
+
+  let shouldShowShield = false;
+
+  const runtimeState = await updateRuntimeState((prev) => {
+    if (prev.mode !== 'focusing' || !prev.session) {
+      return prev;
+    }
+
+    if (isUrlWhitelisted(prev.session.whitelistUrls, normalizedUrl)) {
+      return prev;
+    }
+
+    if (tabId !== undefined) {
+      const snoozeUntil = prev.session.snoozedTabs[tabId];
+      if (typeof snoozeUntil === 'number' && snoozeUntil > now) {
+        return prev;
+      }
+    }
+
+    shouldShowShield = true;
+
+    // 同一跑偏拦截事件不重复叠加 nudgeCount
+    if (prev.session.lastShieldCountedUrl === normalizedUrl) {
+      return prev;
+    }
+
+    return {
+      mode: 'focusing',
+      session: {
+        ...prev.session,
+        nudgeCount: prev.session.nudgeCount + 1,
+        lastShieldCountedUrl: normalizedUrl,
+      },
+    };
+  });
+
+  return { shouldShowShield, runtimeState };
+}
+
+export interface BackToWorkResult {
+  strategy: SmartFallbackStrategy;
+  targetUrl?: string;
+  targetTabId?: number;
+  runtimeState: RuntimeState;
+}
+
+/**
+ * 三级「智能回退」（严格遵循 PRD 3.3 情形 A / B / C 优先级）：
+ * - 情形 A（同 Tab 跑偏）：当前 Tab 存在上一正事 URL 且归一化后不等于当前跑偏页 -> 同 Tab 退回上一正事 URL；
+ * - 情形 B（跨 Tab 跑偏）：存在其他存活的最近正事 Tab -> 激活该正事 Tab 并聚焦窗口，同时关闭当前跑偏 Tab；若原正事 Tab 已关则自动降级进入情形 C；
+ * - 情形 C（尚无存活正事记录）：将当前跑偏 Tab 导航至内置 focus-home.html。
+ */
+export async function backToWork(
+  currentTabId: number | undefined,
+  payload?: { currentUrl?: string },
+  now: number = Date.now(),
+): Promise<BackToWorkResult> {
+  const { runtimeState: current } = await reconcileExpiredState(now);
+
+  let effectiveCurrentUrl = payload?.currentUrl?.trim() ?? '';
+  if (
+    !effectiveCurrentUrl &&
+    currentTabId !== undefined &&
+    typeof chrome !== 'undefined' &&
+    chrome.tabs?.get
+  ) {
+    try {
+      const currentTab = await chrome.tabs.get(currentTabId);
+      effectiveCurrentUrl = currentTab?.url?.trim() ?? '';
+    } catch {
+      // Ignore tab lookup failure
+    }
+  }
+
+  const currentNormalizedUrl = effectiveCurrentUrl
+    ? normalizeUrlForCache(effectiveCurrentUrl)
+    : '';
+
+  const resetOffTrackAfterFallback = async (options?: {
+    closedOffTrackTabId?: number;
+    deadOnTrackTabId?: number;
+  }): Promise<RuntimeState> => {
+    if (current.mode !== 'focusing' || !current.session) {
+      return current;
+    }
+
+    return updateRuntimeState((prev) => {
+      if (prev.mode !== 'focusing' || !prev.session) {
+        return prev;
+      }
+
+      const shouldCountPullBack =
+        !prev.session.lastShieldCountedUrl &&
+        (prev.session.consecutiveOffTrackCount > 0 ||
+          Boolean(prev.session.lastOffTrackNormalizedUrl));
+
+      const closedTabId = options?.closedOffTrackTabId;
+      const nextTabLastUrl =
+        closedTabId !== undefined
+          ? omitNumericRecordKey(prev.session.tabLastOnTrackUrl, closedTabId)
+          : prev.session.tabLastOnTrackUrl;
+      const nextSnoozedTabs =
+        closedTabId !== undefined
+          ? omitNumericRecordKey(prev.session.snoozedTabs, closedTabId)
+          : prev.session.snoozedTabs;
+      const nextSnoozedMeta =
+        closedTabId !== undefined
+          ? omitNumericRecordKey(prev.session.snoozedTabMeta, closedTabId)
+          : prev.session.snoozedTabMeta;
+
+      const {
+        lastOffTrackNormalizedUrl: _dropOffTrack,
+        lastShieldCountedUrl: _dropCounted,
+        lastOnTrackTabId: prevLastOnTrackTabId,
+        snoozedTabMeta: _dropMeta,
+        ...restSession
+      } = prev.session;
+
+      const keepLastOnTrackTabId =
+        prevLastOnTrackTabId !== undefined &&
+        prevLastOnTrackTabId !== options?.deadOnTrackTabId &&
+        prevLastOnTrackTabId !== closedTabId;
+
+      return {
+        mode: 'focusing',
+        session: {
+          ...restSession,
+          consecutiveOffTrackCount: 0,
+          nudgeCount: shouldCountPullBack
+            ? prev.session.nudgeCount + 1
+            : prev.session.nudgeCount,
+          ...(keepLastOnTrackTabId
+            ? { lastOnTrackTabId: prevLastOnTrackTabId }
+            : {}),
+          tabLastOnTrackUrl: nextTabLastUrl,
+          snoozedTabs: nextSnoozedTabs,
+          ...( nextSnoozedMeta && Object.keys(nextSnoozedMeta).length > 0
+            ? { snoozedTabMeta: nextSnoozedMeta }
+            : {}),
+        },
+      };
+    });
+  };
+
+  // 1. 情形 A：同 Tab 跑偏（存在 tabLastOnTrackUrl[currentTabId] 且归一化后不等于当前跑偏页 URL）
+  if (
+    current.mode === 'focusing' &&
+    current.session &&
+    currentTabId !== undefined
+  ) {
+    const prevOnTrackUrl = current.session.tabLastOnTrackUrl[currentTabId];
+    if (typeof prevOnTrackUrl === 'string' && prevOnTrackUrl.trim().length > 0) {
+      const prevNormalizedUrl = normalizeUrlForCache(prevOnTrackUrl);
+      if (
+        prevNormalizedUrl &&
+        (!currentNormalizedUrl || prevNormalizedUrl !== currentNormalizedUrl)
+      ) {
+        if (typeof chrome !== 'undefined' && chrome.tabs?.update) {
+          await chrome.tabs.update(currentTabId, { url: prevOnTrackUrl });
+        }
+        const runtimeState = await resetOffTrackAfterFallback();
+        return {
+          strategy: 'same_tab_previous_url',
+          targetUrl: prevOnTrackUrl,
+          targetTabId: currentTabId,
+          runtimeState,
+        };
+      }
+    }
+  }
+
+  // 2. 情形 B：跨 Tab 跑偏（存在存活的 lastOnTrackTabId !== currentTabId）
+  let deadOnTrackTabId: number | undefined;
+  if (current.mode === 'focusing' && current.session) {
+    const candidateTabId = current.session.lastOnTrackTabId;
+    if (
+      candidateTabId !== undefined &&
+      candidateTabId !== currentTabId &&
+      typeof chrome !== 'undefined' &&
+      chrome.tabs?.get
+    ) {
+      let targetTab: chrome.tabs.Tab | undefined;
+      try {
+        targetTab = await chrome.tabs.get(candidateTabId);
+      } catch {
+        deadOnTrackTabId = candidateTabId;
+      }
+
+      if (targetTab && typeof targetTab.id === 'number') {
+        if (chrome.tabs?.update) {
+          await chrome.tabs.update(targetTab.id, { active: true });
+        }
+        if (
+          typeof targetTab.windowId === 'number' &&
+          chrome.windows?.update
+        ) {
+          try {
+            await chrome.windows.update(targetTab.windowId, { focused: true });
+          } catch {
+            // Ignore window focus failures in non-windowed environments
+          }
+        }
+
+        if (currentTabId !== undefined) {
+          if (chrome.alarms?.clear) {
+            try {
+              await chrome.alarms.clear(buildSnoozeAlarmName(currentTabId));
+            } catch {
+              // Ignore alarm clear failure
+            }
+          }
+          if (chrome.tabs?.remove) {
+            try {
+              await chrome.tabs.remove(currentTabId);
+            } catch {
+              // Ignore if tab was already closed
+            }
+          }
+        }
+
+        const runtimeState = await resetOffTrackAfterFallback({
+          closedOffTrackTabId: currentTabId,
+        });
+
+        return {
+          strategy: 'switch_to_on_track_tab',
+          targetTabId: targetTab.id,
+          ...(targetTab.url ? { targetUrl: targetTab.url } : {}),
+          runtimeState,
+        };
+      }
+
+      deadOnTrackTabId = candidateTabId;
+    }
+  }
+
+  // 3. 情形 C：尚无任何存活正事记录（或原正事 Tab 已关闭降级）-> 导航至内置专注中转页
+  const focusHomeUrl =
+    typeof chrome !== 'undefined' && typeof chrome.runtime?.getURL === 'function'
+      ? chrome.runtime.getURL('focus-home.html')
+      : 'chrome-extension://lock-in-pls/focus-home.html';
+
+  if (
+    currentTabId !== undefined &&
+    typeof chrome !== 'undefined' &&
+    chrome.tabs?.update
+  ) {
+    await chrome.tabs.update(currentTabId, { url: focusHomeUrl });
+  } else if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
+    await chrome.tabs.create({ url: focusHomeUrl });
+  }
+
+  const runtimeState = await resetOffTrackAfterFallback(
+    deadOnTrackTabId !== undefined ? { deadOnTrackTabId } : undefined,
+  );
+
+  return {
+    strategy: 'open_focus_home',
+    targetUrl: focusHomeUrl,
+    ...(currentTabId !== undefined ? { targetTabId: currentTabId } : {}),
+    runtimeState,
+  };
+}
+
+/**
+ * 「这页算正事」：加入本次会话临时白名单，记入 onTrackRefs 与 Tab 正事历史，
+ * 清零连续跑偏计数并清理该 Tab 的 Snooze 状态与定时器
+ */
+export async function whitelistCurrentPage(
+  tabId: number | undefined,
+  payload: { url: string; title: string },
+  now: number = Date.now(),
+): Promise<{ runtimeState: RuntimeState; normalizedUrl: string }> {
+  const { runtimeState: current } = await reconcileExpiredState(now);
+  const normalizedUrl = normalizeUrlForCache(payload.url);
+
+  if (!normalizedUrl) {
+    throw new Error('无效的页面 URL');
+  }
+
+  if (current.mode !== 'focusing' || !current.session) {
+    return { runtimeState: current, normalizedUrl };
+  }
+
+  if (
+    tabId !== undefined &&
+    typeof chrome !== 'undefined' &&
+    chrome.alarms?.clear
+  ) {
+    try {
+      await chrome.alarms.clear(buildSnoozeAlarmName(tabId));
+    } catch {
+      // Ignore alarm clear error
+    }
+  }
+
+  const runtimeState = await updateRuntimeState((prev) => {
+    if (prev.mode !== 'focusing' || !prev.session) {
+      return prev;
+    }
+
+    const prevSession = prev.session;
+    const nextWhitelist = isUrlWhitelisted(
+      prevSession.whitelistUrls,
+      normalizedUrl,
+    )
+      ? prevSession.whitelistUrls
+      : [...prevSession.whitelistUrls, normalizedUrl];
+
+    const nextTabLastUrl =
+      tabId !== undefined
+        ? { ...prevSession.tabLastOnTrackUrl, [tabId]: payload.url }
+        : prevSession.tabLastOnTrackUrl;
+
+    const nextSnoozedTabs =
+      tabId !== undefined
+        ? omitNumericRecordKey(prevSession.snoozedTabs, tabId)
+        : prevSession.snoozedTabs;
+
+    const nextSnoozedMeta =
+      tabId !== undefined
+        ? omitNumericRecordKey(prevSession.snoozedTabMeta, tabId)
+        : prevSession.snoozedTabMeta;
+
+    const nextOffTrackReasons: Record<string, string> = {};
+    if (prevSession.offTrackReasons) {
+      for (const [k, v] of Object.entries(prevSession.offTrackReasons)) {
+        if (k !== normalizedUrl) {
+          nextOffTrackReasons[k] = v;
+        }
+      }
+    }
+
+    const {
+      lastOffTrackNormalizedUrl: _dropOffTrack,
+      lastShieldCountedUrl: _dropCounted,
+      offTrackReasons: _dropReasons,
+      snoozedTabMeta: _dropMeta,
+      ...restSession
+    } = prevSession;
+
+    return {
+      mode: 'focusing',
+      session: {
+        ...restSession,
+        consecutiveOffTrackCount: 0,
+        ...(tabId !== undefined ? { lastOnTrackTabId: tabId } : {}),
+        tabLastOnTrackUrl: nextTabLastUrl,
+        whitelistUrls: nextWhitelist,
+        snoozedTabs: nextSnoozedTabs,
+        ...(nextSnoozedMeta && Object.keys(nextSnoozedMeta).length > 0
+          ? { snoozedTabMeta: nextSnoozedMeta }
+          : {}),
+        ...(Object.keys(nextOffTrackReasons).length > 0
+          ? { offTrackReasons: nextOffTrackReasons }
+          : {}),
+        onTrackRefs: upsertOnTrackRef(
+          prevSession.onTrackRefs,
+          payload.title,
+          normalizedUrl,
+          now,
+        ),
+      },
+    };
+  });
+
+  return { runtimeState, normalizedUrl };
+}
+
+/**
+ * 「再看 2 分钟」（Snooze）：
+ * 持久化写入 session.snoozedTabs[tabId] 与原跑偏页元数据，并使用 per-tab chrome.alarms 定时复弹
+ */
+export async function snoozeCurrentPage(
+  tabId: number | undefined,
+  payload: { url: string; durationSec?: number; reason?: string },
+  now: number = Date.now(),
+): Promise<{ runtimeState: RuntimeState; snoozeUntil: number }> {
+  if (tabId === undefined) {
+    throw new Error('无法识别当前标签页，无法暂停提醒');
+  }
+
+  const [{ runtimeState: current }, settings] = await Promise.all([
+    reconcileExpiredState(now),
+    getUserSettings(),
+  ]);
+
+  if (current.mode !== 'focusing' || !current.session) {
+    throw new Error('当前未处于专注状态，无法暂停提醒');
+  }
+
+  const normalizedUrl = normalizeUrlForCache(payload.url);
+  if (!normalizedUrl) {
+    throw new Error('无效的页面 URL');
+  }
+
+  const rawDurationSec = payload.durationSec ?? settings.preferences.snoozeSec;
+  const effectiveDurationSec =
+    Number.isFinite(rawDurationSec) && rawDurationSec > 0
+      ? rawDurationSec
+      : DEFAULT_PREFERENCES.snoozeSec;
+
+  const snoozeUntil = now + Math.round(effectiveDurationSec * 1_000);
+
+  const runtimeState = await updateRuntimeState((prev) => {
+    if (prev.mode !== 'focusing' || !prev.session) {
+      return prev;
+    }
+
+    const prevSession = prev.session;
+    const resolvedReason =
+      payload.reason?.trim() ||
+      prevSession.offTrackReasons?.[normalizedUrl] ||
+      '暂时放行时间已到，请回到当前专注意图';
+
+    const { lastShieldCountedUrl: prevCounted, ...restSession } = prevSession;
+
+    return {
+      mode: 'focusing',
+      session: {
+        ...restSession,
+        ...(prevCounted && prevCounted !== normalizedUrl
+          ? { lastShieldCountedUrl: prevCounted }
+          : {}),
+        snoozedTabs: {
+          ...prevSession.snoozedTabs,
+          [tabId]: snoozeUntil,
+        },
+        snoozedTabMeta: {
+          ...(prevSession.snoozedTabMeta ?? {}),
+          [tabId]: {
+            normalizedUrl,
+            reason: resolvedReason,
+            snoozeUntil,
+          },
+        },
+      },
+    };
+  });
+
+  if (typeof chrome !== 'undefined' && chrome.alarms?.create) {
+    await chrome.alarms.create(buildSnoozeAlarmName(tabId), {
+      when: snoozeUntil,
+    });
+  }
+
+  return { runtimeState, snoozeUntil };
 }
 
 /**
@@ -629,8 +1472,11 @@ export async function evaluatePageCheck(
           ) {
             return prev;
           }
-          const { lastOffTrackNormalizedUrl: _drop, ...restSession } =
-            prev.session;
+          const {
+            lastOffTrackNormalizedUrl: _dropOffTrack,
+            lastShieldCountedUrl: _dropCounted,
+            ...restSession
+          } = prev.session;
           const nextTabLast =
             tabId !== undefined
               ? { ...prev.session.tabLastOnTrackUrl, [tabId]: payload.url }
@@ -693,7 +1539,11 @@ export async function evaluatePageCheck(
     const prevSession = prev.session;
 
     if (verdict.status === 'on_track') {
-      const { lastOffTrackNormalizedUrl: _drop, ...restSession } = prevSession;
+      const {
+        lastOffTrackNormalizedUrl: _dropOffTrack,
+        lastShieldCountedUrl: _dropCounted,
+        ...restSession
+      } = prevSession;
       const nextTabLast =
         tabId !== undefined
           ? { ...prevSession.tabLastOnTrackUrl, [tabId]: payload.url }
@@ -748,12 +1598,26 @@ export async function evaluatePageCheck(
 
     computedOffTrackCount = nextOffTrackCount;
 
+    const shouldCountImmediateShield =
+      nextOffTrackCount >= 2 &&
+      prevSession.lastShieldCountedUrl !== normalizedUrl;
+
     return {
       mode: 'focusing',
       session: {
         ...prevSession,
         consecutiveOffTrackCount: nextOffTrackCount,
         lastOffTrackNormalizedUrl: normalizedUrl,
+        ...(shouldCountImmediateShield
+          ? {
+              nudgeCount: prevSession.nudgeCount + 1,
+              lastShieldCountedUrl: normalizedUrl,
+            }
+          : {}),
+        offTrackReasons: {
+          ...(prevSession.offTrackReasons ?? {}),
+          [normalizedUrl]: verdict.reason,
+        },
       },
     };
   });

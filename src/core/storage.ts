@@ -12,6 +12,7 @@ import type {
   RuntimeState,
   SessionLog,
   SessionState,
+  SnoozedTabMeta,
   UserPreferences,
   UserSettings,
   VerdictRecord,
@@ -189,6 +190,37 @@ function cloneSessionState(raw: Record<string, unknown>): SessionState | undefin
     }
   }
 
+  const snoozedTabMeta: Record<number, SnoozedTabMeta> = {};
+  if (isPlainObject(raw.snoozedTabMeta)) {
+    for (const [k, v] of Object.entries(raw.snoozedTabMeta)) {
+      const tabId = Number(k);
+      if (
+        Number.isInteger(tabId) &&
+        isPlainObject(v) &&
+        typeof v.normalizedUrl === 'string' &&
+        v.normalizedUrl.length > 0 &&
+        typeof v.reason === 'string' &&
+        typeof v.snoozeUntil === 'number' &&
+        Number.isFinite(v.snoozeUntil)
+      ) {
+        snoozedTabMeta[tabId] = {
+          normalizedUrl: v.normalizedUrl,
+          reason: v.reason,
+          snoozeUntil: v.snoozeUntil,
+        };
+      }
+    }
+  }
+
+  const offTrackReasons: Record<string, string> = {};
+  if (isPlainObject(raw.offTrackReasons)) {
+    for (const [url, reason] of Object.entries(raw.offTrackReasons)) {
+      if (url.length > 0 && typeof reason === 'string') {
+        offTrackReasons[url] = reason;
+      }
+    }
+  }
+
   const onTrackRefs: OnTrackRef[] = Array.isArray(raw.onTrackRefs)
     ? raw.onTrackRefs
         .filter(
@@ -217,6 +249,11 @@ function cloneSessionState(raw: Record<string, unknown>): SessionState | undefin
     raw.lastOffTrackNormalizedUrl.length > 0
       ? { lastOffTrackNormalizedUrl: raw.lastOffTrackNormalizedUrl }
       : {}),
+    ...(typeof raw.lastShieldCountedUrl === 'string' &&
+    raw.lastShieldCountedUrl.length > 0
+      ? { lastShieldCountedUrl: raw.lastShieldCountedUrl }
+      : {}),
+    ...(Object.keys(offTrackReasons).length > 0 ? { offTrackReasons } : {}),
     nudgeCount: pickFiniteNumber(raw.nudgeCount, 0),
     ...(typeof raw.lastOnTrackTabId === 'number' &&
     Number.isInteger(raw.lastOnTrackTabId)
@@ -226,6 +263,7 @@ function cloneSessionState(raw: Record<string, unknown>): SessionState | undefin
     passedUrlCache,
     whitelistUrls: sanitizeStringArray(raw.whitelistUrls, []),
     snoozedTabs,
+    ...(Object.keys(snoozedTabMeta).length > 0 ? { snoozedTabMeta } : {}),
     onTrackRefs,
   };
 }

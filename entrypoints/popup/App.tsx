@@ -8,8 +8,9 @@ import {
   onRuntimeStateChanged,
   onUserSettingsChanged,
 } from '../../src/core/storage';
-import type { RuntimeState, SessionState, UserSettings } from '../../src/types/state';
+import type { RuntimeState, UserSettings } from '../../src/types/state';
 import {
+  countAllowedPages,
   formatElapsedMs,
   formatRemainingMs,
   mergeIntentSuggestions,
@@ -24,22 +25,6 @@ const DURATION_OPTIONS: ReadonlyArray<{
   { label: '30 分钟', value: 30 },
   { label: '60 分钟', value: 60 },
 ];
-
-function countAllowedPages(session: SessionState): number {
-  const urls = new Set<string>();
-  for (const [url, verdict] of Object.entries(session.passedUrlCache)) {
-    if (verdict.status !== 'off_track') {
-      urls.add(url);
-    }
-  }
-  for (const url of session.whitelistUrls) {
-    urls.add(url);
-  }
-  for (const ref of session.onTrackRefs) {
-    urls.add(ref.url);
-  }
-  return urls.size;
-}
 
 export function App() {
   const [loaded, setLoaded] = useState(false);
