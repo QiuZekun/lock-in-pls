@@ -1,5 +1,6 @@
 import { isPrivacyUrl } from '../src/core/privacy';
 import {
+  backToWork,
   cancelFocus,
   checkIdleHighRisk,
   completeFocus,
@@ -7,12 +8,16 @@ import {
   evaluatePageCheck,
   getStateSnapshot,
   handleSessionAlarm,
+  handleSoftNudgeExpired,
+  handleTabRemoved,
   reconcileExpiredState,
+  snoozeCurrentPage,
   startFocus,
   startLeisure,
   switchIntent,
   syncExtensionBadge,
   testApiConnection,
+  whitelistCurrentPage,
 } from '../src/core/session-engine';
 import { getSessionLogs, getUserSettings } from '../src/core/storage';
 import type {
@@ -141,6 +146,49 @@ async function dispatchBackgroundRequest(
       return evaluatePageCheck(sender.tab?.id, message.payload);
     }
 
+    case 'SOFT_NUDGE_EXPIRED': {
+      const { shouldShowShield } = await handleSoftNudgeExpired(
+        sender.tab?.id,
+        message.payload,
+      );
+      return { shouldShowShield };
+    }
+
+    case 'BACK_TO_WORK': {
+      const { strategy, targetUrl, targetTabId } = await backToWork(
+        sender.tab?.id,
+        message.payload,
+      );
+      return {
+        strategy,
+        ...(targetUrl ? { targetUrl } : {}),
+        ...(targetTabId !== undefined ? { targetTabId } : {}),
+      };
+    }
+
+    case 'WHITELIST_CURRENT_PAGE': {
+      const result = await whitelistCurrentPage(
+        sender.tab?.id,
+        message.payload,
+      );
+      if (typeof sender.tab?.id === 'number') {
+        void sendTabUiCommand(sender.tab.id, {
+          type: 'UI_DISMISS_INTERVENTION',
+        });
+      }
+      return result;
+    }
+
+    case 'SNOOZE_CURRENT_PAGE': {
+      const result = await snoozeCurrentPage(sender.tab?.id, message.payload);
+      if (typeof sender.tab?.id === 'number') {
+        void sendTabUiCommand(sender.tab.id, {
+          type: 'UI_DISMISS_INTERVENTION',
+        });
+      }
+      return result;
+    }
+
     case 'TEST_API_CONNECTION': {
       return testApiConnection(message.payload.api);
     }
@@ -258,6 +306,7 @@ export default defineBackground(() => {
   if (chrome.tabs?.onRemoved) {
     chrome.tabs.onRemoved.addListener((tabId) => {
       recentHistoryNotify.delete(tabId);
+      void handleTabRemoved(tabId);
     });
   }
 

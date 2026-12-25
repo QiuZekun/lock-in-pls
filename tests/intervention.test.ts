@@ -1,0 +1,916 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pauseHostPageMedia } from '../src/components/FullscreenShield';
+import {
+  backToWork,
+  buildSnoozeAlarmName,
+  cancelFocus,
+  completeFocus,
+  evaluatePageCheck,
+  handleSessionAlarm,
+  handleSoftNudgeExpired,
+  handleTabRemoved,
+  snoozeCurrentPage,
+  startFocus,
+  switchIntent,
+  whitelistCurrentPage,
+} from '../src/core/session-engine';
+import { getRuntimeState, updateUserSettings } from '../src/core/storage';
+import {
+  countAllowedPages,
+  formatSnoozeButtonLabel,
+} from '../src/utils/time';
+
+type StorageChangeListener = (
+  changes: Record<string, chrome.storage.StorageChange>,
+  areaName: string,
+) => void;
+
+interface MockTabRecord {
+  id: number;
+  url: string;
+  active: boolean;
+  windowId: number;
+}
+
+function installPhase3MockChromeEnv() {
+  let store: Record<string, unknown> = {};
+  const storageListeners = new Set<StorageChangeListener>();
+  const alarms = new Map<string, chrome.alarms.Alarm>();
+  const tabs = new Map<number, MockTabRecord>();
+  const sentTabMessages: Array<{ tabId: number; message: unknown }> = [];
+  let focusedWindowId: number | null = null;
+
+  const emitStorageChanges = (
+    changes: Record<string, chrome.storage.StorageChange>,
+    areaName = 'local',
+  ) => {
+    for (const listener of storageListeners) {
+      listener(changes, areaName);
+    }
+  };
+
+  const local = {
+    get: vi.fn(
+      async (keys?: string | string[] | Record<string, unknown> | null) => {
+        if (keys === undefined || keys === null) {
+          return structuredClone(store);
+        }
+        if (typeof keys === 'string') {
+          return keys in store ? { [keys]: structuredClone(store[keys]) } : {};
+        }
+        if (Array.isArray(keys)) {
+          const picked: Record<string, unknown> = {};
+          for (const key of keys) {
+            if (key in store) {
+              picked[key] = structuredClone(store[key]);
+            }
+          }
+          return picked;
+        }
+        const picked: Record<string, unknown> = {};
+        for (const [key, fallback] of Object.entries(keys)) {
+          picked[key] = key in store ? structuredClone(store[key]) : fallback;
+        }
+        return picked;
+      },
+    ),
+    set: vi.fn(async (items: Record<string, unknown>) => {
+      const changes: Record<string, chrome.storage.StorageChange> = {};
+      for (const [key, value] of Object.entries(items)) {
+        const cloned = structuredClone(value);
+        changes[key] = {
+          oldValue: key in store ? structuredClone(store[key]) : undefined,
+          newValue: structuredClone(cloned),
+        };
+        store[key] = cloned;
+      }
+      emitStorageChanges(changes, 'local');
+    }),
+    remove: vi.fn(async (keys: string | string[]) => {
+      const list = Array.isArray(keys) ? keys : [keys];
+      const changes: Record<string, chrome.storage.StorageChange> = {};
+      for (const key of list) {
+        if (key in store) {
+          changes[key] = {
+            oldValue: structuredClone(store[key]),
+            newValue: undefined,
+          };
+          delete store[key];
+        }
+      }
+      if (Object.keys(changes).length > 0) {
+        emitStorageChanges(changes, 'local');
+      }
+    }),
+    clear: vi.fn(async () => {
+      store = {};
+    }),
+  };
+
+  const onChanged = {
+    addListener: vi.fn((fn: StorageChangeListener) => {
+      storageListeners.add(fn);
+    }),
+    removeListener: vi.fn((fn: StorageChangeListener) => {
+      storageListeners.delete(fn);
+    }),
+    hasListener: vi.fn((fn: StorageChangeListener) =>
+      storageListeners.has(fn),
+    ),
+  };
+
+  const alarmsApi = {
+    create: vi.fn(
+      async (name: string, alarmInfo: chrome.alarms.AlarmCreateInfo) => {
+        alarms.set(name, {
+          name,
+          scheduledTime:
+            alarmInfo.when ??
+            Date.now() + (alarmInfo.delayInMinutes ?? 0) * 60_000,
+          persistAcrossSessions: true,
+          ...(alarmInfo.periodInMinutes !== undefined
+            ? { periodInMinutes: alarmInfo.periodInMinutes }
+            : {}),
+        });
+      },
+    ),
+    clear: vi.fn(async (name: string) => alarms.delete(name)),
+    clearAll: vi.fn(async () => {
+      alarms.clear();
+      return true;
+    }),
+    get: vi.fn(async (name: string) => alarms.get(name)),
+    getAll: vi.fn(async () => Array.from(alarms.values())),
+  };
+
+  const tabsApi = {
+    get: vi.fn(async (tabId: number) => {
+      const found = tabs.get(tabId);
+      if (!found) {
+        throw new Error(`No tab with id: ${tabId}`);
+      }
+      return { ...found };
+    }),
+    update: vi.fn(
+      async (
+        tabId: number,
+        updateProperties: { url?: string; active?: boolean },
+      ) => {
+        const found = tabs.get(tabId);
+        if (!found) {
+          throw new Error(`No tab with id: ${tabId}`);
+        }
+        const next: MockTabRecord = {
+          ...found,
+          ...(updateProperties.url !== undefined
+            ? { url: updateProperties.url }
+            : {}),
+          ...(updateProperties.active !== undefined
+            ? { active: updateProperties.active }
+            : {}),
+        };
+        tabs.set(tabId, next);
+        return { ...next };
+      },
+    ),
+    remove: vi.fn(async (tabId: number) => {
+      tabs.delete(tabId);
+    }),
+    sendMessage: vi.fn(async (tabId: number, message: unknown) => {
+      sentTabMessages.push({ tabId, message });
+    }),
+    create: vi.fn(async ({ url }: { url?: string }) => {
+      const newTab: MockTabRecord = {
+        id: 999,
+        url: url ?? '',
+        active: true,
+        windowId: 1,
+      };
+      tabs.set(newTab.id, newTab);
+      return newTab;
+    }),
+  };
+
+  const windowsApi = {
+    update: vi.fn(
+      async (windowId: number, updateInfo: { focused?: boolean }) => {
+        if (updateInfo.focused) {
+          focusedWindowId = windowId;
+        }
+        return { id: windowId, focused: Boolean(updateInfo.focused) };
+      },
+    ),
+  };
+
+  const runtimeApi = {
+    getURL: vi.fn(
+      (path: string) =>
+        `chrome-extension://test-ext-id/${path.replace(/^\/+/, '')}`,
+    ),
+  };
+
+  const actionApi = {
+    setBadgeText: vi.fn(async () => undefined),
+    setBadgeBackgroundColor: vi.fn(async () => undefined),
+    setBadgeTextColor: vi.fn(async () => undefined),
+  };
+
+  vi.stubGlobal('chrome', {
+    storage: { local, onChanged },
+    alarms: alarmsApi,
+    tabs: tabsApi,
+    windows: windowsApi,
+    runtime: runtimeApi,
+    action: actionApi,
+  });
+
+  return {
+    alarms,
+    alarmsApi,
+    tabs,
+    tabsApi,
+    windowsApi,
+    runtimeApi,
+    sentTabMessages,
+    getFocusedWindowId: () => focusedWindowId,
+    seedTab: (tabId: number, url: string, windowId = 1, active = false) => {
+      tabs.set(tabId, { id: tabId, url, windowId, active });
+    },
+  };
+}
+
+function stubLlmVerdict(
+  status: 'on_track' | 'off_track' | 'uncertain',
+  reason: string,
+) {
+  const fetchMock = vi.fn(async () =>
+    new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({ status, reason }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ),
+  );
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze', () => {
+  let env: ReturnType<typeof installPhase3MockChromeEnv>;
+
+  beforeEach(async () => {
+    env = installPhase3MockChromeEnv();
+    await updateUserSettings({ api: { apiKey: 'sk-phase3-test' } });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  describe('SOFT_NUDGE_EXPIRED & consecutive off_track escalation', () => {
+    it('increments nudgeCount once on soft nudge timeout without double-counting duplicate reports or subsequent BACK_TO_WORK', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('查电路仿真报错', undefined, t0);
+      env.seedTab(10, 'https://www.bilibili.com/video/BV1funny');
+
+      stubLlmVerdict('off_track', '搞笑视频与电路仿真无关');
+      const checkRes = await evaluatePageCheck(
+        10,
+        {
+          url: 'https://www.bilibili.com/video/BV1funny',
+          title: '搞笑视频合集',
+          pageType: 'content',
+          snippet: '爆笑盘点',
+        },
+        t0 + 5_000,
+      );
+      expect(checkRes.intervention).toBe('soft_nudge');
+      expect(checkRes.softNudgeSec).toBe(30);
+      expect((await getRuntimeState()).session?.nudgeCount).toBe(0);
+
+      // 30s soft nudge expires -> escalates to shield & increments nudgeCount to 1
+      const expiredFirst = await handleSoftNudgeExpired(
+        10,
+        { url: 'https://www.bilibili.com/video/BV1funny?spm_id_from=333.999' },
+        t0 + 35_000,
+      );
+      expect(expiredFirst.shouldShowShield).toBe(true);
+      expect(expiredFirst.runtimeState.session?.nudgeCount).toBe(1);
+
+      // Duplicate SOFT_NUDGE_EXPIRED on the same normalized URL does NOT double-increment nudgeCount
+      const expiredDuplicate = await handleSoftNudgeExpired(
+        10,
+        { url: 'https://www.bilibili.com/video/BV1funny#reply' },
+        t0 + 36_000,
+      );
+      expect(expiredDuplicate.shouldShowShield).toBe(true);
+      expect(expiredDuplicate.runtimeState.session?.nudgeCount).toBe(1);
+
+      // User clicks "回到正事" on the shield -> resets off-track count without double-counting nudgeCount
+      const fallback = await backToWork(
+        10,
+        { currentUrl: 'https://www.bilibili.com/video/BV1funny' },
+        t0 + 38_000,
+      );
+      expect(fallback.strategy).toBe('open_focus_home');
+      expect(fallback.runtimeState.session?.nudgeCount).toBe(1);
+      expect(fallback.runtimeState.session?.consecutiveOffTrackCount).toBe(0);
+    });
+
+    it('immediately returns fullscreen_shield on 2nd distinct off_track page and rejects SOFT_NUDGE_EXPIRED when idle or whitelisted', async () => {
+      const t0 = 1_700_000_000_000;
+
+      // Idle mode -> shouldShowShield: false
+      const idleExpired = await handleSoftNudgeExpired(1, {
+        url: 'https://weibo.com/hot',
+      });
+      expect(idleExpired.shouldShowShield).toBe(false);
+
+      await startFocus('阅读 Vite 源码', undefined, t0);
+      stubLlmVerdict('off_track', '娱乐内容与源码阅读无关');
+
+      const firstOff = await evaluatePageCheck(
+        1,
+        {
+          url: 'https://weibo.com/hot',
+          title: '微博热搜',
+          pageType: 'feed',
+          snippet: '明星八卦',
+        },
+        t0 + 5_000,
+      );
+      expect(firstOff.intervention).toBe('soft_nudge');
+
+      const secondOff = await evaluatePageCheck(
+        2,
+        {
+          url: 'https://item.taobao.com/item.htm?id=888',
+          title: '机械键盘特卖',
+          pageType: 'content',
+          snippet: '购物促销',
+        },
+        t0 + 12_000,
+      );
+      expect(secondOff.intervention).toBe('fullscreen_shield');
+      expect(secondOff.shieldTrigger).toBe('consecutive_off_track');
+      expect((await getRuntimeState()).session?.nudgeCount).toBe(1);
+
+      // Whitelisting weibo.com/hot prevents SOFT_NUDGE_EXPIRED on tab 1 from upgrading to shield
+      await whitelistCurrentPage(
+        1,
+        { url: 'https://weibo.com/hot', title: '微博技术话题' },
+        t0 + 15_000,
+      );
+      const whitelistedExpired = await handleSoftNudgeExpired(
+        1,
+        { url: 'https://weibo.com/hot' },
+        t0 + 35_000,
+      );
+      expect(whitelistedExpired.shouldShowShield).toBe(false);
+    });
+  });
+
+  describe('BACK_TO_WORK 3-tier smart fallback (Case A / B / C)', () => {
+    it('Case A (same_tab_previous_url): navigates current tab back to its last on_track URL without closing the tab', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('查 LTspice 仿真教程', undefined, t0);
+
+      const tutorialUrl = 'https://www.bilibili.com/video/BV1ltspiceTutorial';
+      const funnyUrl = 'https://www.bilibili.com/video/BV1catFunny';
+      env.seedTab(5, tutorialUrl, 1, true);
+
+      // 1. Tutorial judged on_track on tab 5
+      stubLlmVerdict('on_track', 'LTspice 电路仿真教程');
+      await evaluatePageCheck(
+        5,
+        {
+          url: tutorialUrl,
+          title: 'LTspice 零基础仿真教程',
+          pageType: 'content',
+          snippet: '讲解仿真参数与接地设置',
+        },
+        t0 + 10_000,
+      );
+
+      // 2. Same tab 5 clicks recommended funny video -> off_track
+      env.seedTab(5, funnyUrl, 1, true);
+      stubLlmVerdict('off_track', '萌宠搞笑视频');
+      await evaluatePageCheck(
+        5,
+        {
+          url: funnyUrl,
+          title: '猫咪搞笑瞬间',
+          pageType: 'content',
+          snippet: '猫咪翻车合集',
+        },
+        t0 + 25_000,
+      );
+
+      // 3. Click "回到正事" on tab 5 -> hits Case A
+      const res = await backToWork(5, { currentUrl: funnyUrl }, t0 + 30_000);
+
+      expect(res.strategy).toBe('same_tab_previous_url');
+      expect(res.targetTabId).toBe(5);
+      expect(res.targetUrl).toBe(tutorialUrl);
+      expect(env.tabsApi.update).toHaveBeenCalledWith(5, { url: tutorialUrl });
+      expect(env.tabsApi.remove).not.toHaveBeenCalled();
+      expect(env.tabs.get(5)?.url).toBe(tutorialUrl);
+      expect(res.runtimeState.session?.consecutiveOffTrackCount).toBe(0);
+      expect(res.runtimeState.session?.lastOffTrackNormalizedUrl).toBeUndefined();
+      // Early pullback from soft nudge counts as 1 pullback
+      expect(res.runtimeState.session?.nudgeCount).toBe(1);
+    });
+
+    it('Case B (switch_to_on_track_tab): activates surviving on_track tab, focuses its window, and closes current off_track tab', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('排查 WXT 构建配置', undefined, t0);
+
+      const docsUrl = 'https://wxt.dev/guide/essentials/content-scripts.html';
+      const offTrackUrl = 'https://weibo.com/hot';
+      env.seedTab(2, docsUrl, 10, false);
+      env.seedTab(8, offTrackUrl, 20, true);
+
+      // Tab 2 visited WXT docs (on_track)
+      stubLlmVerdict('on_track', 'WXT 官方开发文档');
+      await evaluatePageCheck(
+        2,
+        {
+          url: docsUrl,
+          title: 'Content Scripts - WXT',
+          pageType: 'content',
+          snippet: 'createShadowRootUi guide',
+        },
+        t0 + 5_000,
+      );
+
+      // Tab 8 opened Weibo hot list (off_track)
+      stubLlmVerdict('off_track', '微博娱乐热搜');
+      await evaluatePageCheck(
+        8,
+        {
+          url: offTrackUrl,
+          title: '微博热搜榜',
+          pageType: 'feed',
+          snippet: '明星综艺讨论',
+        },
+        t0 + 20_000,
+      );
+
+      const res = await backToWork(8, { currentUrl: offTrackUrl }, t0 + 25_000);
+
+      expect(res.strategy).toBe('switch_to_on_track_tab');
+      expect(res.targetTabId).toBe(2);
+      expect(res.targetUrl).toBe(docsUrl);
+      expect(env.tabsApi.update).toHaveBeenCalledWith(2, { active: true });
+      expect(env.windowsApi.update).toHaveBeenCalledWith(10, { focused: true });
+      expect(env.getFocusedWindowId()).toBe(10);
+      expect(env.tabsApi.remove).toHaveBeenCalledWith(8);
+      expect(env.tabs.has(8)).toBe(false);
+      expect(env.tabs.get(2)?.active).toBe(true);
+      expect(res.runtimeState.session?.consecutiveOffTrackCount).toBe(0);
+    });
+
+    it('Case B -> Case C degradation: automatically falls back to focus-home.html when previous on_track tab was already closed', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('阅读 React 19 发布说明', undefined, t0);
+
+      env.seedTab(3, 'https://react.dev/blog/2024/12/05/react-19', 1, false);
+      stubLlmVerdict('on_track', 'React 19 官方博客');
+      await evaluatePageCheck(
+        3,
+        {
+          url: 'https://react.dev/blog/2024/12/05/react-19',
+          title: 'React v19',
+          pageType: 'content',
+          snippet: 'Actions and useActionState',
+        },
+        t0 + 5_000,
+      );
+
+      // Simulate user closing tab 3 manually without handleTabRemoved firing yet
+      env.tabs.delete(3);
+
+      // User opens new tab 9 and goes off_track
+      env.seedTab(9, 'https://www.jd.com/', 1, true);
+      stubLlmVerdict('off_track', '电商首页闲逛');
+      await evaluatePageCheck(
+        9,
+        {
+          url: 'https://www.jd.com/',
+          title: '京东商城',
+          pageType: 'homepage',
+          snippet: '百亿补贴数码家电',
+        },
+        t0 + 60_000,
+      );
+
+      const res = await backToWork(
+        9,
+        { currentUrl: 'https://www.jd.com/' },
+        t0 + 65_000,
+      );
+
+      expect(res.strategy).toBe('open_focus_home');
+      expect(res.targetUrl).toBe(
+        'chrome-extension://test-ext-id/focus-home.html',
+      );
+      expect(env.tabsApi.update).toHaveBeenCalledWith(9, {
+        url: 'chrome-extension://test-ext-id/focus-home.html',
+      });
+      expect(env.tabsApi.remove).not.toHaveBeenCalled();
+      // Dead lastOnTrackTabId (3) is cleaned up
+      expect(res.runtimeState.session?.lastOnTrackTabId).toBeUndefined();
+      expect(res.runtimeState.session?.consecutiveOffTrackCount).toBe(0);
+    });
+
+    it('Case C (open_focus_home): navigates to focus-home.html when session has no prior on_track history or feed scrolled off-track on same URL', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('调研 WebGPU 渲染管线', undefined, t0);
+
+      // Brand-new session directly visits off-track page on tab 4
+      env.seedTab(4, 'https://www.xiaohongshu.com/explore', 1, true);
+      const noHistoryRes = await backToWork(
+        4,
+        { currentUrl: 'https://www.xiaohongshu.com/explore' },
+        t0 + 50_000,
+      );
+
+      expect(noHistoryRes.strategy).toBe('open_focus_home');
+      expect(noHistoryRes.targetUrl).toBe(
+        'chrome-extension://test-ext-id/focus-home.html',
+      );
+      expect(env.tabs.get(4)?.url).toBe(
+        'chrome-extension://test-ext-id/focus-home.html',
+      );
+
+      // Same-URL feed edge case: x.com/home passed initially, then scrolled off-track on the exact same normalized URL -> must NOT loop to x.com/home
+      env.seedTab(6, 'https://x.com/home', 1, true);
+      stubLlmVerdict('on_track', '首屏技术推文');
+      await evaluatePageCheck(
+        6,
+        {
+          url: 'https://x.com/home',
+          title: 'Home / X',
+          pageType: 'feed',
+          snippet: 'WebGPU compute shader benchmarks',
+        },
+        t0 + 100_000,
+      );
+
+      stubLlmVerdict('off_track', '滚动进入娱乐八卦流');
+      await evaluatePageCheck(
+        6,
+        {
+          url: 'https://x.com/home?utm_source=timeline',
+          title: 'Home / X',
+          pageType: 'feed',
+          snippet: '明星绯闻热搜',
+          isFeedRecheck: true,
+        },
+        t0 + 165_000,
+      );
+
+      const feedFallback = await backToWork(
+        6,
+        { currentUrl: 'https://x.com/home?utm_source=timeline' },
+        t0 + 170_000,
+      );
+      expect(feedFallback.strategy).toBe('open_focus_home');
+      expect(env.tabs.get(6)?.url).toBe(
+        'chrome-extension://test-ext-id/focus-home.html',
+      );
+    });
+  });
+
+  describe('WHITELIST_CURRENT_PAGE ("这页算正事")', () => {
+    it('adds normalized URL to whitelistUrls without duplicates, records onTrackRefs & tab history, resets off-track count, and clears snooze alarm', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('做竞品 UI 视觉调研', undefined, t0);
+      env.seedTab(
+        12,
+        'https://www.xiaohongshu.com/explore/66aabbcc?xsec_token=secret&utm_source=copy',
+      );
+
+      // Simulate off-track + snooze active on tab 12
+      stubLlmVerdict('off_track', '穿搭生活笔记');
+      await evaluatePageCheck(
+        12,
+        {
+          url: 'https://www.xiaohongshu.com/explore/66aabbcc?xsec_token=secret',
+          title: '极简卡片排版参考 - 小红书',
+          pageType: 'content',
+          snippet: '卡片排版设计灵感',
+        },
+        t0 + 10_000,
+      );
+      await snoozeCurrentPage(
+        12,
+        {
+          url: 'https://www.xiaohongshu.com/explore/66aabbcc?xsec_token=secret',
+        },
+        t0 + 15_000,
+      );
+      expect(env.alarms.has(buildSnoozeAlarmName(12))).toBe(true);
+
+      // User clicks "这页算正事"
+      const wlFirst = await whitelistCurrentPage(
+        12,
+        {
+          url: 'https://www.xiaohongshu.com/explore/66aabbcc?xsec_token=secret&utm_source=copy#comment',
+          title: '极简卡片排版参考 - 小红书',
+        },
+        t0 + 20_000,
+      );
+
+      expect(wlFirst.normalizedUrl).toBe(
+        'https://www.xiaohongshu.com/explore/66aabbcc',
+      );
+      expect(wlFirst.runtimeState.session?.whitelistUrls).toEqual([
+        'https://www.xiaohongshu.com/explore/66aabbcc',
+      ]);
+      expect(wlFirst.runtimeState.session?.consecutiveOffTrackCount).toBe(0);
+      expect(
+        wlFirst.runtimeState.session?.lastOffTrackNormalizedUrl,
+      ).toBeUndefined();
+      expect(wlFirst.runtimeState.session?.lastOnTrackTabId).toBe(12);
+      expect(wlFirst.runtimeState.session?.tabLastOnTrackUrl[12]).toContain(
+        'https://www.xiaohongshu.com/explore/66aabbcc',
+      );
+      expect(wlFirst.runtimeState.session?.snoozedTabs[12]).toBeUndefined();
+      expect(env.alarms.has(buildSnoozeAlarmName(12))).toBe(false);
+      expect(wlFirst.runtimeState.session?.onTrackRefs).toEqual([
+        {
+          title: '极简卡片排版参考 - 小红书',
+          url: 'https://www.xiaohongshu.com/explore/66aabbcc',
+          visitedAt: t0 + 20_000,
+        },
+      ]);
+
+      // Calling whitelistCurrentPage again with different tracking params deduplicates cleanly
+      const wlSecond = await whitelistCurrentPage(
+        12,
+        {
+          url: 'https://www.xiaohongshu.com/explore/66aabbcc?spm_id_from=123',
+          title: '极简卡片排版参考 - 小红书',
+        },
+        t0 + 25_000,
+      );
+      expect(wlSecond.runtimeState.session?.whitelistUrls).toHaveLength(1);
+
+      // Subsequent evaluatePageCheck hits Layer 2 whitelist with zero LLM requests
+      const llmSpy = stubLlmVerdict('off_track', '不应调用模型');
+      const recheck = await evaluatePageCheck(
+        12,
+        {
+          url: 'https://www.xiaohongshu.com/explore/66aabbcc',
+          title: '极简卡片排版参考 - 小红书',
+          pageType: 'content',
+          snippet: '卡片排版设计灵感',
+        },
+        t0 + 30_000,
+      );
+      expect(recheck.layer).toBe('whitelist');
+      expect(recheck.intervention).toBe('none');
+      expect(llmSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('SNOOZE_CURRENT_PAGE ("再看 2 分钟") & chrome.alarms lifecycle', () => {
+    it('creates per-tab chrome.alarms, skips detection during snooze, and dispatches UI_SHOW_FULLSCREEN_SHIELD on expiry if still on off_track page', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('写单元测试', undefined, t0);
+
+      const offUrl = 'https://www.bilibili.com/video/BV1gameStream';
+      env.seedTab(7, `${offUrl}?spm_id_from=333.1007`, 1, true);
+
+      stubLlmVerdict('off_track', '游戏直播回放与写单测无关');
+      await evaluatePageCheck(
+        7,
+        {
+          url: `${offUrl}?spm_id_from=333.1007`,
+          title: '年度游戏实况回放',
+          pageType: 'content',
+          snippet: '游戏通关实况',
+        },
+        t0 + 5_000,
+      );
+
+      // Escalate to shield first (nudgeCount = 1)
+      await handleSoftNudgeExpired(7, { url: offUrl }, t0 + 35_000);
+      expect((await getRuntimeState()).session?.nudgeCount).toBe(1);
+
+      // Click "再看 2 分钟" -> creates alarm `lock-in-pls:snooze:7` for t0 + 35s + 120s
+      const snoozeRes = await snoozeCurrentPage(
+        7,
+        { url: `${offUrl}?spm_id_from=333.1007` },
+        t0 + 35_000,
+      );
+      const expectedUntil = t0 + 35_000 + 120_000;
+      expect(snoozeRes.snoozeUntil).toBe(expectedUntil);
+      expect(snoozeRes.runtimeState.session?.snoozedTabs[7]).toBe(
+        expectedUntil,
+      );
+      expect(
+        env.alarms.get('lock-in-pls:snooze:7')?.scheduledTime,
+      ).toBe(expectedUntil);
+
+      // During snooze window: evaluatePageCheck hits Layer 2 snooze with zero LLM calls
+      const llmSpy = stubLlmVerdict('off_track', '不应调用');
+      const midSnoozeCheck = await evaluatePageCheck(
+        7,
+        {
+          url: offUrl,
+          title: '年度游戏实况回放',
+          pageType: 'content',
+          snippet: '游戏通关实况',
+        },
+        t0 + 90_000,
+      );
+      expect(midSnoozeCheck.layer).toBe('snooze');
+      expect(midSnoozeCheck.intervention).toBe('none');
+      expect(llmSpy).not.toHaveBeenCalled();
+
+      // Simulate MV3 Service Worker waking up on `lock-in-pls:snooze:7` alarm while tab 7 is still on same video (with different tracking query)
+      env.seedTab(7, `${offUrl}?vd_source=abcdef`, 1, true);
+      const alarmResult = await handleSessionAlarm(
+        'lock-in-pls:snooze:7',
+        expectedUntil + 50,
+      );
+
+      expect(alarmResult.expired).toBe(false);
+      expect(alarmResult.runtimeState.session?.snoozedTabs[7]).toBeUndefined();
+      expect(alarmResult.runtimeState.session?.nudgeCount).toBe(2);
+      expect(alarmResult.snoozeShieldCommand).toEqual({
+        tabId: 7,
+        command: {
+          type: 'UI_SHOW_FULLSCREEN_SHIELD',
+          payload: {
+            url: `${offUrl}?vd_source=abcdef`,
+            intent: '写单元测试',
+            reason: '游戏直播回放与写单测无关',
+            startedAt: t0,
+            trigger: 'snooze_expired',
+          },
+        },
+      });
+      expect(env.sentTabMessages).toHaveLength(1);
+      expect(env.sentTabMessages[0]).toEqual({
+        tabId: 7,
+        message: alarmResult.snoozeShieldCommand?.command,
+      });
+    });
+
+    it('does NOT re-open shield on snooze alarm if user already navigated away to another page', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('看 MDN Web API', undefined, t0);
+      env.seedTab(15, 'https://weibo.com/hot', 1, true);
+
+      await snoozeCurrentPage(
+        15,
+        { url: 'https://weibo.com/hot', durationSec: 120, reason: '刷微博热搜' },
+        t0 + 10_000,
+      );
+
+      // Before snooze expires, user navigated tab 15 to MDN
+      env.seedTab(
+        15,
+        'https://developer.mozilla.org/en-US/docs/Web/API/AbortController',
+        1,
+        true,
+      );
+
+      const alarmRes = await handleSessionAlarm(
+        buildSnoozeAlarmName(15),
+        t0 + 130_500,
+      );
+      expect(alarmRes.snoozeShieldCommand).toBeUndefined();
+      expect(env.sentTabMessages).toHaveLength(0);
+      expect(alarmRes.runtimeState.session?.snoozedTabs[15]).toBeUndefined();
+      expect(alarmRes.runtimeState.session?.nudgeCount).toBe(0);
+    });
+
+    it('cleans up per-tab snooze alarms on tab removal, intent switch, completeFocus, and cancelFocus', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('调试 Service Worker', 30, t0);
+      env.seedTab(21, 'https://weibo.com/hot');
+      env.seedTab(22, 'https://www.taobao.com/');
+      env.seedTab(23, 'https://www.douyin.com/');
+
+      await snoozeCurrentPage(21, { url: 'https://weibo.com/hot' }, t0 + 1_000);
+      await snoozeCurrentPage(
+        22,
+        { url: 'https://www.taobao.com/' },
+        t0 + 2_000,
+      );
+      expect(env.alarms.has('lock-in-pls:snooze:21')).toBe(true);
+      expect(env.alarms.has('lock-in-pls:snooze:22')).toBe(true);
+
+      // Closing tab 21 removes only tab 21's snooze alarm & state entry
+      await handleTabRemoved(21);
+      expect(env.alarms.has('lock-in-pls:snooze:21')).toBe(false);
+      expect(env.alarms.has('lock-in-pls:snooze:22')).toBe(true);
+      expect((await getRuntimeState()).session?.snoozedTabs[21]).toBeUndefined();
+      expect((await getRuntimeState()).session?.snoozedTabs[22]).toBeDefined();
+
+      // Switching intent clears remaining snooze alarms & entries
+      await switchIntent('新专注意图', t0 + 10_000);
+      expect(env.alarms.has('lock-in-pls:snooze:22')).toBe(false);
+      expect((await getRuntimeState()).session?.snoozedTabs).toEqual({});
+
+      // cancelFocus clears all snooze alarms
+      await snoozeCurrentPage(
+        23,
+        { url: 'https://www.douyin.com/' },
+        t0 + 15_000,
+      );
+      expect(env.alarms.has('lock-in-pls:snooze:23')).toBe(true);
+      await cancelFocus(t0 + 20_000);
+      expect(env.alarms.size).toBe(0);
+
+      // completeFocus also clears all snooze alarms
+      await startFocus('第二轮专注', undefined, t0 + 30_000);
+      await snoozeCurrentPage(
+        23,
+        { url: 'https://www.douyin.com/' },
+        t0 + 35_000,
+      );
+      expect(env.alarms.has('lock-in-pls:snooze:23')).toBe(true);
+      await completeFocus({ skipWrapUp: true }, t0 + 40_000);
+      expect(env.alarms.size).toBe(0);
+    });
+  });
+
+  describe('UI helper functions (formatSnoozeButtonLabel, countAllowedPages, pauseHostPageMedia)', () => {
+    it('formats dynamic snooze button copy accurately for minutes and seconds', () => {
+      expect(formatSnoozeButtonLabel(120)).toBe('再看 2 分钟');
+      expect(formatSnoozeButtonLabel(60)).toBe('再看 1 分钟');
+      expect(formatSnoozeButtonLabel(300)).toBe('再看 5 分钟');
+      expect(formatSnoozeButtonLabel(45)).toBe('再看 45 秒');
+      expect(formatSnoozeButtonLabel(90)).toBe('再看 1 分 30 秒');
+      expect(formatSnoozeButtonLabel(0)).toBe('再看 2 分钟');
+    });
+
+    it('counts unique allowed pages across cache, whitelist, and onTrackRefs', () => {
+      const count = countAllowedPages({
+        id: 'sess-1',
+        intent: '查资料',
+        startedAt: 1_000,
+        consecutiveOffTrackCount: 0,
+        nudgeCount: 0,
+        tabLastOnTrackUrl: {},
+        passedUrlCache: {
+          'https://a.com/doc': {
+            status: 'on_track',
+            reason: 'doc',
+            judgedAt: 1_100,
+          },
+          'https://b.com/neutral': {
+            status: 'uncertain',
+            reason: 'neutral',
+            judgedAt: 1_200,
+          },
+          'https://c.com/off': {
+            status: 'off_track',
+            reason: 'off',
+            judgedAt: 1_300,
+          },
+        },
+        whitelistUrls: ['https://a.com/doc', 'https://d.com/white'],
+        snoozedTabs: {},
+        onTrackRefs: [
+          { title: 'A', url: 'https://a.com/doc', visitedAt: 1_100 },
+          { title: 'E', url: 'https://e.com/ref', visitedAt: 1_400 },
+        ],
+      });
+      expect(count).toBe(4);
+    });
+
+    it('silently pauses playing video/audio elements and ignores restricted media errors', () => {
+      const pausePlaying = vi.fn();
+      const pauseAlreadyPaused = vi.fn();
+      const pauseThrowing = vi.fn(() => {
+        throw new Error('DOMException: blocked');
+      });
+
+      const fakeDoc = {
+        querySelectorAll: vi.fn(() => [
+          { paused: false, pause: pausePlaying },
+          { paused: true, pause: pauseAlreadyPaused },
+          { paused: false, pause: pauseThrowing },
+        ]),
+      } as unknown as Document;
+
+      expect(() => pauseHostPageMedia(fakeDoc)).not.toThrow();
+      expect(pausePlaying).toHaveBeenCalledTimes(1);
+      expect(pauseAlreadyPaused).not.toHaveBeenCalled();
+      expect(pauseThrowing).toHaveBeenCalledTimes(1);
+    });
+  });
+});

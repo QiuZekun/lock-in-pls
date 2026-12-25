@@ -164,7 +164,7 @@ export interface BackgroundRequestMap {
 
   /** 6. 再看 2 分钟（Snooze） */
   SNOOZE_CURRENT_PAGE: {
-    request: { url: string; durationSec?: number };
+    request: { url: string; durationSec?: number; reason?: string };
     response: { runtimeState: RuntimeState; snoozeUntil: number };
   };
 

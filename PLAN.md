@@ -145,22 +145,22 @@ lock-in-pls/
 
 **目标**：实现从软提醒到全屏遮罩的完整干预体验，以及丝滑的「回到正事」跳转逻辑。
 
-- [ ] **3.1 软提醒条（`src/components/SoftNudgeToast.tsx`）**：
+- [x] **3.1 软提醒条（`src/components/SoftNudgeToast.tsx`）**：
   - 首次 `off_track` 在页面右上角滑出提醒条，展示 AI 一句话理由、30 秒倒计时条与「回到正事」「这页算正事」快捷按钮。
   - 页面切走或跳转回 `on_track` 时自动清理倒计时与提醒条。
-- [ ] **3.2 全屏拦截遮罩（`src/components/FullscreenShield.tsx`）**：
+- [x] **3.2 全屏拦截遮罩（`src/components/FullscreenShield.tsx`）**：
   - 30 秒倒计时归零、连续打开第 2 个不同 `off_track` 页、或「再看 2 分钟」到期时弹出全屏毛玻璃遮罩。
   - 支持键盘 `Enter` 快速触发「回到正事」。
-- [ ] **3.3 实现三层「智能回退」逻辑（`src/core/session-engine.ts`）**：
+- [x] **3.3 实现三层「智能回退」逻辑（`src/core/session-engine.ts`）**：
   - 每次判为 `on_track`（非隐私页）时，记录 `tabLastOnTrackUrl[tabId] = url`、`lastOnTrackTabId = tabId`，并将 `{ title, url }` 去重追加至 `onTrackRefs`。
   - 点击「回到正事」按优先级执行：
     1. 同 Tab 有上一个 `on_track` URL 且不等于当前 URL → `chrome.tabs.update(tabId, { url: prevUrl })`（保留 Tab 上下文）；
     2. 跨 Tab 跑偏且 `lastOnTrackTabId` 仍存活 → 激活该 Tab 并关闭当前跑偏 Tab；
     3. 无任何存活正事记录 → 跳转至内置 `entrypoints/focus-home` 页面。
-- [ ] **3.4 实现「这页算正事」与「再看 2 分钟」**：
+- [x] **3.4 实现「这页算正事」与「再看 2 分钟」**：
   - 「这页算正事」：写入当前会话 `whitelistUrls`、追加到 `onTrackRefs`、清零 `consecutiveOffTrackCount` 并移除遮罩。
   - 「再看 2 分钟」：写入 `snoozedTabs[tabId]` 并创建 `chrome.alarms`（2 分钟后触发）；到期时若该 Tab 仍停留在原跑偏页，重新下发全屏遮罩指令。
-- [ ] **3.5 构建内置「专注中转页」（`entrypoints/focus-home`）**：
+- [x] **3.5 构建内置「专注中转页」（`entrypoints/focus-home`）**：
   - 极简干净的静态页面，展示当前专注意图、已专注时长与快速返回工作的提示。
 
 **Phase 3 验收标准（DoD）**：

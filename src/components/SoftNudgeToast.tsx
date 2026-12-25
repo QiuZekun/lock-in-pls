@@ -1,0 +1,195 @@
+import { useEffect, useRef, useState } from 'react';
+
+export interface SoftNudgeToastProps {
+  /** 用于标识同一会话+意图+归一化 URL 的稳定键，避免父组件重渲染重置倒计时 */
+  nudgeKey: string;
+  intent: string;
+  reason: string;
+  countdownSec: number;
+  onBackToWork: () => Promise<void>;
+  onWhitelist: () => Promise<void>;
+  onExpired: () => Promise<void> | void;
+}
+
+const TICK_STEP_MS = 100;
+const MAX_SINGLE_TICK_DELTA_MS = 500;
+
+export function SoftNudgeToast({
+  nudgeKey,
+  intent,
+  reason,
+  countdownSec,
+  onBackToWork,
+  onWhitelist,
+  onExpired,
+}: SoftNudgeToastProps) {
+  const safeDurationSec =
+    Number.isFinite(countdownSec) && countdownSec > 0
+      ? Math.round(countdownSec)
+      : 30;
+  const totalMs = safeDurationSec * 1_000;
+
+  const [remainingMs, setRemainingMs] = useState(totalMs);
+  const [busyAction, setBusyAction] = useState<'back' | 'whitelist' | null>(
+    null,
+  );
+
+  const remainingMsRef = useRef(totalMs);
+  const lastTickAtRef = useRef(Date.now());
+  const expiredNotifiedRef = useRef(false);
+  const busyRef = useRef(false);
+  const onExpiredRef = useRef(onExpired);
+
+  onExpiredRef.current = onExpired;
+  busyRef.current = busyAction !== null;
+
+  useEffect(() => {
+    const nextTotalMs =
+      (Number.isFinite(countdownSec) && countdownSec > 0
+        ? Math.round(countdownSec)
+        : 30) * 1_000;
+
+    remainingMsRef.current = nextTotalMs;
+    setRemainingMs(nextTotalMs);
+    lastTickAtRef.current = Date.now();
+    expiredNotifiedRef.current = false;
+
+    const handleVisibilityChange = () => {
+      // 切走/切回 Tab 时重置采样基准时间戳，确保后台隐藏期间零递减
+      lastTickAtRef.current = Date.now();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const rawDelta = Math.max(0, now - lastTickAtRef.current);
+      lastTickAtRef.current = now;
+
+      // 仅在前台可见且未在执行按钮动作时递减倒计时
+      if (
+        document.visibilityState !== 'visible' ||
+        busyRef.current ||
+        expiredNotifiedRef.current
+      ) {
+        return;
+      }
+
+      const delta = Math.min(rawDelta, MAX_SINGLE_TICK_DELTA_MS);
+      const nextMs = Math.max(0, remainingMsRef.current - delta);
+      remainingMsRef.current = nextMs;
+      setRemainingMs(nextMs);
+
+      if (nextMs <= 0 && !expiredNotifiedRef.current) {
+        expiredNotifiedRef.current = true;
+        void onExpiredRef.current();
+      }
+    }, TICK_STEP_MS);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [nudgeKey, countdownSec]);
+
+  const handleBackClick = async () => {
+    if (busyAction !== null) return;
+    setBusyAction('back');
+    try {
+      await onBackToWork();
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleWhitelistClick = async () => {
+    if (busyAction !== null) return;
+    setBusyAction('whitelist');
+    try {
+      await onWhitelist();
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const secondsLeft = Math.max(0, Math.ceil(remainingMs / 1_000));
+  const progressPercent =
+    totalMs > 0 ? Math.max(0, Math.min(100, (remainingMs / totalMs) * 100)) : 0;
+
+  return (
+    <aside
+      role="status"
+      aria-live="polite"
+      aria-label="专注偏离软提醒"
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => e.stopPropagation()}
+      onKeyUp={(e) => e.stopPropagation()}
+      className="fixed top-4 right-4 z-[2147483645] w-[336px] max-w-[calc(100vw-32px)] overflow-hidden rounded-2xl border border-amber-500/35 bg-slate-950/95 text-slate-100 shadow-2xl backdrop-blur-xl select-none"
+    >
+      <div className="p-3.5">
+        {/* 顶部温和琥珀色状态标识 + 实时倒计时 */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="relative flex h-2.5 w-2.5 shrink-0">
+              <span className="absolute inline-flex h-full w-full rounded-full bg-amber-400/50 motion-safe:animate-ping" />
+              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-amber-400" />
+            </span>
+            <span className="text-xs font-semibold text-amber-300">
+              好像有点跑偏了
+            </span>
+          </div>
+          <span
+            title="仅在当前标签页可见时倒计时，归零后将展开全屏提醒"
+            className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-xs font-semibold text-amber-300 tabular-nums"
+          >
+            {secondsLeft}s
+          </span>
+        </div>
+
+        {/* AI 一句话跑偏理由 */}
+        <p className="mt-2 text-sm leading-snug font-medium break-words text-slate-100">
+          {reason || '当前页面内容似乎与本次专注意图无关。'}
+        </p>
+
+        {/* 当前专注意图轻提示 */}
+        <p
+          title={intent}
+          className="mt-1 truncate text-xs text-slate-400"
+        >
+          当前意图：{intent}
+        </p>
+
+        {/* 快捷操作按钮 */}
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => void handleBackClick()}
+            disabled={busyAction !== null}
+            className="cursor-pointer rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors duration-150 hover:bg-amber-300 disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            {busyAction === 'back' ? '正在回退...' : '回到正事'}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleWhitelistClick()}
+            disabled={busyAction !== null}
+            className="cursor-pointer rounded-xl border border-slate-700/90 bg-slate-900/90 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors duration-150 hover:border-slate-600 hover:bg-slate-800 hover:text-slate-50 disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            {busyAction === 'whitelist' ? '标记中...' : '这页算正事'}
+          </button>
+        </div>
+      </div>
+
+      {/* 底部平滑倒计时进度条 */}
+      <div
+        aria-hidden="true"
+        className="h-1 w-full bg-slate-800/90"
+      >
+        <div
+          style={{ width: `${progressPercent}%` }}
+          className="h-full bg-amber-400 transition-[width] duration-100 ease-linear motion-reduce:transition-none"
+        />
+      </div>
+    </aside>
+  );
+}
