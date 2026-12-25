@@ -49,8 +49,6 @@ export default defineContentScript({
       open: false,
       source: 'high_risk_idle',
     };
-    // 单页停留期间用户手动关闭/Esc 后不再重复自动弹出高危站意图卡
-    let dismissedHighRiskOnPage = false;
 
     let shadowUi: ShadowRootContentScriptUi<Root> | null = null;
     let reactRoot: Root | null = null;
@@ -121,8 +119,9 @@ export default defineContentScript({
     };
 
     const handleDismissIntentCard = () => {
+      // 高危站空闲门禁必须明确选择开启专注或纯休闲，不可直接关闭绕过
       if (intentCard.source === 'high_risk_idle') {
-        dismissedHighRiskOnPage = true;
+        return;
       }
       intentCard = { ...intentCard, open: false };
       scheduleUiSync();
@@ -293,10 +292,13 @@ export default defineContentScript({
           break;
         }
         case 'UI_OPEN_INTENT_CARD': {
+          // 若当前正处于高危站强制门禁态，避免被快捷键降级为可 Esc 关闭的普通浮卡
           if (
-            message.payload.source === 'high_risk_idle' &&
-            dismissedHighRiskOnPage
+            intentCard.open &&
+            intentCard.source === 'high_risk_idle' &&
+            runtimeState.mode === 'idle'
           ) {
+            scheduleUiSync();
             return;
           }
           intentCard = {
@@ -340,7 +342,7 @@ export default defineContentScript({
         settings = stateRes.data.settings;
       }
 
-      if (runtimeState.mode === 'idle' && !dismissedHighRiskOnPage) {
+      if (runtimeState.mode === 'idle') {
         const checkRes = await sendBackgroundMessage({
           type: 'CHECK_IDLE_HIGH_RISK',
           payload: { url: window.location.href },
@@ -350,8 +352,7 @@ export default defineContentScript({
         if (
           checkRes.ok &&
           checkRes.data.shouldPromptIntent &&
-          runtimeState.mode === 'idle' &&
-          !dismissedHighRiskOnPage
+          runtimeState.mode === 'idle'
         ) {
           intentCard = {
             open: true,

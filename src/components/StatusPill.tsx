@@ -213,7 +213,17 @@ export function StatusPill({
             <div className="mt-3 space-y-2">
               <input
                 ref={inputRef}
-                type="text"
+                type="search"
+                name="lock-in-pls-intent-query"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                aria-autocomplete="none"
+                data-1p-ignore="true"
+                data-lpignore="true"
+                data-bwignore="true"
+                data-form-type="other"
                 value={draftIntent}
                 onChange={(e) => setDraftIntent(e.target.value)}
                 onKeyUp={stopInputKeyBubble}
@@ -228,7 +238,7 @@ export function StatusPill({
                   }
                 }}
                 placeholder="输入新的专注意图..."
-                className="w-full rounded-lg border border-emerald-500/70 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+                className="w-full appearance-none rounded-lg border border-emerald-500/70 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
               />
               <div className="flex justify-end gap-1.5">
                 <button

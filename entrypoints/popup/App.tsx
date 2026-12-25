@@ -324,7 +324,17 @@ export function App() {
               <div className="mt-3 space-y-2">
                 <input
                   ref={editInputRef}
-                  type="text"
+                  type="search"
+                  name="lock-in-pls-intent-query"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  aria-autocomplete="none"
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  data-bwignore="true"
+                  data-form-type="other"
                   value={draftIntent}
                   onChange={(e) => setDraftIntent(e.target.value)}
                   onKeyDown={(e) => {
@@ -337,7 +347,7 @@ export function App() {
                     }
                   }}
                   placeholder="输入新专注意图..."
-                  className="w-full rounded-lg border border-emerald-500/70 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+                  className="w-full appearance-none rounded-lg border border-emerald-500/70 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
                 />
                 <div className="flex justify-end gap-2">
                   <button
@@ -461,7 +471,17 @@ export function App() {
             <input
               id="popup-intent-input"
               ref={idleInputRef}
-              type="text"
+              type="search"
+              name="lock-in-pls-intent-query"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              aria-autocomplete="none"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-bwignore="true"
+              data-form-type="other"
               autoFocus
               value={intentInput}
               onChange={(e) => setIntentInput(e.target.value)}
@@ -472,7 +492,7 @@ export function App() {
                 }
               }}
               placeholder="例如：查电路仿真报错 / 看 React 文档"
-              className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 transition-colors duration-150 focus:border-emerald-500 focus:outline-none"
+              className="mt-1.5 w-full appearance-none rounded-lg border border-slate-800 bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 transition-colors duration-150 focus:border-emerald-500 focus:outline-none"
             />
           </div>
 
@@ -542,32 +562,23 @@ export function App() {
             {busy ? '开启中...' : '开始专注'}
           </button>
 
-          {/* 底部休闲与设置入口 */}
-          <footer className="flex items-center justify-between border-t border-slate-800/80 pt-3">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void handleStartLeisure(15)}
-                disabled={busy}
-                className="cursor-pointer rounded-md px-2 py-1 text-sm text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
-              >
-                纯休闲 15 分钟
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleStartLeisure(30)}
-                disabled={busy}
-                className="cursor-pointer rounded-md px-2 py-1 text-sm text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
-              >
-                纯休闲 30 分钟
-              </button>
-            </div>
+          {/* 底部纯休闲快捷入口 */}
+          <footer className="flex items-center gap-2 border-t border-slate-800/80 pt-3">
             <button
               type="button"
-              onClick={openOptions}
+              onClick={() => void handleStartLeisure(15)}
+              disabled={busy}
               className="cursor-pointer rounded-md px-2 py-1 text-sm text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
             >
-              设置
+              纯休闲 15 分钟
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleStartLeisure(30)}
+              disabled={busy}
+              className="cursor-pointer rounded-md px-2 py-1 text-sm text-slate-400 transition-colors duration-150 hover:bg-slate-900 hover:text-slate-200"
+            >
+              纯休闲 30 分钟
             </button>
           </footer>
         </section>
