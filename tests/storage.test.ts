@@ -146,6 +146,7 @@ describe('chrome.storage.local typed storage wrapper', () => {
         snoozeSec: 120,
         enableWrapUp: true,
         pillCorner: 'bottom-right',
+        startupPromptMode: 'first_web_page',
       });
       expect(settings.highRiskDomains.map((r) => r.domain)).toEqual([
         'bilibili.com',
@@ -159,6 +160,15 @@ describe('chrome.storage.local typed storage wrapper', () => {
         'weibo.com',
         'douyin.com',
       ]);
+      expect(
+        settings.highRiskDomains.find((r) => r.domain === 'douyin.com')
+          ?.homePolicy,
+      ).toBe('immersive_feed');
+      expect(
+        settings.highRiskDomains
+          .filter((r) => r.domain !== 'douyin.com')
+          .every((r) => r.homePolicy === 'searchable_portal'),
+      ).toBe(true);
 
       // Mutating returned copy must not pollute DEFAULT_USER_SETTINGS or subsequent reads
       settings.highRiskDomains[0]?.feedPaths.push('/mutated');
@@ -294,6 +304,86 @@ describe('chrome.storage.local typed storage wrapper', () => {
       expect(finalSettings.preferences.snoozeSec).toBe(180);
       expect(finalSettings.customPrivacyRules).toEqual(['internal.corp']);
     });
+
+    it('persists startupPromptMode 3-mode transitions and safely backfills legacy highRiskDomains homePolicy', async () => {
+      // Legacy storage without startupPromptMode or homePolicy fields
+      mockStorage.setRaw(STORAGE_KEYS.USER_SETTINGS, {
+        highRiskDomains: [
+          { domain: 'bilibili.com', feedPaths: ['/', '/v/popular'] },
+          { domain: 'douyin.com', feedPaths: ['/', '/discover'] },
+          { domain: 'reddit.com', feedPaths: ['/'] },
+        ],
+        preferences: {
+          gracePeriodSec: 45,
+        },
+      });
+
+      const migrated = await getUserSettings();
+      expect(migrated.preferences.startupPromptMode).toBe('first_web_page');
+      expect(migrated.highRiskDomains).toEqual([
+        {
+          domain: 'bilibili.com',
+          feedPaths: ['/', '/v/popular'],
+          homePolicy: 'searchable_portal',
+        },
+        {
+          domain: 'douyin.com',
+          feedPaths: ['/', '/discover'],
+          homePolicy: 'immersive_feed',
+        },
+        {
+          domain: 'reddit.com',
+          feedPaths: ['/'],
+          homePolicy: 'searchable_portal',
+        },
+      ]);
+
+      // Persist all 3 valid startupPromptMode values and preserve across sibling patches
+      for (const mode of ['off', 'first_web_page', 'startup_page'] as const) {
+        const updated = await updateUserSettings({
+          preferences: { startupPromptMode: mode },
+        });
+        expect(updated.preferences.startupPromptMode).toBe(mode);
+        expect((await getUserSettings()).preferences.startupPromptMode).toBe(
+          mode,
+        );
+      }
+
+      const afterSiblingPatch = await updateUserSettings({
+        preferences: { feedRecheckSec: 75 },
+      });
+      expect(afterSiblingPatch.preferences.startupPromptMode).toBe(
+        'startup_page',
+      );
+
+      // Explicit per-site homePolicy overrides (e.g. toggling douyin to searchable_portal and bilibili to immersive_feed)
+      const toggled = await updateUserSettings({
+        highRiskDomains: [
+          {
+            domain: 'bilibili.com',
+            feedPaths: ['/'],
+            homePolicy: 'immersive_feed',
+          },
+          {
+            domain: 'douyin.com',
+            feedPaths: ['/'],
+            homePolicy: 'searchable_portal',
+          },
+        ],
+      });
+      expect(toggled.highRiskDomains[0]?.homePolicy).toBe('immersive_feed');
+      expect(toggled.highRiskDomains[1]?.homePolicy).toBe('searchable_portal');
+
+      // Invalid startupPromptMode falls back to 'first_web_page'
+      mockStorage.setRaw(STORAGE_KEYS.USER_SETTINGS, {
+        preferences: {
+          startupPromptMode: 'invalid-mode',
+        },
+      });
+      expect((await getUserSettings()).preferences.startupPromptMode).toBe(
+        'first_web_page',
+      );
+    });
   });
 
   describe('RuntimeState read, write, and atomic update', () => {
@@ -379,6 +469,57 @@ describe('chrome.storage.local typed storage wrapper', () => {
 
       const reset = await resetRuntimeState();
       expect(reset).toEqual({ mode: 'idle' });
+    });
+
+    it('persists pendingStartupPrompt in idle mode, clears it cleanly, and isolates portalRefreshCountByUrl', async () => {
+      const idleWithPrompt = await updateRuntimeState((prev) => ({
+        ...prev,
+        pendingStartupPrompt: true,
+      }));
+      expect(idleWithPrompt).toEqual({
+        mode: 'idle',
+        pendingStartupPrompt: true,
+      });
+      expect((await getRuntimeState()).pendingStartupPrompt).toBe(true);
+
+      // Clearing pendingStartupPrompt via false/deletion returns clean { mode: 'idle' }
+      const dismissed = await updateRuntimeState((prev) => ({
+        ...prev,
+        pendingStartupPrompt: false,
+      }));
+      expect(dismissed).toEqual({ mode: 'idle' });
+      expect(dismissed.pendingStartupPrompt).toBeUndefined();
+
+      // Transitioning to focusing drops any stale pendingStartupPrompt and persists portalRefreshCountByUrl
+      await setRuntimeState({
+        mode: 'idle',
+        pendingStartupPrompt: true,
+      });
+      const focusingWithRefresh = await setRuntimeState({
+        mode: 'focusing',
+        pendingStartupPrompt: true,
+        session: {
+          id: 'sess-portal',
+          intent: '查教程',
+          startedAt: 1_700_000_000_000,
+          consecutiveOffTrackCount: 0,
+          nudgeCount: 1,
+          tabLastOnTrackUrl: {},
+          passedUrlCache: {},
+          whitelistUrls: [],
+          snoozedTabs: {},
+          portalRefreshCountByUrl: {
+            'https://www.bilibili.com/': 1,
+          },
+          onTrackRefs: [],
+        },
+      });
+      expect(focusingWithRefresh.pendingStartupPrompt).toBeUndefined();
+      expect(
+        focusingWithRefresh.session?.portalRefreshCountByUrl,
+      ).toEqual({
+        'https://www.bilibili.com/': 1,
+      });
     });
   });
 

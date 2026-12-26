@@ -6,6 +6,12 @@
 /** V1 仅实现自填 API ('byok')；预留未来托管订阅 ('managed_plan') 扩展位 */
 export type ApiMode = 'byok';
 
+/** 浏览器冷启动主动意图询问模式 */
+export type StartupPromptMode = 'off' | 'first_web_page' | 'startup_page';
+
+/** 高危站点首页分流策略（可搜索门户 vs 纯沉浸刷屏流） */
+export type HighRiskSitePolicy = 'searchable_portal' | 'immersive_feed';
+
 export interface ApiConfig {
   mode: ApiMode;
   baseUrl: string;
@@ -18,6 +24,8 @@ export interface HighRiskSiteRule {
   domain: string;
   /** 被视为无限滚动信息流的路径列表（如 ['/', '/home', '/explore']） */
   feedPaths: string[];
+  /** 首页分流策略（默认 'searchable_portal'；douyin.com 默认 'immersive_feed'） */
+  homePolicy?: HighRiskSitePolicy;
 }
 
 /** 页面常驻极简状态条停靠角落 */
@@ -40,6 +48,8 @@ export interface UserPreferences {
   enableWrapUp: boolean;
   /** 常驻状态条停靠角落，默认 'bottom-right' */
   pillCorner?: PillCorner;
+  /** 浏览器启动时主动询问意图模式，默认 'first_web_page' */
+  startupPromptMode: StartupPromptMode;
 }
 
 /** 1. 用户配置 */
@@ -113,6 +123,8 @@ export interface SessionState {
   snoozedTabs: Record<number, number>;
   /** tabId -> snooze 时的原归一化 URL 与理由元数据 */
   snoozedTabMeta?: Record<number, SnoozedTabMeta>;
+  /** 各门户首页原地刷新重搜已用次数（normalizedUrl -> count，防无限刷新） */
+  portalRefreshCountByUrl?: Record<string, number>;
   /** 收尾附带正事链接 */
   onTrackRefs: OnTrackRef[];
 }
@@ -127,6 +139,8 @@ export interface RuntimeState {
   leisureEndAt?: number;
   /** 休闲模式展示语义标签（如「今日结束前」免打扰） */
   leisureLabel?: 'until_end_of_day';
+  /** 冷启动待弹出意图询问标记 */
+  pendingStartupPrompt?: boolean;
   /** 专注中会话详情（仅在 focusing 态有效） */
   session?: SessionState;
 }

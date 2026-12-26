@@ -1,5 +1,5 @@
 import type { DetectedPageType } from '../types/messages';
-import type { HighRiskSiteRule } from '../types/state';
+import type { HighRiskSitePolicy, HighRiskSiteRule } from '../types/state';
 
 /**
  * 清洗域名配置字符串（容错处理带协议、路径或首尾点号的输入）
@@ -247,6 +247,84 @@ export interface PageClassification {
   isFeed: boolean;
   /** 是否享受 45s 首页/搜索过渡宽限期 */
   isGraceEligible: boolean;
+  /** 高危站点或显式沉浸流路径的首页分流策略 */
+  homePolicy?: HighRiskSitePolicy;
+  /** 是否属于支持首次拦截「刷新首页去搜正事」的可搜索门户首页 */
+  isPortalHome: boolean;
+}
+
+function isTiktokHostname(hostname: string): boolean {
+  return hostname === 'tiktok.com' || hostname.endsWith('.tiktok.com');
+}
+
+/**
+ * 明确属于纯沉浸刷屏流的子路径或站点（如 youtube.com/shorts、tiktok.com、bilibili.com/v/popular）
+ * 强制归类为 immersive_feed（零 45s 宽限期、零原地刷新豁免）
+ */
+function isExplicitImmersiveFeedUrl(
+  hostname: string,
+  lowerPath: string,
+  matchedDomain?: string,
+): boolean {
+  if (isTiktokHostname(hostname)) {
+    return true;
+  }
+
+  const isYoutube =
+    matchedDomain === 'youtube.com' ||
+    hostname === 'youtube.com' ||
+    hostname.endsWith('.youtube.com');
+  if (
+    isYoutube &&
+    (lowerPath === '/shorts' || lowerPath.startsWith('/shorts/'))
+  ) {
+    return true;
+  }
+
+  const isBilibili =
+    matchedDomain === 'bilibili.com' ||
+    hostname === 'bilibili.com' ||
+    hostname.endsWith('.bilibili.com');
+  if (
+    isBilibili &&
+    (lowerPath === '/v/popular' || lowerPath.startsWith('/v/popular/'))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * 登录态下等价于门户主首页的默认重定向信息流入口（如 x.com/home、twitter.com/home、xiaohongshu.com/explore）
+ */
+function isCanonicalPortalFeedHomePath(
+  lowerPath: string,
+  matchedDomain: string,
+): boolean {
+  if (
+    (matchedDomain === 'x.com' || matchedDomain === 'twitter.com') &&
+    lowerPath === '/home'
+  ) {
+    return true;
+  }
+  if (matchedDomain === 'xiaohongshu.com' && lowerPath === '/explore') {
+    return true;
+  }
+  return false;
+}
+
+function resolveRuleHomePolicy(
+  rule: HighRiskSiteRule,
+  matchedDomain: string,
+): HighRiskSitePolicy {
+  if (
+    rule.homePolicy === 'searchable_portal' ||
+    rule.homePolicy === 'immersive_feed'
+  ) {
+    return rule.homePolicy;
+  }
+  return matchedDomain === 'douyin.com' ? 'immersive_feed' : 'searchable_portal';
 }
 
 function findMatchingHighRiskRule(
@@ -376,6 +454,7 @@ export function classifyPage(
       isHighRisk: false,
       isFeed: false,
       isGraceEligible: false,
+      isPortalHome: false,
     };
   }
 
@@ -385,6 +464,7 @@ export function classifyPage(
       isHighRisk: false,
       isFeed: false,
       isGraceEligible: false,
+      isPortalHome: false,
     };
   }
 
@@ -393,23 +473,32 @@ export function classifyPage(
   const matched = findMatchingHighRiskRule(hostname, highRiskDomains);
 
   if (!matched) {
-    const pageType: DetectedPageType = isSearchUrl(
-      hostname,
-      lowerPath,
-      parsed.searchParams,
-    )
-      ? 'search'
-      : 'content';
+    const isSearch = isSearchUrl(hostname, lowerPath, parsed.searchParams);
+    if (!isSearch && isExplicitImmersiveFeedUrl(hostname, lowerPath)) {
+      const isHome = lowerPath === '/' || lowerPath === '/index.html';
+      return {
+        pageType: isHome ? 'homepage' : 'feed',
+        isHighRisk: false,
+        isFeed: true,
+        isGraceEligible: false,
+        homePolicy: 'immersive_feed',
+        isPortalHome: false,
+      };
+    }
+
+    const pageType: DetectedPageType = isSearch ? 'search' : 'content';
 
     return {
       pageType,
       isHighRisk: false,
       isFeed: false,
       isGraceEligible: false,
+      isPortalHome: false,
     };
   }
 
   const { rule, matchedDomain } = matched;
+  const ruleHomePolicy = resolveRuleHomePolicy(rule, matchedDomain);
 
   // 1. 优先识别高危站点搜索页（含 search.bilibili.com/、s.taobao.com/ 等路径为 '/' 的搜索子域）
   if (isSearchUrl(hostname, lowerPath, parsed.searchParams, matchedDomain)) {
@@ -419,10 +508,26 @@ export function classifyPage(
       matchedDomain,
       isFeed: false,
       isGraceEligible: true,
+      homePolicy: ruleHomePolicy,
+      isPortalHome: false,
     };
   }
 
-  // 2. 识别高危站点首页（含 B 站海外/简体重定向如 bilibili.com/zh-Hans）
+  // 2. 明确属于纯沉浸刷屏的子路径（如 youtube.com/shorts、tiktok.com、bilibili.com/v/popular）
+  if (isExplicitImmersiveFeedUrl(hostname, lowerPath, matchedDomain)) {
+    const isHome = lowerPath === '/' || lowerPath === '/index.html';
+    return {
+      pageType: isHome ? 'homepage' : 'feed',
+      isHighRisk: true,
+      matchedDomain,
+      isFeed: true,
+      isGraceEligible: false,
+      homePolicy: 'immersive_feed',
+      isPortalHome: false,
+    };
+  }
+
+  // 3. 识别高危站点首页（含 B 站海外/简体重定向如 bilibili.com/zh-Hans）
   // 排除明确属于个人空间或单品子域名的非首页入口（如 space.bilibili.com、item.jd.com、item.taobao.com）
   const isContentSubdomain =
     hostname.startsWith('item.') ||
@@ -433,32 +538,46 @@ export function classifyPage(
     !isContentSubdomain &&
     isHighRiskHomepagePath(lowerPath, matchedDomain)
   ) {
+    const isSearchablePortal = ruleHomePolicy === 'searchable_portal';
     return {
       pageType: 'homepage',
       isHighRisk: true,
       matchedDomain,
       isFeed: true,
-      isGraceEligible: true,
+      isGraceEligible: isSearchablePortal,
+      homePolicy: ruleHomePolicy,
+      isPortalHome: isSearchablePortal,
     };
   }
 
-  // 3. 识别高危站点配置的信息流路径（如 x.com/home、xiaohongshu.com/explore、zhihu.com/hot）
+  // 4. 识别高危站点配置的信息流路径（如 x.com/home、xiaohongshu.com/explore、zhihu.com/hot、douyin.com/discover）
   if (matchesConfiguredFeedPath(lowerPath, rule.feedPaths)) {
+    const isSearchablePortal = ruleHomePolicy === 'searchable_portal';
+    const isPortalHome =
+      isSearchablePortal &&
+      !isContentSubdomain &&
+      (lowerPath === '/' ||
+        isCanonicalPortalFeedHomePath(lowerPath, matchedDomain));
+
     return {
       pageType: lowerPath === '/' ? 'homepage' : 'feed',
       isHighRisk: true,
       matchedDomain,
       isFeed: true,
-      isGraceEligible: true,
+      isGraceEligible: isSearchablePortal,
+      homePolicy: ruleHomePolicy,
+      isPortalHome,
     };
   }
 
-  // 4. 其余均为具体内容详情页
+  // 5. 其余均为具体内容详情页
   return {
     pageType: 'content',
     isHighRisk: true,
     matchedDomain,
     isFeed: false,
     isGraceEligible: false,
+    homePolicy: ruleHomePolicy,
+    isPortalHome: false,
   };
 }

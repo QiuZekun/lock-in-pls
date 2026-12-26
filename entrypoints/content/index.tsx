@@ -32,6 +32,7 @@ import {
 import type {
   CheckPageRequestPayload,
   ContentUiCommandMessage,
+  IntentCardSource,
   ShieldTriggerReason,
   StatusPillIndicator,
   StatusPillPayload,
@@ -68,6 +69,34 @@ const GRACE_EXTEND_THROTTLE_MS = 400;
 /** 捕获阶段 ⌥⇧L 与 chrome.commands UI_OPEN_INTENT_CARD 共享防抖窗口（ms），防止双触发抵消 */
 const SHORTCUT_TOGGLE_DEBOUNCE_MS = 200;
 
+/** 门户首页点击「刷新首页去搜正事」跨刷新标记键与有效窗口（ms） */
+const PORTAL_RELOAD_SESSION_KEY = '__lock_in_pls_portal_reload_v1__';
+const PORTAL_RELOAD_MARKER_MAX_AGE_MS = 15_000;
+
+/** 主流可搜索门户首页站内搜索框选择器（按精准度排序） */
+const PORTAL_SEARCH_INPUT_SELECTORS = [
+  'input.nav-search-input',
+  '#nav-searchform input',
+  'yt-searchbox input[name="search_query"]',
+  'input#search',
+  'input[name="search_query"]',
+  'input#search-input',
+  'input.search-input',
+  '.SearchBar-input input',
+  'input[data-testid="SearchBox_Search_Input"]',
+  'input#q',
+  'input#key',
+  'input[type="search"]',
+  '[role="searchbox"]',
+  'input[name="q"]',
+  'input[name="keyword"]',
+  'input[name="wd"]',
+  'input[aria-label*="搜索"]',
+  'input[aria-label*="Search" i]',
+  'input[placeholder*="搜索"]',
+  'input[placeholder*="Search" i]',
+] as const;
+
 const NON_TEXT_INPUT_TYPES = new Set<string>([
   'button',
   'submit',
@@ -83,7 +112,7 @@ const NON_TEXT_INPUT_TYPES = new Set<string>([
 
 interface IntentCardUiState {
   open: boolean;
-  source: 'shortcut' | 'high_risk_idle';
+  source: IntentCardSource;
   matchedDomain?: string;
 }
 
@@ -95,6 +124,7 @@ type ActiveInterventionState =
       normalizedUrl: string;
       reason: string;
       countdownSec: number;
+      canReloadPortal?: boolean;
     }
   | {
       kind: 'fullscreen_shield';
@@ -104,6 +134,7 @@ type ActiveInterventionState =
       reason: string;
       startedAt: number;
       trigger: ShieldTriggerReason;
+      canReloadPortal?: boolean;
     };
 
 function isInputLikeElement(target: EventTarget | null): boolean {
@@ -179,6 +210,92 @@ function createLocalPillPayload(
     ...(session.endAt !== undefined ? { endAt: session.endAt } : {}),
     ...(reason ? { reason } : {}),
   };
+}
+
+function markPortalReloadInSessionStorage(normalizedUrl: string): void {
+  try {
+    if ('scrollRestoration' in window.history) {
+      window.history.scrollRestoration = 'manual';
+    }
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+  } catch {
+    // 静默忽略滚动重置异常
+  }
+
+  try {
+    window.sessionStorage.setItem(
+      PORTAL_RELOAD_SESSION_KEY,
+      JSON.stringify({ url: normalizedUrl, at: Date.now() }),
+    );
+  } catch {
+    // 静默忽略受限存储上下文异常
+  }
+}
+
+function clearPortalReloadInSessionStorage(): void {
+  try {
+    window.sessionStorage.removeItem(PORTAL_RELOAD_SESSION_KEY);
+  } catch {
+    // 静默忽略受限存储上下文异常
+  }
+}
+
+function consumePortalReloadMarker(expectedNormalizedUrl: string): boolean {
+  try {
+    const raw = window.sessionStorage.getItem(PORTAL_RELOAD_SESSION_KEY);
+    if (!raw) return false;
+    window.sessionStorage.removeItem(PORTAL_RELOAD_SESSION_KEY);
+    const parsed = JSON.parse(raw) as { url?: unknown; at?: unknown };
+    if (
+      typeof parsed?.url !== 'string' ||
+      typeof parsed?.at !== 'number' ||
+      Date.now() - parsed.at > PORTAL_RELOAD_MARKER_MAX_AGE_MS
+    ) {
+      return false;
+    }
+    return parsed.url === expectedNormalizedUrl;
+  } catch {
+    return false;
+  }
+}
+
+function gentlyFocusPortalSearchBox(): boolean {
+  try {
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+
+    for (const selector of PORTAL_SEARCH_INPUT_SELECTORS) {
+      const candidates = document.querySelectorAll<HTMLElement>(selector);
+      for (const el of candidates) {
+        if (el.closest('lock-in-pls-ui, [data-lock-in-pls-root]')) {
+          continue;
+        }
+        if (
+          el instanceof HTMLInputElement &&
+          (el.disabled || el.readOnly || NON_TEXT_INPUT_TYPES.has(el.type))
+        ) {
+          continue;
+        }
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+          continue;
+        }
+        const computed = window.getComputedStyle(el);
+        if (
+          computed.display === 'none' ||
+          computed.visibility === 'hidden' ||
+          computed.opacity === '0'
+        ) {
+          continue;
+        }
+        el.focus({ preventScroll: true });
+        window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+        return true;
+      }
+    }
+  } catch {
+    // 静默忽略任何宿主 DOM 读取或聚焦异常
+  }
+  return false;
 }
 
 export default defineContentScript({
@@ -506,6 +623,9 @@ export default defineContentScript({
           reason: resolvedReason || '当前页面内容与本次专注意图无关',
           startedAt: runtimeState.session.startedAt,
           trigger: res.data.shieldTrigger ?? 'consecutive_off_track',
+          ...(res.data.canReloadPortal !== undefined
+            ? { canReloadPortal: res.data.canReloadPortal }
+            : {}),
         };
       } else if (res.data.intervention === 'soft_nudge') {
         // 若当前已在展示全屏遮罩，保持门禁不降级为软提醒
@@ -516,6 +636,9 @@ export default defineContentScript({
             normalizedUrl,
             intent: runtimeState.session.intent,
             reason: resolvedReason || activeIntervention.reason,
+            ...(res.data.canReloadPortal !== undefined
+              ? { canReloadPortal: res.data.canReloadPortal }
+              : {}),
           };
         } else if (
           activeIntervention.kind === 'soft_nudge' &&
@@ -525,6 +648,9 @@ export default defineContentScript({
             ...activeIntervention,
             url: targetUrl,
             reason: resolvedReason || activeIntervention.reason,
+            ...(res.data.canReloadPortal !== undefined
+              ? { canReloadPortal: res.data.canReloadPortal }
+              : {}),
           };
         } else {
           activeIntervention = {
@@ -534,6 +660,9 @@ export default defineContentScript({
             reason: resolvedReason || '当前页面疑似偏离专注意图',
             countdownSec:
               res.data.softNudgeSec ?? settings.preferences.softNudgeSec,
+            ...(res.data.canReloadPortal !== undefined
+              ? { canReloadPortal: res.data.canReloadPortal }
+              : {}),
           };
         }
       } else {
@@ -585,6 +714,47 @@ export default defineContentScript({
         `搜索过渡宽限中（${Math.round(graceSec)}s）`,
       );
       scheduleUiSync();
+
+      // 若本次进入宽限期来自门户首页「刷新首页去搜正事」，温和滚回顶部并尝试轻柔聚焦站内搜索框
+      if (
+        currentClassification.isPortalHome &&
+        currentClassification.homePolicy === 'searchable_portal' &&
+        consumePortalReloadMarker(trackedNormalizedUrl)
+      ) {
+        const expectedNorm = trackedNormalizedUrl;
+        const focusedImmediately = gentlyFocusPortalSearchBox();
+        if (!focusedImmediately) {
+          window.setTimeout(() => {
+            if (
+              !ctx.isInvalid &&
+              activeGraceRouteKey === routeKey &&
+              normalizeUrlForCache(window.location.href) === expectedNorm
+            ) {
+              const ok = gentlyFocusPortalSearchBox();
+              if (!ok) {
+                window.setTimeout(() => {
+                  if (
+                    !ctx.isInvalid &&
+                    activeGraceRouteKey === routeKey &&
+                    normalizeUrlForCache(window.location.href) === expectedNorm
+                  ) {
+                    gentlyFocusPortalSearchBox();
+                  }
+                }, 380);
+              }
+            }
+          }, 180);
+        }
+        window.setTimeout(() => {
+          try {
+            if ('scrollRestoration' in window.history) {
+              window.history.scrollRestoration = 'auto';
+            }
+          } catch {
+            // Ignore scrollRestoration reset errors
+          }
+        }, 800);
+      }
 
       const armGraceTimeout = () => {
         if (graceTimer !== null) {
@@ -1036,8 +1206,12 @@ export default defineContentScript({
       if (intentCard.source === 'high_risk_idle') {
         return;
       }
+      const wasStartupPrompt = intentCard.source === 'startup';
       intentCard = { ...intentCard, open: false };
       scheduleUiSync();
+      if (wasStartupPrompt) {
+        void sendBackgroundMessage({ type: 'DISMISS_STARTUP_PROMPT' });
+      }
     };
 
     const handleShortcutToggle = () => {
@@ -1075,9 +1249,16 @@ export default defineContentScript({
       }
       lastShortcutToggleAt = now;
 
-      if (intentCard.open && intentCard.source === 'shortcut') {
+      if (
+        intentCard.open &&
+        (intentCard.source === 'shortcut' || intentCard.source === 'startup')
+      ) {
+        const wasStartupPrompt = intentCard.source === 'startup';
         intentCard = { ...intentCard, open: false };
         scheduleUiSync();
+        if (wasStartupPrompt) {
+          void sendBackgroundMessage({ type: 'DISMISS_STARTUP_PROMPT' });
+        }
         return;
       }
 
@@ -1145,6 +1326,9 @@ export default defineContentScript({
           reason: currentReason,
           startedAt: runtimeState.session.startedAt,
           trigger: 'soft_nudge_timeout',
+          ...(res.data.canReloadPortal !== undefined
+            ? { canReloadPortal: res.data.canReloadPortal }
+            : {}),
         };
       } else {
         activeIntervention = { kind: 'none' };
@@ -1155,13 +1339,32 @@ export default defineContentScript({
 
     const handleBackToWork = async () => {
       const currentUrl = window.location.href;
+      const currentNorm = normalizeUrlForCache(currentUrl);
+      const classification = classifyPage(currentUrl, settings.highRiskDomains);
+      const mightReloadPortal =
+        classification.isPortalHome &&
+        classification.homePolicy === 'searchable_portal';
+
+      if (mightReloadPortal && currentNorm) {
+        markPortalReloadInSessionStorage(currentNorm);
+      }
+
       const res = await sendBackgroundMessage({
         type: 'BACK_TO_WORK',
         payload: { currentUrl },
       });
+
       if (res.ok) {
         activeIntervention = { kind: 'none' };
+        if (res.data.strategy === 'reload_portal_home') {
+          graceCompletedRouteKey = null;
+          gentlyFocusPortalSearchBox();
+        } else if (mightReloadPortal) {
+          clearPortalReloadInSessionStorage();
+        }
         scheduleUiSync();
+      } else if (mightReloadPortal) {
+        clearPortalReloadInSessionStorage();
       }
     };
 
@@ -1272,6 +1475,7 @@ export default defineContentScript({
                 endAt={runtimeState.session.endAt}
                 trigger={activeIntervention.trigger}
                 snoozeSec={settings.preferences.snoozeSec}
+                canReloadPortal={activeIntervention.canReloadPortal}
                 onTrackRefs={runtimeState.session.onTrackRefs}
                 onBackToWork={handleBackToWork}
                 onWhitelist={handleWhitelistCurrentPage}
@@ -1388,10 +1592,20 @@ export default defineContentScript({
       const previousIntent = runtimeState.session?.intent;
       runtimeState = nextState;
 
+      // 其他标签页已跳过开机意图询问时，同步收起本页打开的开机询问卡片
+      if (
+        !nextState.pendingStartupPrompt &&
+        intentCard.open &&
+        intentCard.source === 'startup'
+      ) {
+        intentCard = { ...intentCard, open: false };
+      }
+
       // 其他标签页或 Popup 已进入专注/休闲态或已切换意图时，自动关闭当前打开的意图声明卡片
       if (nextState.mode !== 'idle' && intentCard.open) {
         if (
           intentCard.source === 'high_risk_idle' ||
+          intentCard.source === 'startup' ||
           previousMode !== nextState.mode ||
           previousIntent !== nextState.session?.intent
         ) {
@@ -1458,16 +1672,59 @@ export default defineContentScript({
       }
     };
 
+    const checkAndOpenIdlePrompt = async () => {
+      if (ctx.isInvalid || runtimeState.mode !== 'idle') {
+        return;
+      }
+
+      const checkRes = await sendBackgroundMessage({
+        type: 'CHECK_IDLE_HIGH_RISK',
+        payload: { url: window.location.href },
+      });
+      if (ctx.isInvalid || !checkRes.ok || runtimeState.mode !== 'idle') {
+        return;
+      }
+
+      if (
+        checkRes.data.shouldPromptStartup &&
+        document.visibilityState === 'visible'
+      ) {
+        intentCard = {
+          open: true,
+          source: 'startup',
+          matchedDomain: checkRes.data.matchedDomain,
+        };
+        scheduleUiSync();
+        return;
+      }
+
+      if (checkRes.data.shouldPromptIntent) {
+        intentCard = {
+          open: true,
+          source: 'high_risk_idle',
+          matchedDomain: checkRes.data.matchedDomain,
+        };
+        scheduleUiSync();
+      }
+    };
+
     const handleVisibilityChange = () => {
       lastFeedTickAt = Date.now();
-      if (
-        document.visibilityState === 'visible' &&
-        runtimeState.mode === 'focusing' &&
-        runtimeState.session
-      ) {
+      if (document.visibilityState !== 'visible') {
+        return;
+      }
+      if (runtimeState.mode === 'focusing' && runtimeState.session) {
         if (window.location.href !== trackedRawUrl) {
           handleUrlChangeDetected();
         }
+        return;
+      }
+      if (
+        runtimeState.mode === 'idle' &&
+        runtimeState.pendingStartupPrompt &&
+        !intentCard.open
+      ) {
+        void checkAndOpenIdlePrompt();
       }
     };
 
@@ -1541,6 +1798,12 @@ export default defineContentScript({
           break;
         }
         case 'UI_OPEN_INTENT_CARD': {
+          if (
+            isCurrentPagePrivacy ||
+            isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+          ) {
+            return;
+          }
           if (message.payload.source === 'shortcut') {
             handleShortcutToggle();
             break;
@@ -1633,6 +1896,9 @@ export default defineContentScript({
             reason: message.payload.reason,
             startedAt: message.payload.startedAt,
             trigger: message.payload.trigger,
+            ...(message.payload.canReloadPortal !== undefined
+              ? { canReloadPortal: message.payload.canReloadPortal }
+              : {}),
           };
           scheduleUiSync();
           break;
@@ -1738,23 +2004,7 @@ export default defineContentScript({
       }
 
       if (runtimeState.mode === 'idle') {
-        const checkRes = await sendBackgroundMessage({
-          type: 'CHECK_IDLE_HIGH_RISK',
-          payload: { url: window.location.href },
-        });
-        if (ctx.isInvalid) return;
-
-        if (
-          checkRes.ok &&
-          checkRes.data.shouldPromptIntent &&
-          runtimeState.mode === 'idle'
-        ) {
-          intentCard = {
-            open: true,
-            source: 'high_risk_idle',
-            matchedDomain: checkRes.data.matchedDomain,
-          };
-        }
+        await checkAndOpenIdlePrompt();
       }
 
       scheduleUiSync();

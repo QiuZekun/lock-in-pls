@@ -1,4 +1,5 @@
 import {
+  DEFAULT_HIGH_RISK_DOMAINS,
   DEFAULT_RUNTIME_STATE,
   DEFAULT_USER_SETTINGS,
   MAX_SESSION_LOGS,
@@ -6,6 +7,7 @@ import {
 } from '../constants/defaults';
 import type {
   ApiConfig,
+  HighRiskSitePolicy,
   HighRiskSiteRule,
   OnTrackRef,
   PillCorner,
@@ -14,6 +16,7 @@ import type {
   SessionLog,
   SessionState,
   SnoozedTabMeta,
+  StartupPromptMode,
   UserPreferences,
   UserSettings,
   VerdictRecord,
@@ -36,6 +39,27 @@ const VALID_PILL_CORNERS = new Set<PillCorner>([
   'bottom-left',
   'bottom-right',
 ]);
+const VALID_STARTUP_PROMPT_MODES = new Set<StartupPromptMode>([
+  'off',
+  'first_web_page',
+  'startup_page',
+]);
+const VALID_HIGH_RISK_POLICIES = new Set<HighRiskSitePolicy>([
+  'searchable_portal',
+  'immersive_feed',
+]);
+
+const DEFAULT_POLICY_BY_DOMAIN = new Map<string, HighRiskSitePolicy>(
+  DEFAULT_HIGH_RISK_DOMAINS.map((rule) => [
+    rule.domain.toLowerCase(),
+    rule.homePolicy ?? 'searchable_portal',
+  ]),
+);
+
+function resolveDefaultHomePolicy(domain: string): HighRiskSitePolicy {
+  const clean = domain.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  return DEFAULT_POLICY_BY_DOMAIN.get(clean) ?? 'searchable_portal';
+}
 
 /** 进程内按存储键串行化锁，防止并发读改写产生覆盖竞态 */
 const keyLocks = new Map<string, Promise<unknown>>();
@@ -62,6 +86,11 @@ function cloneHighRiskRules(rules: HighRiskSiteRule[]): HighRiskSiteRule[] {
   return rules.map((rule) => ({
     domain: rule.domain,
     feedPaths: [...rule.feedPaths],
+    homePolicy: VALID_HIGH_RISK_POLICIES.has(
+      rule.homePolicy as HighRiskSitePolicy,
+    )
+      ? (rule.homePolicy as HighRiskSitePolicy)
+      : resolveDefaultHomePolicy(rule.domain),
   }));
 }
 
@@ -82,6 +111,11 @@ function sanitizeHighRiskRules(
     .map((item) => ({
       domain: item.domain,
       feedPaths: item.feedPaths.filter((p): p is string => typeof p === 'string'),
+      homePolicy: VALID_HIGH_RISK_POLICIES.has(
+        item.homePolicy as HighRiskSitePolicy,
+      )
+        ? (item.homePolicy as HighRiskSitePolicy)
+        : resolveDefaultHomePolicy(item.domain),
     }));
 }
 
@@ -145,6 +179,11 @@ export function mergeUserSettings(
       pillCorner: VALID_PILL_CORNERS.has(rawPrefs.pillCorner as PillCorner)
         ? (rawPrefs.pillCorner as PillCorner)
         : (base.preferences.pillCorner ?? 'bottom-right'),
+      startupPromptMode: VALID_STARTUP_PROMPT_MODES.has(
+        rawPrefs.startupPromptMode as StartupPromptMode,
+      )
+        ? (rawPrefs.startupPromptMode as StartupPromptMode)
+        : (base.preferences.startupPromptMode ?? 'first_web_page'),
     },
   };
 }
@@ -231,6 +270,20 @@ function cloneSessionState(raw: Record<string, unknown>): SessionState | undefin
     }
   }
 
+  const portalRefreshCountByUrl: Record<string, number> = {};
+  if (isPlainObject(raw.portalRefreshCountByUrl)) {
+    for (const [url, count] of Object.entries(raw.portalRefreshCountByUrl)) {
+      if (
+        url.length > 0 &&
+        typeof count === 'number' &&
+        Number.isFinite(count) &&
+        count > 0
+      ) {
+        portalRefreshCountByUrl[url] = Math.floor(count);
+      }
+    }
+  }
+
   const onTrackRefs: OnTrackRef[] = Array.isArray(raw.onTrackRefs)
     ? raw.onTrackRefs
         .filter(
@@ -274,6 +327,9 @@ function cloneSessionState(raw: Record<string, unknown>): SessionState | undefin
     whitelistUrls: sanitizeStringArray(raw.whitelistUrls, []),
     snoozedTabs,
     ...(Object.keys(snoozedTabMeta).length > 0 ? { snoozedTabMeta } : {}),
+    ...(Object.keys(portalRefreshCountByUrl).length > 0
+      ? { portalRefreshCountByUrl }
+      : {}),
     onTrackRefs,
   };
 }
@@ -291,6 +347,10 @@ export function normalizeRuntimeState(raw: unknown): RuntimeState {
     : DEFAULT_RUNTIME_STATE.mode;
 
   const state: RuntimeState = { mode };
+
+  if (mode === 'idle' && raw.pendingStartupPrompt === true) {
+    state.pendingStartupPrompt = true;
+  }
 
   if (typeof raw.leisureEndAt === 'number' && Number.isFinite(raw.leisureEndAt)) {
     state.leisureEndAt = raw.leisureEndAt;
