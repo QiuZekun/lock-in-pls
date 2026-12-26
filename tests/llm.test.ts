@@ -3,6 +3,7 @@ import {
   buildJudgeUserPrompt,
   ByokOpenAiProvider,
   createAiJudgeProvider,
+  hasUnclosedThinkTag,
   JUDGE_SYSTEM_PROMPT,
   parseJudgeJsonOutput,
 } from '../src/core/llm';
@@ -56,6 +57,32 @@ describe('Layer 3 BYOK LLM semantic judge client', () => {
 
       expect(parseJudgeJsonOutput('{"status":"invalid_enum","reason":"x"}')).toBeNull();
       expect(parseJudgeJsonOutput('完全不是 JSON 文本')).toBeNull();
+    });
+
+    it('[QA-05] rejects unclosed <think> blocks even when they contain complete JSON drafts', () => {
+      expect(
+        hasUnclosedThinkTag(
+          '<think>初步判断 {"status":"off_track","reason":"看似无关娱乐"} 仍在考虑上下文',
+        ),
+      ).toBe(true);
+      expect(
+        parseJudgeJsonOutput(
+          '<think>初步判断 {"status":"off_track","reason":"看似无关娱乐"} 仍在考虑上下文',
+        ),
+      ).toBeNull();
+
+      // Paired <THINK>...</THINK> followed by a second unclosed <Think> draft must also return null
+      expect(
+        parseJudgeJsonOutput(
+          '<THINK>第一段思考结束</THINK>\n<Think>补充思考草稿 {"status":"off_track","reason":"误判草稿"} 尚未闭合',
+        ),
+      ).toBeNull();
+
+      expect(
+        hasUnclosedThinkTag(
+          '<think>思考完毕</think>{"status":"on_track","reason":"电路仿真教程"}',
+        ),
+      ).toBe(false);
     });
   });
 
@@ -336,6 +363,134 @@ describe('Layer 3 BYOK LLM semantic judge client', () => {
         status: 'off_track',
         reason: '泛娱乐短视频合集与学习意图无关',
         judgedAt: 5_000,
+      });
+    });
+
+    it('[QA-05] forces uncertain + degraded: true when finish_reason is length or <think> is unclosed, never mistaking draft JSON for a real verdict', async () => {
+      const fixedNow = 1_700_000_099_000;
+      const sampleInput = {
+        intent: '查 LTspice 电路仿真收敛报错',
+        url: 'https://www.bilibili.com/video/BV1ltspice',
+        title: 'LTspice 仿真技巧 - 哔哩哔哩',
+        pageType: 'content' as const,
+        snippet: '讲解 Timestep too small 与 GND 参考节点设置',
+      };
+
+      // 1. finish_reason === 'length' with unclosed <think> containing a valid-looking off_track JSON draft
+      const truncatedThinkProvider = createAiJudgeProvider(VALID_API, {
+        now: () => fixedNow,
+        fetchImpl: vi.fn(async () =>
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'length',
+                  message: {
+                    role: 'assistant',
+                    content:
+                      '<think>初步判断 {"status":"off_track","reason":"B站视频疑似娱乐"} 仍在考虑标题中的 LTspice 关键词...',
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        ),
+      });
+
+      const truncatedThinkVerdict =
+        await truncatedThinkProvider.judge(sampleInput);
+      expect(truncatedThinkVerdict).toEqual({
+        status: 'uncertain',
+        reason: '模型思考未完成，已默认放行',
+        judgedAt: fixedNow,
+        degraded: true,
+      });
+
+      // 2. finish_reason === 'length' with truncated non-top-level prose containing an inline JSON draft
+      const truncatedProseProvider = createAiJudgeProvider(VALID_API, {
+        now: () => fixedNow,
+        fetchImpl: vi.fn(async () =>
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'length',
+                  message: {
+                    role: 'assistant',
+                    content:
+                      '如果只看域名可能误判 {"status":"off_track","reason":"视频娱乐"}，但结合正文应输出 {"status":"on_tra',
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        ),
+      });
+
+      expect(await truncatedProseProvider.judge(sampleInput)).toEqual({
+        status: 'uncertain',
+        reason: '模型思考未完成，已默认放行',
+        judgedAt: fixedNow,
+        degraded: true,
+      });
+
+      // 3. Gateway omits finish_reason (or sends 'stop') on an unclosed <THINK> block with draft JSON -> still degraded: true
+      const unclosedWithoutLengthProvider = createAiJudgeProvider(VALID_API, {
+        now: () => fixedNow,
+        fetchImpl: vi.fn(async () =>
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: {
+                    role: 'assistant',
+                    content:
+                      '<THINK>草稿 {"status":"off_track","reason":"不应生效"} 流中断',
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        ),
+      });
+
+      expect(await unclosedWithoutLengthProvider.judge(sampleInput)).toEqual({
+        status: 'uncertain',
+        reason: '模型思考未完成，已默认放行',
+        judgedAt: fixedNow,
+        degraded: true,
+      });
+
+      // 4. Closed <think>...</think> + complete top-level JSON even if finish_reason === 'length' at exact final brace -> valid verdict
+      const completeAtLimitProvider = createAiJudgeProvider(VALID_API, {
+        now: () => fixedNow,
+        fetchImpl: vi.fn(async () =>
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'length',
+                  message: {
+                    role: 'assistant',
+                    content:
+                      '<think>确认是教程</think>\n{"status":"on_track","reason":"LTspice 仿真收敛排查教程"}',
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        ),
+      });
+
+      expect(await completeAtLimitProvider.judge(sampleInput)).toEqual({
+        status: 'on_track',
+        reason: 'LTspice 仿真收敛排查教程',
+        judgedAt: fixedNow,
       });
     });
   });

@@ -527,6 +527,107 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
       expect(res.runtimeState.session?.consecutiveOffTrackCount).toBe(0);
     });
 
+    it('[QA-06] Case B multi-tab fallback: tracks tabLastOnTrackAt, recomputes lastOnTrackTabId on handleTabRemoved, and falls back to earlier surviving Tab A when Tab B is closed', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('排查 TypeScript 与 WXT 类型构建', undefined, t0);
+
+      const tabAUrl = 'https://www.typescriptlang.org/tsconfig';
+      const tabBUrl = 'https://wxt.dev/guide/essentials/config.html';
+      const tabCUrl = 'https://github.com/wxt-dev/wxt/issues/1';
+      env.seedTab(2, tabAUrl, 1, false);
+      env.seedTab(3, tabBUrl, 1, false);
+      env.seedTab(4, tabCUrl, 1, false);
+
+      // 1. Tab A (id 2) judged on_track at t0 + 5s
+      stubLlmVerdict('on_track', 'TSConfig 官方文档');
+      await evaluatePageCheck(
+        2,
+        {
+          url: tabAUrl,
+          title: 'TSConfig Reference',
+          pageType: 'content',
+          snippet: 'compilerOptions reference',
+        },
+        t0 + 5_000,
+      );
+
+      // 2. Tab B (id 3) judged on_track at t0 + 15s
+      stubLlmVerdict('on_track', 'WXT 配置文档');
+      await evaluatePageCheck(
+        3,
+        {
+          url: tabBUrl,
+          title: 'Configuration - WXT',
+          pageType: 'content',
+          snippet: 'wxt.config.ts options',
+        },
+        t0 + 15_000,
+      );
+
+      // 3. Tab C (id 4) manually whitelisted as on_track at t0 + 25s
+      await whitelistCurrentPage(
+        4,
+        { url: tabCUrl, title: 'WXT Issue #1' },
+        t0 + 25_000,
+      );
+
+      let state = await getRuntimeState();
+      expect(state.session?.lastOnTrackTabId).toBe(4);
+      expect(state.session?.tabLastOnTrackAt).toEqual({
+        2: t0 + 5_000,
+        3: t0 + 15_000,
+        4: t0 + 25_000,
+      });
+
+      // 4. Closing Tab C via handleTabRemoved(4) cleans Tab C and recomputes lastOnTrackTabId -> Tab B (id 3)
+      env.tabs.delete(4);
+      await handleTabRemoved(4);
+      state = await getRuntimeState();
+      expect(state.session?.lastOnTrackTabId).toBe(3);
+      expect(state.session?.tabLastOnTrackUrl[4]).toBeUndefined();
+      expect(state.session?.tabLastOnTrackAt?.[4]).toBeUndefined();
+
+      // 5. Now Tab B (id 3) is closed right before BACK_TO_WORK (even before handleTabRemoved(3) runs!), while Tab A (id 2) is still alive
+      env.tabs.delete(3);
+
+      // User opens off-track Tab D (id 9) with no back history
+      env.seedTab(9, 'https://weibo.com/hot', 1, true, []);
+      stubLlmVerdict('off_track', '微博娱乐热搜');
+      await evaluatePageCheck(
+        9,
+        {
+          url: 'https://weibo.com/hot',
+          title: '微博热搜',
+          pageType: 'feed',
+          snippet: '娱乐八卦榜单',
+        },
+        t0 + 40_000,
+      );
+
+      // BACK_TO_WORK tries dead Tab B (3), then finds surviving Tab A (2) via tabLastOnTrackAt descending order!
+      const fallback = await backToWork(
+        9,
+        { currentUrl: 'https://weibo.com/hot' },
+        t0 + 45_000,
+      );
+
+      expect(fallback.strategy).toBe('switch_to_on_track_tab');
+      expect(fallback.targetTabId).toBe(2);
+      expect(fallback.targetUrl).toBe(tabAUrl);
+      expect(env.tabsApi.update).toHaveBeenCalledWith(2, { active: true });
+      expect(env.tabsApi.remove).toHaveBeenCalledWith(9);
+      expect(env.tabs.has(9)).toBe(false);
+      expect(env.tabs.get(2)?.active).toBe(true);
+      // Dead Tab B (3) is purged and lastOnTrackTabId points to surviving Tab A (2)
+      expect(fallback.runtimeState.session?.lastOnTrackTabId).toBe(2);
+      expect(
+        fallback.runtimeState.session?.tabLastOnTrackUrl[3],
+      ).toBeUndefined();
+      expect(
+        fallback.runtimeState.session?.tabLastOnTrackAt?.[3],
+      ).toBeUndefined();
+    });
+
     it('Case B -> Case C degradation: degrades cleanly when previous on_track tab was closed (closes off-track tab if other tabs exist in window)', async () => {
       const t0 = 1_700_000_000_000;
       await startFocus('阅读 React 19 发布说明', undefined, t0);

@@ -115,6 +115,8 @@ export interface SessionState {
   lastOnTrackTabId?: number;
   /** 各 Tab 内最近一个正事 URL（支持同 Tab 回退） */
   tabLastOnTrackUrl: Record<number, string>;
+  /** 各正事 Tab 最近访问时间戳（ms，原正事 Tab 被关时按最近存活顺序回退） */
+  tabLastOnTrackAt?: Record<number, number>;
   /** 非信息流 URL 缓存 */
   passedUrlCache: Record<string, VerdictRecord>;
   /** 用户点击「这页算正事」加入的白名单 */
@@ -141,6 +143,8 @@ export interface RuntimeState {
   leisureLabel?: 'until_end_of_day';
   /** 冷启动待弹出意图询问标记 */
   pendingStartupPrompt?: boolean;
+  /** 自然到期尚未完成收尾的会话快照（跨重启防丢失） */
+  pendingWrapUpSession?: SessionState;
   /** 专注中会话详情（仅在 focusing 态有效） */
   session?: SessionState;
 }

@@ -62,19 +62,31 @@ function resolveDefaultHomePolicy(domain: string): HighRiskSitePolicy {
 }
 
 /** 进程内按存储键串行化锁，防止并发读改写产生覆盖竞态 */
-const keyLocks = new Map<string, Promise<unknown>>();
+const keyLocks = new Map<string, Promise<void>>();
 
-function withKeyLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+export function getPendingKeyLockCount(): number {
+  return keyLocks.size;
+}
+
+export function withKeyLock<T>(
+  key: string,
+  task: () => Promise<T>,
+): Promise<T> {
   const previous = keyLocks.get(key) ?? Promise.resolve();
   const next = previous.catch(() => undefined).then(task);
-  keyLocks.set(
-    key,
-    next.finally(() => {
-      if (keyLocks.get(key) === next) {
+  const cleanup: Promise<void> = next.then(
+    () => {
+      if (keyLocks.get(key) === cleanup) {
         keyLocks.delete(key);
       }
-    }),
+    },
+    () => {
+      if (keyLocks.get(key) === cleanup) {
+        keyLocks.delete(key);
+      }
+    },
   );
+  keyLocks.set(key, cleanup);
   return next;
 }
 
@@ -208,6 +220,20 @@ function cloneSessionState(raw: Record<string, unknown>): SessionState | undefin
     }
   }
 
+  const tabLastOnTrackAt: Record<number, number> = {};
+  if (isPlainObject(raw.tabLastOnTrackAt)) {
+    for (const [k, v] of Object.entries(raw.tabLastOnTrackAt)) {
+      const tabId = Number(k);
+      if (
+        Number.isInteger(tabId) &&
+        typeof v === 'number' &&
+        Number.isFinite(v)
+      ) {
+        tabLastOnTrackAt[tabId] = v;
+      }
+    }
+  }
+
   const passedUrlCache: Record<string, VerdictRecord> = {};
   if (isPlainObject(raw.passedUrlCache)) {
     for (const [url, record] of Object.entries(raw.passedUrlCache)) {
@@ -323,6 +349,7 @@ function cloneSessionState(raw: Record<string, unknown>): SessionState | undefin
       ? { lastOnTrackTabId: raw.lastOnTrackTabId }
       : {}),
     tabLastOnTrackUrl,
+    ...(Object.keys(tabLastOnTrackAt).length > 0 ? { tabLastOnTrackAt } : {}),
     passedUrlCache,
     whitelistUrls: sanitizeStringArray(raw.whitelistUrls, []),
     snoozedTabs,
@@ -352,6 +379,13 @@ export function normalizeRuntimeState(raw: unknown): RuntimeState {
     state.pendingStartupPrompt = true;
   }
 
+  if (mode === 'idle' && isPlainObject(raw.pendingWrapUpSession)) {
+    const pendingWrapUpSession = cloneSessionState(raw.pendingWrapUpSession);
+    if (pendingWrapUpSession) {
+      state.pendingWrapUpSession = pendingWrapUpSession;
+    }
+  }
+
   if (typeof raw.leisureEndAt === 'number' && Number.isFinite(raw.leisureEndAt)) {
     state.leisureEndAt = raw.leisureEndAt;
   }
@@ -370,45 +404,82 @@ export function normalizeRuntimeState(raw: unknown): RuntimeState {
   return state;
 }
 
+function normalizeSingleSessionLog(item: unknown): SessionLog | undefined {
+  if (
+    !isPlainObject(item) ||
+    typeof item.id !== 'string' ||
+    typeof item.intent !== 'string' ||
+    typeof item.startedAt !== 'number' ||
+    !Number.isFinite(item.startedAt) ||
+    typeof item.endedAt !== 'number' ||
+    !Number.isFinite(item.endedAt) ||
+    typeof item.durationMin !== 'number' ||
+    !Number.isFinite(item.durationMin) ||
+    typeof item.takeaway !== 'string' ||
+    !Array.isArray(item.refs) ||
+    typeof item.nudgeCount !== 'number' ||
+    !Number.isFinite(item.nudgeCount)
+  ) {
+    return undefined;
+  }
+
+  return {
+    id: item.id,
+    intent: item.intent,
+    startedAt: item.startedAt,
+    endedAt: item.endedAt,
+    durationMin: item.durationMin,
+    takeaway: item.takeaway,
+    refs: item.refs
+      .filter(
+        (ref): ref is { title: string; url: string } =>
+          isPlainObject(ref) &&
+          typeof ref.title === 'string' &&
+          typeof ref.url === 'string',
+      )
+      .map((ref) => ({ title: ref.title, url: ref.url })),
+    nudgeCount: item.nudgeCount,
+  };
+}
+
 function normalizeSessionLogs(raw: unknown): SessionLog[] {
   if (!Array.isArray(raw)) {
     return [];
   }
-  return raw
-    .filter(
-      (item): item is SessionLog =>
-        isPlainObject(item) &&
-        typeof item.id === 'string' &&
-        typeof item.intent === 'string' &&
-        typeof item.startedAt === 'number' &&
-        typeof item.endedAt === 'number' &&
-        typeof item.durationMin === 'number' &&
-        typeof item.takeaway === 'string' &&
-        Array.isArray(item.refs) &&
-        typeof item.nudgeCount === 'number',
-    )
-    .map((item) => ({
-      id: item.id,
-      intent: item.intent,
-      startedAt: item.startedAt,
-      endedAt: item.endedAt,
-      durationMin: item.durationMin,
-      takeaway: item.takeaway,
-      refs: item.refs
-        .filter(
-          (ref): ref is { title: string; url: string } =>
-            isPlainObject(ref) &&
-            typeof ref.title === 'string' &&
-            typeof ref.url === 'string',
-        )
-        .map((ref) => ({ title: ref.title, url: ref.url })),
-      nudgeCount: item.nudgeCount,
-    }));
+  const seenIds = new Set<string>();
+  const logs: SessionLog[] = [];
+  for (const item of raw) {
+    const parsed = normalizeSingleSessionLog(item);
+    if (!parsed || seenIds.has(parsed.id)) {
+      continue;
+    }
+    seenIds.add(parsed.id);
+    logs.push(parsed);
+  }
+  return logs;
 }
 
 // ============================================================================
 // 1. UserSettings 读写与局部深度更新
 // ============================================================================
+
+async function clearPendingStartupPromptIfModeOff(
+  settings: UserSettings,
+): Promise<void> {
+  if (settings.preferences.startupPromptMode !== 'off') {
+    return;
+  }
+  await withKeyLock(STORAGE_KEYS.RUNTIME_STATE, async () => {
+    const result = await chrome.storage.local.get(STORAGE_KEYS.RUNTIME_STATE);
+    const current = normalizeRuntimeState(result[STORAGE_KEYS.RUNTIME_STATE]);
+    if (!current.pendingStartupPrompt) {
+      return;
+    }
+    const { pendingStartupPrompt: _drop, ...rest } = current;
+    const next = normalizeRuntimeState(rest);
+    await chrome.storage.local.set({ [STORAGE_KEYS.RUNTIME_STATE]: next });
+  });
+}
 
 export async function getUserSettings(): Promise<UserSettings> {
   const result = await chrome.storage.local.get(STORAGE_KEYS.USER_SETTINGS);
@@ -416,11 +487,13 @@ export async function getUserSettings(): Promise<UserSettings> {
 }
 
 export async function setUserSettings(settings: UserSettings): Promise<UserSettings> {
-  return withKeyLock(STORAGE_KEYS.USER_SETTINGS, async () => {
+  const saved = await withKeyLock(STORAGE_KEYS.USER_SETTINGS, async () => {
     const normalized = mergeUserSettings(settings, DEFAULT_USER_SETTINGS);
     await chrome.storage.local.set({ [STORAGE_KEYS.USER_SETTINGS]: normalized });
     return mergeUserSettings(normalized, DEFAULT_USER_SETTINGS);
   });
+  await clearPendingStartupPromptIfModeOff(saved);
+  return saved;
 }
 
 export async function updateUserSettings(
@@ -428,7 +501,7 @@ export async function updateUserSettings(
     | UserSettingsPatch
     | ((current: UserSettings) => UserSettings | UserSettingsPatch),
 ): Promise<UserSettings> {
-  return withKeyLock(STORAGE_KEYS.USER_SETTINGS, async () => {
+  const saved = await withKeyLock(STORAGE_KEYS.USER_SETTINGS, async () => {
     const result = await chrome.storage.local.get(STORAGE_KEYS.USER_SETTINGS);
     const current = mergeUserSettings(
       result[STORAGE_KEYS.USER_SETTINGS],
@@ -440,6 +513,8 @@ export async function updateUserSettings(
     await chrome.storage.local.set({ [STORAGE_KEYS.USER_SETTINGS]: next });
     return mergeUserSettings(next, DEFAULT_USER_SETTINGS);
   });
+  await clearPendingStartupPromptIfModeOff(saved);
+  return saved;
 }
 
 export async function resetUserSettings(): Promise<UserSettings> {
@@ -502,6 +577,12 @@ export async function setSessionLogs(logs: SessionLog[]): Promise<SessionLog[]> 
   });
 }
 
+export interface AppendSessionLogIfAbsentResult {
+  logs: SessionLog[];
+  log: SessionLog;
+  inserted: boolean;
+}
+
 export async function appendSessionLog(
   log: SessionLog,
   maxLogs: number = MAX_SESSION_LOGS,
@@ -512,6 +593,51 @@ export async function appendSessionLog(
     const next = normalizeSessionLogs([log, ...current]).slice(0, Math.max(1, maxLogs));
     await chrome.storage.local.set({ [STORAGE_KEYS.SESSION_LOGS]: next });
     return normalizeSessionLogs(next);
+  });
+}
+
+export async function appendSessionLogIfAbsent(
+  log: SessionLog,
+  maxLogs: number = MAX_SESSION_LOGS,
+): Promise<AppendSessionLogIfAbsentResult> {
+  const candidate = normalizeSingleSessionLog(log);
+  if (!candidate) {
+    throw new Error('无效的收尾记录格式');
+  }
+
+  const cap = Math.max(1, maxLogs);
+
+  return withKeyLock(STORAGE_KEYS.SESSION_LOGS, async () => {
+    const result = await chrome.storage.local.get(STORAGE_KEYS.SESSION_LOGS);
+    const rawList = result[STORAGE_KEYS.SESSION_LOGS];
+    const deduplicated = normalizeSessionLogs(rawList);
+    const existing = deduplicated.find((item) => item.id === candidate.id);
+
+    if (existing) {
+      const trimmedExisting = deduplicated.slice(0, cap);
+      const rawNeedsCleanup =
+        Array.isArray(rawList) &&
+        (rawList.length !== trimmedExisting.length ||
+          deduplicated.length !== rawList.length);
+      if (rawNeedsCleanup) {
+        await chrome.storage.local.set({
+          [STORAGE_KEYS.SESSION_LOGS]: trimmedExisting,
+        });
+      }
+      return {
+        logs: normalizeSessionLogs(trimmedExisting),
+        log: normalizeSingleSessionLog(existing)!,
+        inserted: false,
+      };
+    }
+
+    const next = [candidate, ...deduplicated].slice(0, cap);
+    await chrome.storage.local.set({ [STORAGE_KEYS.SESSION_LOGS]: next });
+    return {
+      logs: normalizeSessionLogs(next),
+      log: normalizeSingleSessionLog(candidate)!,
+      inserted: true,
+    };
   });
 }
 

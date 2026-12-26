@@ -26,9 +26,8 @@ import type {
 import { createAiJudgeProvider } from './llm';
 import { isPrivacyUrl } from './privacy';
 import {
-  appendSessionLog,
+  appendSessionLogIfAbsent,
   getRuntimeState,
-  getSessionLogs,
   getUserSettings,
   setRuntimeState,
   updateRuntimeState,
@@ -263,6 +262,9 @@ export async function reconcileExpiredState(
   let expiredFocusSession: SessionState | undefined;
   let didExpire = false;
 
+  const settings = await getUserSettings();
+  const enableWrapUp = settings.preferences.enableWrapUp;
+
   const runtimeState = await updateRuntimeState((prev) => {
     const focusExpired =
       prev.mode === 'focusing' &&
@@ -278,8 +280,19 @@ export async function reconcileExpiredState(
       didExpire = true;
       if (focusExpired && prev.session) {
         expiredFocusSession = prev.session;
+        if (enableWrapUp) {
+          return {
+            mode: 'idle',
+            pendingWrapUpSession: prev.session,
+          };
+        }
       }
       return { mode: 'idle' };
+    }
+
+    if (prev.mode === 'idle' && prev.pendingWrapUpSession && !enableWrapUp) {
+      const { pendingWrapUpSession: _drop, ...rest } = prev;
+      return rest;
     }
 
     return prev;
@@ -358,6 +371,7 @@ export async function startFocus(
   };
 
   await clearSessionAlarms();
+  resetStartupPageRetryTracker();
 
   if (endAt !== undefined && typeof chrome !== 'undefined' && chrome.alarms?.create) {
     await Promise.all([
@@ -457,40 +471,36 @@ export async function completeFocus(
 
   const targetSession: SessionState | undefined = activeMatchesSnapshot
     ? current.session
-    : payload?.sessionSnapshot;
+    : (payload?.sessionSnapshot ?? current.pendingWrapUpSession);
 
   let log: SessionLog | undefined;
 
   if (targetSession && !payload?.skipWrapUp) {
-    const existingLogs = await getSessionLogs();
-    const alreadyLogged = existingLogs.find(
-      (item) => item.id === targetSession.id,
+    const endedAt = Math.max(now, targetSession.startedAt);
+    const durationMin = computeSessionDurationMin(targetSession, endedAt);
+    const defaultRefs: SessionLogRef[] = targetSession.onTrackRefs.map(
+      ({ title, url }) => ({ title, url }),
     );
 
-    if (alreadyLogged) {
-      log = alreadyLogged;
-    } else {
-      const endedAt = Math.max(now, targetSession.startedAt);
-      const durationMin = computeSessionDurationMin(targetSession, endedAt);
-      const defaultRefs: SessionLogRef[] = targetSession.onTrackRefs.map(
-        ({ title, url }) => ({ title, url }),
-      );
+    const candidateLog: SessionLog = {
+      id: targetSession.id,
+      intent: targetSession.intent,
+      startedAt: targetSession.startedAt,
+      endedAt,
+      durationMin,
+      takeaway: (payload?.takeaway ?? '').trim(),
+      refs: payload?.refs
+        ? payload.refs.map(({ title, url }) => ({ title, url }))
+        : defaultRefs,
+      nudgeCount: targetSession.nudgeCount,
+    };
 
-      log = {
-        id: targetSession.id,
-        intent: targetSession.intent,
-        startedAt: targetSession.startedAt,
-        endedAt,
-        durationMin,
-        takeaway: (payload?.takeaway ?? '').trim(),
-        refs: payload?.refs
-          ? payload.refs.map(({ title, url }) => ({ title, url }))
-          : defaultRefs,
-        nudgeCount: targetSession.nudgeCount,
-      };
+    const appendResult = await appendSessionLogIfAbsent(candidateLog);
+    log = appendResult.log;
+  }
 
-      await appendSessionLog(log);
-    }
+  if (targetSession) {
+    clearDeliveredWrapUpSession(targetSession.id);
   }
 
   // 若用户在旧会话倒计时结束后已重新开启新会话，补交旧收尾弹窗时不中断当前新会话
@@ -507,7 +517,22 @@ export async function completeFocus(
   }
 
   await clearSessionAlarms(current.session);
-  const runtimeState = await setRuntimeState({ mode: 'idle' });
+  const runtimeState = await updateRuntimeState((prev) => {
+    if (
+      payload?.sessionSnapshot !== undefined &&
+      prev.mode !== 'idle' &&
+      (prev.mode !== 'focusing' ||
+        prev.session?.id !== payload.sessionSnapshot.id)
+    ) {
+      return prev;
+    }
+    return {
+      mode: 'idle',
+      ...(prev.mode === 'idle' && prev.pendingStartupPrompt
+        ? { pendingStartupPrompt: true }
+        : {}),
+    };
+  });
   await syncExtensionBadge(runtimeState, now);
 
   return {
@@ -587,6 +612,7 @@ export async function startLeisure(
   }
 
   await clearSessionAlarms();
+  resetStartupPageRetryTracker();
 
   if (typeof chrome !== 'undefined' && chrome.alarms?.create) {
     await chrome.alarms.create(ALARM_NAMES.LEISURE_END, { when: leisureEndAt });
@@ -644,6 +670,7 @@ export function canReloadPortalPage(
 export async function dismissStartupPrompt(
   now: number = Date.now(),
 ): Promise<RuntimeState> {
+  resetStartupPageRetryTracker();
   await reconcileExpiredState(now);
   return updateRuntimeState((prev) => {
     if (!prev.pendingStartupPrompt) {
@@ -651,6 +678,286 @@ export async function dismissStartupPrompt(
     }
     const { pendingStartupPrompt: _drop, ...rest } = prev;
     return rest;
+  });
+}
+
+/** 冷启动窗口未就绪时补开 startup-prompt.html 的最大有界重试次数 */
+export const MAX_STARTUP_PAGE_RETRY_ATTEMPTS = 3;
+
+interface StartupPageRetryTracker {
+  initialized: boolean;
+  needsRetry: boolean;
+  retryAttempts: number;
+  queue: Promise<void>;
+}
+
+const startupRetryByStorage = new WeakMap<object, StartupPageRetryTracker>();
+let fallbackStartupRetryTracker: StartupPageRetryTracker = {
+  initialized: false,
+  needsRetry: false,
+  retryAttempts: 0,
+  queue: Promise.resolve(),
+};
+
+function getStartupPageRetryTracker(): StartupPageRetryTracker {
+  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+    let scoped = startupRetryByStorage.get(chrome.storage.local);
+    if (!scoped) {
+      scoped = {
+        initialized: false,
+        needsRetry: false,
+        retryAttempts: 0,
+        queue: Promise.resolve(),
+      };
+      startupRetryByStorage.set(chrome.storage.local, scoped);
+    }
+    return scoped;
+  }
+  return fallbackStartupRetryTracker;
+}
+
+function resetStartupPageRetryTracker(): void {
+  const tracker = getStartupPageRetryTracker();
+  tracker.initialized = true;
+  tracker.needsRetry = false;
+  tracker.retryAttempts = 0;
+}
+
+function runInStartupRetryQueue<T>(
+  tracker: StartupPageRetryTracker,
+  task: () => Promise<T>,
+): Promise<T> {
+  const next = tracker.queue.catch(() => undefined).then(task);
+  tracker.queue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+function resolveStartupPromptPageUrl(): string {
+  return typeof chrome !== 'undefined' &&
+    typeof chrome.runtime?.getURL === 'function'
+    ? chrome.runtime.getURL('startup-prompt.html')
+    : 'chrome-extension://local/startup-prompt.html';
+}
+
+async function findExistingStartupPromptTab(
+  startupPageUrl: string,
+): Promise<{ tab?: chrome.tabs.Tab; queryFailed: boolean }> {
+  if (typeof chrome === 'undefined' || typeof chrome.tabs?.query !== 'function') {
+    return { queryFailed: false };
+  }
+  try {
+    // 必须跨全部窗口去重检查，避免多窗口冷启动重复打开第 2 个询问页
+    const allTabs = await chrome.tabs.query({});
+    const existingTab = allTabs.find((tab) => {
+      const candidate =
+        tab.url ||
+        (tab as chrome.tabs.Tab & { pendingUrl?: string }).pendingUrl ||
+        '';
+      return candidate.startsWith(startupPageUrl);
+    });
+    return {
+      ...(existingTab ? { tab: existingTab } : {}),
+      queryFailed: false,
+    };
+  } catch {
+    return { queryFailed: true };
+  }
+}
+
+async function focusExistingStartupPromptTab(
+  existingTab: chrome.tabs.Tab,
+): Promise<void> {
+  if (
+    typeof existingTab.id === 'number' &&
+    !existingTab.active &&
+    typeof chrome.tabs?.update === 'function'
+  ) {
+    try {
+      await chrome.tabs.update(existingTab.id, { active: true });
+    } catch {
+      // Ignore tab activation failure
+    }
+  }
+
+  if (
+    typeof existingTab.windowId === 'number' &&
+    typeof chrome.windows?.update === 'function'
+  ) {
+    try {
+      await chrome.windows.update(existingTab.windowId, { focused: true });
+    } catch {
+      // Ignore window focus failure in headless/non-windowed environments
+    }
+  }
+}
+
+async function openOrFocusStartupPromptPage(): Promise<{
+  openedStartupPage: boolean;
+  existingTabId?: number;
+  failedCreate: boolean;
+}> {
+  if (typeof chrome === 'undefined' || !chrome.tabs) {
+    return { openedStartupPage: false, failedCreate: false };
+  }
+
+  const startupPageUrl = resolveStartupPromptPageUrl();
+  const { tab: existingTab } =
+    await findExistingStartupPromptTab(startupPageUrl);
+
+  if (existingTab) {
+    await focusExistingStartupPromptTab(existingTab);
+    return {
+      openedStartupPage: false,
+      ...(typeof existingTab.id === 'number'
+        ? { existingTabId: existingTab.id }
+        : {}),
+      failedCreate: false,
+    };
+  }
+
+  if (typeof chrome.tabs.create === 'function') {
+    try {
+      await chrome.tabs.create({ url: startupPageUrl, active: true });
+      return { openedStartupPage: true, failedCreate: false };
+    } catch {
+      return { openedStartupPage: false, failedCreate: true };
+    }
+  }
+
+  return { openedStartupPage: false, failedCreate: false };
+}
+
+export interface RetryPendingStartupPageResult {
+  attempted: boolean;
+  openedStartupPage: boolean;
+  existingTabId?: number;
+  retryAttempts: number;
+  remainingRetries: number;
+  runtimeState: RuntimeState;
+}
+
+/**
+ * 冷启动窗口未就绪时的有界重试恢复（最多 MAX_STARTUP_PAGE_RETRY_ATTEMPTS 次）：
+ * 当监听到 windows.onCreated / tabs.onCreated / tabs.onActivated 时调用，
+ * 仍处于 idle + pendingStartupPrompt === true + startup_page 模式时复用全窗口去重补开询问页
+ */
+export async function retryPendingStartupPageIfNeeded(
+  now: number = Date.now(),
+): Promise<RetryPendingStartupPageResult> {
+  const tracker = getStartupPageRetryTracker();
+
+  return runInStartupRetryQueue(tracker, async () => {
+    const [{ runtimeState: reconciled }, settings] = await Promise.all([
+      reconcileExpiredState(now),
+      getUserSettings(),
+    ]);
+
+    const startupMode: StartupPromptMode =
+      settings.preferences.startupPromptMode ?? 'first_web_page';
+
+    if (startupMode === 'off') {
+      tracker.initialized = true;
+      tracker.needsRetry = false;
+      tracker.retryAttempts = 0;
+      const cleaned = reconciled.pendingStartupPrompt
+        ? await updateRuntimeState((prev) => {
+            if (!prev.pendingStartupPrompt) return prev;
+            const { pendingStartupPrompt: _drop, ...rest } = prev;
+            return rest;
+          })
+        : reconciled;
+      return {
+        attempted: false,
+        openedStartupPage: false,
+        retryAttempts: 0,
+        remainingRetries: 0,
+        runtimeState: cleaned,
+      };
+    }
+
+    if (
+      reconciled.mode !== 'idle' ||
+      !reconciled.pendingStartupPrompt ||
+      startupMode !== 'startup_page'
+    ) {
+      tracker.needsRetry = false;
+      tracker.retryAttempts = 0;
+      return {
+        attempted: false,
+        openedStartupPage: false,
+        retryAttempts: 0,
+        remainingRetries: 0,
+        runtimeState: reconciled,
+      };
+    }
+
+    // 若 Service Worker 在冷启动失败后曾休眠重启，唤醒时先做一次无打扰全窗口查重决定是否需要补开
+    if (!tracker.initialized) {
+      tracker.initialized = true;
+      const startupPageUrl = resolveStartupPromptPageUrl();
+      const { tab: existingTab } =
+        await findExistingStartupPromptTab(startupPageUrl);
+      if (existingTab) {
+        tracker.needsRetry = false;
+        tracker.retryAttempts = 0;
+        return {
+          attempted: false,
+          openedStartupPage: false,
+          ...(typeof existingTab.id === 'number'
+            ? { existingTabId: existingTab.id }
+            : {}),
+          retryAttempts: 0,
+          remainingRetries: MAX_STARTUP_PAGE_RETRY_ATTEMPTS,
+          runtimeState: reconciled,
+        };
+      }
+      tracker.needsRetry = true;
+      tracker.retryAttempts = 0;
+    }
+
+    if (
+      !tracker.needsRetry ||
+      tracker.retryAttempts >= MAX_STARTUP_PAGE_RETRY_ATTEMPTS
+    ) {
+      tracker.needsRetry = false;
+      return {
+        attempted: false,
+        openedStartupPage: false,
+        retryAttempts: tracker.retryAttempts,
+        remainingRetries: Math.max(
+          0,
+          MAX_STARTUP_PAGE_RETRY_ATTEMPTS - tracker.retryAttempts,
+        ),
+        runtimeState: reconciled,
+      };
+    }
+
+    tracker.retryAttempts += 1;
+    const ensureRes = await openOrFocusStartupPromptPage();
+
+    if (
+      !ensureRes.failedCreate ||
+      tracker.retryAttempts >= MAX_STARTUP_PAGE_RETRY_ATTEMPTS
+    ) {
+      tracker.needsRetry = false;
+    }
+
+    return {
+      attempted: true,
+      openedStartupPage: ensureRes.openedStartupPage,
+      ...(ensureRes.existingTabId !== undefined
+        ? { existingTabId: ensureRes.existingTabId }
+        : {}),
+      retryAttempts: tracker.retryAttempts,
+      remainingRetries: Math.max(
+        0,
+        MAX_STARTUP_PAGE_RETRY_ATTEMPTS - tracker.retryAttempts,
+      ),
+      runtimeState: reconciled,
+    };
   });
 }
 
@@ -666,9 +973,10 @@ export interface HandleBrowserStartupResult {
 /**
  * 浏览器冷启动主动询问调度（chrome.runtime.onStartup）：
  * 1. 先执行 reconcileExpiredState() 归位已过期的专注/休闲态；
- * 2. 若仍处于 idle 且 startupPromptMode !== 'off'，持久化标记 pendingStartupPrompt: true；
- * 3. startup_page 模式：去重检查并打开一次内置 startup-prompt.html（不劫持 Cmd+T 新标签页）；
- * 4. first_web_page 模式：若当前活跃 Tab 已是普通非隐私 http/https 网页则立刻下发 UI_OPEN_INTENT_CARD({ source: 'startup' })，
+ * 2. 若 startupPromptMode === 'off'，清理可能残留的 pendingStartupPrompt；
+ * 3. 若仍处于 idle 且 startupPromptMode !== 'off'，持久化标记 pendingStartupPrompt: true；
+ * 4. startup_page 模式：跨全窗口去重检查并打开一次内置 startup-prompt.html（窗口未就绪失败时登记有界重试）；
+ * 5. first_web_page 模式：若当前活跃 Tab 已是普通非隐私 http/https 网页则立刻下发 UI_OPEN_INTENT_CARD({ source: 'startup' })，
  *    否则保留 pendingStartupPrompt: true 等待首个普通非隐私网页加载时弹出。
  */
 export async function handleBrowserStartup(
@@ -682,7 +990,28 @@ export async function handleBrowserStartup(
   const startupMode: StartupPromptMode =
     settings.preferences.startupPromptMode ?? 'first_web_page';
 
-  if (reconciledState.mode !== 'idle' || startupMode === 'off') {
+  if (startupMode === 'off') {
+    resetStartupPageRetryTracker();
+    const cleanedState = reconciledState.pendingStartupPrompt
+      ? await updateRuntimeState((prev) => {
+          if (!prev.pendingStartupPrompt) {
+            return prev;
+          }
+          const { pendingStartupPrompt: _drop, ...rest } = prev;
+          return rest;
+        })
+      : reconciledState;
+
+    return {
+      runtimeState: cleanedState,
+      expired,
+      ...(expiredFocusSession ? { expiredFocusSession } : {}),
+      startupMode,
+    };
+  }
+
+  if (reconciledState.mode !== 'idle') {
+    resetStartupPageRetryTracker();
     return {
       runtimeState: reconciledState,
       expired,
@@ -696,6 +1025,7 @@ export async function handleBrowserStartup(
   );
 
   if (runtimeState.mode !== 'idle' || !runtimeState.pendingStartupPrompt) {
+    resetStartupPageRetryTracker();
     return {
       runtimeState,
       expired,
@@ -705,67 +1035,30 @@ export async function handleBrowserStartup(
   }
 
   if (startupMode === 'startup_page') {
-    const startupPageUrl =
-      typeof chrome !== 'undefined' &&
-      typeof chrome.runtime?.getURL === 'function'
-        ? chrome.runtime.getURL('startup-prompt.html')
-        : 'chrome-extension://local/startup-prompt.html';
-
-    let openedStartupPage = false;
-
-    if (typeof chrome !== 'undefined' && chrome.tabs) {
-      let existingTab: chrome.tabs.Tab | undefined;
-      if (typeof chrome.tabs.query === 'function') {
-        try {
-          let tabsInWin = await chrome.tabs.query({ currentWindow: true });
-          if (tabsInWin.length === 0) {
-            tabsInWin = await chrome.tabs.query({});
-          }
-          existingTab = tabsInWin.find((tab) => {
-            const candidate =
-              tab.url ||
-              (tab as chrome.tabs.Tab & { pendingUrl?: string }).pendingUrl ||
-              '';
-            return candidate.startsWith(startupPageUrl);
-          });
-        } catch {
-          // Ignore early startup tab query errors
-        }
-      }
-
-      if (!existingTab && typeof chrome.tabs.create === 'function') {
-        try {
-          await chrome.tabs.create({ url: startupPageUrl, active: true });
-          openedStartupPage = true;
-        } catch {
-          // Window may not be ready yet; pendingStartupPrompt remains persisted
-        }
-      } else if (
-        existingTab &&
-        typeof existingTab.id === 'number' &&
-        !existingTab.active &&
-        typeof chrome.tabs.update === 'function'
-      ) {
-        try {
-          await chrome.tabs.update(existingTab.id, { active: true });
-        } catch {
-          // Ignore activation error
-        }
-      }
-    }
+    const tracker = getStartupPageRetryTracker();
+    const ensureRes = await runInStartupRetryQueue(tracker, async () => {
+      tracker.initialized = true;
+      tracker.retryAttempts = 0;
+      const result = await openOrFocusStartupPromptPage();
+      tracker.needsRetry = result.failedCreate;
+      return result;
+    });
 
     return {
       runtimeState,
       expired,
       ...(expiredFocusSession ? { expiredFocusSession } : {}),
       startupMode,
-      openedStartupPage,
+      openedStartupPage: ensureRes.openedStartupPage,
     };
   }
 
-  // startupMode === 'first_web_page'
+  resetStartupPageRetryTracker();
+
+  // startupMode === 'first_web_page'（若存在待收尾快照则优先交由收尾卡片投递，不覆盖收尾弹窗）
   let promptedTabId: number | undefined;
   if (
+    !runtimeState.pendingWrapUpSession &&
     typeof chrome !== 'undefined' &&
     typeof chrome.tabs?.query === 'function' &&
     typeof chrome.tabs?.sendMessage === 'function'
@@ -838,44 +1131,70 @@ export interface HandleSessionAlarmResult {
   };
 }
 
-/** 按 storage 实例隔离记录已下发过到期收尾弹窗的会话 ID，防止闹钟与前台轮询并发重复下发 */
-const dispatchedWrapUpByStorage = new WeakMap<object, Set<string>>();
-const fallbackDispatchedWrapUpIds = new Set<string>();
+/**
+ * 按 storage 实例隔离记录各 pendingWrapUpSession 已真正收到并确认的 Tab ID 集合：
+ * - 仅当目标 Tab 的 Content Script 成功接收且未返回 delivered: false 时才标记该 (sessionId, tabId)；
+ * - 避免同一 pendingWrapUpSession 在同一 Tab 短时间内反复弹出打扰，同时确保发送失败或无合适网页时不丢收尾机会。
+ */
+const deliveredWrapUpTabsByStorage = new WeakMap<
+  object,
+  Map<string, Set<number>>
+>();
+const fallbackDeliveredWrapUpTabs = new Map<string, Set<number>>();
 
-function getDispatchedWrapUpSet(): Set<string> {
+function getDeliveredWrapUpMap(): Map<string, Set<number>> {
   if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-    let scoped = dispatchedWrapUpByStorage.get(chrome.storage.local);
+    let scoped = deliveredWrapUpTabsByStorage.get(chrome.storage.local);
     if (!scoped) {
-      scoped = new Set<string>();
-      dispatchedWrapUpByStorage.set(chrome.storage.local, scoped);
+      scoped = new Map<string, Set<number>>();
+      deliveredWrapUpTabsByStorage.set(chrome.storage.local, scoped);
     }
     return scoped;
   }
-  return fallbackDispatchedWrapUpIds;
+  return fallbackDeliveredWrapUpTabs;
+}
+
+function getDeliveredWrapUpTabsForSession(sessionId: string): Set<number> {
+  const map = getDeliveredWrapUpMap();
+  let tabSet = map.get(sessionId);
+  if (!tabSet) {
+    tabSet = new Set<number>();
+    map.set(sessionId, tabSet);
+    if (map.size > 50) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) {
+        map.delete(oldest);
+      }
+    }
+  }
+  return tabSet;
+}
+
+function clearDeliveredWrapUpSession(sessionId: string): void {
+  getDeliveredWrapUpMap().delete(sessionId);
+}
+
+function removeTabFromDeliveredWrapUps(tabId: number): void {
+  for (const tabSet of getDeliveredWrapUpMap().values()) {
+    tabSet.delete(tabId);
+  }
 }
 
 /**
- * 专注倒计时自然归零后：若 enableWrapUp 开启，向当前窗口活跃的普通非隐私网页 Tab 下发 UI_OPEN_WRAP_UP
+ * 专注倒计时自然归零或存在持久化 pendingWrapUpSession 时：
+ * 若 enableWrapUp 开启，向当前窗口活跃的普通非隐私网页 Tab 下发 UI_OPEN_WRAP_UP；
+ * 仅在目标 Tab 真正收到并确认后才记录本次内存投递状态，绝不提前清除 pendingWrapUpSession。
  */
 export async function dispatchExpiredFocusWrapUp(
   expiredSession: SessionState,
+  preferredTabId?: number,
 ): Promise<HandleSessionAlarmResult['wrapUpCommand']> {
-  const dispatchedSet = getDispatchedWrapUpSet();
-  if (dispatchedSet.has(expiredSession.id)) {
-    return undefined;
-  }
-
   const settings = await getUserSettings();
   if (!settings.preferences.enableWrapUp) {
-    dispatchedSet.add(expiredSession.id);
     return undefined;
   }
 
-  if (
-    typeof chrome === 'undefined' ||
-    !chrome.tabs?.query ||
-    !chrome.tabs?.sendMessage
-  ) {
+  if (typeof chrome === 'undefined' || !chrome.tabs?.sendMessage) {
     return undefined;
   }
 
@@ -891,34 +1210,52 @@ export async function dispatchExpiredFocusWrapUp(
 
   let targetTab: (chrome.tabs.Tab & { id: number; url: string }) | undefined;
 
-  try {
-    const currentWinTabs = await chrome.tabs.query({
-      active: true,
-      currentWindow: true,
-    });
-    targetTab = currentWinTabs.find(isEligibleWebTab);
-
-    if (!targetTab) {
-      const lastFocusedTabs = await chrome.tabs.query({
-        active: true,
-        lastFocusedWindow: true,
-      });
-      targetTab = lastFocusedTabs.find(isEligibleWebTab);
+  if (
+    preferredTabId !== undefined &&
+    typeof chrome.tabs.get === 'function'
+  ) {
+    try {
+      const preferred = await chrome.tabs.get(preferredTabId);
+      if (preferred.active && isEligibleWebTab(preferred)) {
+        targetTab = preferred;
+      }
+    } catch {
+      // Ignore closed/inaccessible preferred tab and fall back to active tab query
     }
-  } catch {
-    return undefined;
+  }
+
+  if (!targetTab && typeof chrome.tabs.query === 'function') {
+    try {
+      const currentWinTabs = await chrome.tabs.query({
+        active: true,
+        currentWindow: true,
+      });
+      targetTab = currentWinTabs.find(isEligibleWebTab);
+
+      if (!targetTab) {
+        const lastFocusedTabs = await chrome.tabs.query({
+          active: true,
+          lastFocusedWindow: true,
+        });
+        targetTab = lastFocusedTabs.find(isEligibleWebTab);
+      }
+
+      if (!targetTab) {
+        const allActiveTabs = await chrome.tabs.query({ active: true });
+        targetTab = allActiveTabs.find(isEligibleWebTab);
+      }
+    } catch {
+      return undefined;
+    }
   }
 
   if (!targetTab) {
     return undefined;
   }
 
-  dispatchedSet.add(expiredSession.id);
-  if (dispatchedSet.size > 50) {
-    const oldest = dispatchedSet.values().next().value;
-    if (oldest !== undefined) {
-      dispatchedSet.delete(oldest);
-    }
+  const deliveredTabs = getDeliveredWrapUpTabsForSession(expiredSession.id);
+  if (deliveredTabs.has(targetTab.id)) {
+    return undefined;
   }
 
   const command: Extract<
@@ -929,11 +1266,22 @@ export async function dispatchExpiredFocusWrapUp(
     payload: { session: expiredSession },
   };
 
+  let ack: unknown;
   try {
-    await chrome.tabs.sendMessage(targetTab.id, command);
+    ack = await chrome.tabs.sendMessage(targetTab.id, command);
   } catch {
-    // Ignore when target tab content script is unavailable
+    return undefined;
   }
+
+  if (
+    typeof ack === 'object' &&
+    ack !== null &&
+    (ack as { delivered?: unknown }).delivered === false
+  ) {
+    return undefined;
+  }
+
+  deliveredTabs.add(targetTab.id);
 
   return {
     tabId: targetTab.id,
@@ -961,15 +1309,93 @@ function omitNumericRecordKey<T>(
   record: Record<number, T> | undefined,
   keyToOmit: number,
 ): Record<number, T> {
+  return omitNumericRecordKeys(record, new Set([keyToOmit]));
+}
+
+function omitNumericRecordKeys<T>(
+  record: Record<number, T> | undefined,
+  keysToOmit: ReadonlySet<number>,
+): Record<number, T> {
   if (!record) return {};
+  if (keysToOmit.size === 0) return { ...record };
   const next: Record<number, T> = {};
   for (const [k, v] of Object.entries(record)) {
     const numKey = Number(k);
-    if (numKey !== keyToOmit) {
+    if (!keysToOmit.has(numKey)) {
       next[numKey] = v;
     }
   }
   return next;
+}
+
+function pickMostRecentOnTrackTabId(
+  tabLastOnTrackUrl: Record<number, string>,
+  tabLastOnTrackAt?: Record<number, number>,
+  excludeTabIds?: ReadonlySet<number>,
+): number | undefined {
+  const candidates: number[] = [];
+  for (const [rawId, url] of Object.entries(tabLastOnTrackUrl)) {
+    const tabId = Number(rawId);
+    if (
+      Number.isInteger(tabId) &&
+      typeof url === 'string' &&
+      url.trim().length > 0 &&
+      !excludeTabIds?.has(tabId)
+    ) {
+      candidates.push(tabId);
+    }
+  }
+  if (candidates.length === 0) {
+    return undefined;
+  }
+  candidates.sort((a, b) => {
+    const atDiff = (tabLastOnTrackAt?.[b] ?? 0) - (tabLastOnTrackAt?.[a] ?? 0);
+    return atDiff !== 0 ? atDiff : b - a;
+  });
+  return candidates[0];
+}
+
+function getOrderedOnTrackTabCandidates(
+  session: Pick<
+    SessionState,
+    'lastOnTrackTabId' | 'tabLastOnTrackUrl' | 'tabLastOnTrackAt'
+  >,
+  excludeTabIds?: ReadonlySet<number>,
+): number[] {
+  const ordered: number[] = [];
+  const seen = new Set<number>();
+
+  if (
+    session.lastOnTrackTabId !== undefined &&
+    !excludeTabIds?.has(session.lastOnTrackTabId)
+  ) {
+    ordered.push(session.lastOnTrackTabId);
+    seen.add(session.lastOnTrackTabId);
+  }
+
+  const others: number[] = [];
+  for (const [rawId, url] of Object.entries(session.tabLastOnTrackUrl)) {
+    const tabId = Number(rawId);
+    if (
+      Number.isInteger(tabId) &&
+      typeof url === 'string' &&
+      url.trim().length > 0 &&
+      !seen.has(tabId) &&
+      !excludeTabIds?.has(tabId)
+    ) {
+      others.push(tabId);
+    }
+  }
+
+  others.sort((a, b) => {
+    const atDiff =
+      (session.tabLastOnTrackAt?.[b] ?? 0) -
+      (session.tabLastOnTrackAt?.[a] ?? 0);
+    return atDiff !== 0 ? atDiff : b - a;
+  });
+
+  ordered.push(...others);
+  return ordered;
 }
 
 async function handleSnoozeExpiredAlarm(
@@ -1171,11 +1597,15 @@ export async function handleSessionAlarm(
   const result = await reconcileExpiredState(now);
   let wrapUpCommand: HandleSessionAlarmResult['wrapUpCommand'];
 
-  if (result.expired && result.expiredFocusSession) {
-    wrapUpCommand = await dispatchExpiredFocusWrapUp(
-      result.expiredFocusSession,
-    );
-  } else if (!result.expired) {
+  const pendingWrapUp =
+    result.runtimeState.pendingWrapUpSession ??
+    (result.expired ? result.expiredFocusSession : undefined);
+
+  if (pendingWrapUp) {
+    wrapUpCommand = await dispatchExpiredFocusWrapUp(pendingWrapUp);
+  }
+
+  if (!result.expired) {
     if (
       result.runtimeState.mode === 'focusing' &&
       result.runtimeState.session?.endAt !== undefined
@@ -1201,6 +1631,8 @@ export async function handleSessionAlarm(
  * 标签页关闭清理：移除对应 Tab 的 snooze alarm 及会话内的 Tab 状态映射
  */
 export async function handleTabRemoved(tabId: number): Promise<void> {
+  removeTabFromDeliveredWrapUps(tabId);
+
   if (typeof chrome !== 'undefined' && chrome.alarms?.clear) {
     try {
       await chrome.alarms.clear(buildSnoozeAlarmName(tabId));
@@ -1220,6 +1652,10 @@ export async function handleTabRemoved(tabId: number): Promise<void> {
       current.session.snoozedTabMeta && tabId in current.session.snoozedTabMeta,
     ) ||
     tabId in current.session.tabLastOnTrackUrl ||
+    Boolean(
+      current.session.tabLastOnTrackAt &&
+        tabId in current.session.tabLastOnTrackAt,
+    ) ||
     current.session.lastOnTrackTabId === tabId;
 
   if (!hasReference) {
@@ -1231,33 +1667,47 @@ export async function handleTabRemoved(tabId: number): Promise<void> {
       return prev;
     }
 
-    const nextSnoozedTabs = omitNumericRecordKey(
+    const removedSet = new Set<number>([tabId]);
+    const nextSnoozedTabs = omitNumericRecordKeys(
       prev.session.snoozedTabs,
-      tabId,
+      removedSet,
     );
-    const nextSnoozedMeta = omitNumericRecordKey(
+    const nextSnoozedMeta = omitNumericRecordKeys(
       prev.session.snoozedTabMeta,
-      tabId,
+      removedSet,
     );
-    const nextTabLastUrl = omitNumericRecordKey(
+    const nextTabLastUrl = omitNumericRecordKeys(
       prev.session.tabLastOnTrackUrl,
-      tabId,
+      removedSet,
+    );
+    const nextTabLastAt = omitNumericRecordKeys(
+      prev.session.tabLastOnTrackAt,
+      removedSet,
     );
 
     const {
       lastOnTrackTabId: prevLastTabId,
       snoozedTabMeta: _dropMeta,
+      tabLastOnTrackAt: _dropLastAt,
       ...restSession
     } = prev.session;
+
+    const nextLastOnTrackTabId =
+      prevLastTabId !== undefined && prevLastTabId !== tabId
+        ? prevLastTabId
+        : pickMostRecentOnTrackTabId(nextTabLastUrl, nextTabLastAt);
 
     return {
       mode: 'focusing',
       session: {
         ...restSession,
-        ...(prevLastTabId !== undefined && prevLastTabId !== tabId
-          ? { lastOnTrackTabId: prevLastTabId }
+        ...(nextLastOnTrackTabId !== undefined
+          ? { lastOnTrackTabId: nextLastOnTrackTabId }
           : {}),
         tabLastOnTrackUrl: nextTabLastUrl,
+        ...(Object.keys(nextTabLastAt).length > 0
+          ? { tabLastOnTrackAt: nextTabLastAt }
+          : {}),
         snoozedTabs: nextSnoozedTabs,
         ...(Object.keys(nextSnoozedMeta).length > 0
           ? { snoozedTabMeta: nextSnoozedMeta }
@@ -1500,7 +1950,8 @@ export async function backToWork(
 
   const resetOffTrackAfterFallback = async (options?: {
     closedOffTrackTabId?: number;
-    deadOnTrackTabId?: number;
+    deadOnTrackTabIds?: ReadonlySet<number>;
+    activatedOnTrackTabId?: number;
   }): Promise<RuntimeState> => {
     if (current.mode !== 'focusing' || !current.session) {
       return current;
@@ -1517,31 +1968,57 @@ export async function backToWork(
           Boolean(prev.session.lastOffTrackNormalizedUrl));
 
       const closedTabId = options?.closedOffTrackTabId;
-      const nextTabLastUrl =
-        closedTabId !== undefined
-          ? omitNumericRecordKey(prev.session.tabLastOnTrackUrl, closedTabId)
-          : prev.session.tabLastOnTrackUrl;
+      const tabsToPurge = new Set<number>(options?.deadOnTrackTabIds ?? []);
+      if (closedTabId !== undefined) {
+        tabsToPurge.add(closedTabId);
+      }
+
+      const nextTabLastUrl = omitNumericRecordKeys(
+        prev.session.tabLastOnTrackUrl,
+        tabsToPurge,
+      );
+      const nextTabLastAt = omitNumericRecordKeys(
+        prev.session.tabLastOnTrackAt,
+        tabsToPurge,
+      );
       const nextSnoozedTabs =
         closedTabId !== undefined
-          ? omitNumericRecordKey(prev.session.snoozedTabs, closedTabId)
+          ? omitNumericRecordKeys(
+              prev.session.snoozedTabs,
+              new Set([closedTabId]),
+            )
           : prev.session.snoozedTabs;
       const nextSnoozedMeta =
         closedTabId !== undefined
-          ? omitNumericRecordKey(prev.session.snoozedTabMeta, closedTabId)
+          ? omitNumericRecordKeys(
+              prev.session.snoozedTabMeta,
+              new Set([closedTabId]),
+            )
           : prev.session.snoozedTabMeta;
 
       const {
         lastOffTrackNormalizedUrl: _dropOffTrack,
         lastShieldCountedUrl: _dropCounted,
         lastOnTrackTabId: prevLastOnTrackTabId,
+        tabLastOnTrackAt: _dropLastAt,
         snoozedTabMeta: _dropMeta,
         ...restSession
       } = prev.session;
 
-      const keepLastOnTrackTabId =
+      let resolvedLastOnTrackTabId: number | undefined;
+      if (options?.activatedOnTrackTabId !== undefined) {
+        resolvedLastOnTrackTabId = options.activatedOnTrackTabId;
+      } else if (
         prevLastOnTrackTabId !== undefined &&
-        prevLastOnTrackTabId !== options?.deadOnTrackTabId &&
-        prevLastOnTrackTabId !== closedTabId;
+        !tabsToPurge.has(prevLastOnTrackTabId)
+      ) {
+        resolvedLastOnTrackTabId = prevLastOnTrackTabId;
+      } else {
+        resolvedLastOnTrackTabId = pickMostRecentOnTrackTabId(
+          nextTabLastUrl,
+          nextTabLastAt,
+        );
+      }
 
       return {
         mode: 'focusing',
@@ -1551,12 +2028,15 @@ export async function backToWork(
           nudgeCount: shouldCountPullBack
             ? prev.session.nudgeCount + 1
             : prev.session.nudgeCount,
-          ...(keepLastOnTrackTabId
-            ? { lastOnTrackTabId: prevLastOnTrackTabId }
+          ...(resolvedLastOnTrackTabId !== undefined
+            ? { lastOnTrackTabId: resolvedLastOnTrackTabId }
             : {}),
           tabLastOnTrackUrl: nextTabLastUrl,
+          ...(Object.keys(nextTabLastAt).length > 0
+            ? { tabLastOnTrackAt: nextTabLastAt }
+            : {}),
           snoozedTabs: nextSnoozedTabs,
-          ...( nextSnoozedMeta && Object.keys(nextSnoozedMeta).length > 0
+          ...(nextSnoozedMeta && Object.keys(nextSnoozedMeta).length > 0
             ? { snoozedTabMeta: nextSnoozedMeta }
             : {}),
         },
@@ -1591,21 +2071,28 @@ export async function backToWork(
     }
   }
 
-  // 2. 情形 B：跨 Tab 跑偏（存在存活的 lastOnTrackTabId !== currentTabId）
-  let deadOnTrackTabId: number | undefined;
-  if (current.mode === 'focusing' && current.session) {
-    const candidateTabId = current.session.lastOnTrackTabId;
-    if (
-      candidateTabId !== undefined &&
-      candidateTabId !== currentTabId &&
-      typeof chrome !== 'undefined' &&
-      chrome.tabs?.get
-    ) {
+  // 2. 情形 B：跨 Tab 跑偏（先尝试 lastOnTrackTabId，若已关闭则按 tabLastOnTrackAt 降序遍历其他仍存活的正事 Tab）
+  const deadOnTrackTabIds = new Set<number>();
+  if (
+    current.mode === 'focusing' &&
+    current.session &&
+    typeof chrome !== 'undefined' &&
+    chrome.tabs?.get
+  ) {
+    const excluded =
+      currentTabId !== undefined ? new Set<number>([currentTabId]) : undefined;
+    const candidateTabIds = getOrderedOnTrackTabCandidates(
+      current.session,
+      excluded,
+    );
+
+    for (const candidateTabId of candidateTabIds) {
       let targetTab: chrome.tabs.Tab | undefined;
       try {
         targetTab = await chrome.tabs.get(candidateTabId);
       } catch {
-        deadOnTrackTabId = candidateTabId;
+        deadOnTrackTabIds.add(candidateTabId);
+        continue;
       }
 
       if (targetTab && typeof targetTab.id === 'number') {
@@ -1642,6 +2129,8 @@ export async function backToWork(
 
         const runtimeState = await resetOffTrackAfterFallback({
           closedOffTrackTabId: currentTabId,
+          deadOnTrackTabIds,
+          activatedOnTrackTabId: targetTab.id,
         });
 
         return {
@@ -1652,11 +2141,11 @@ export async function backToWork(
         };
       }
 
-      deadOnTrackTabId = candidateTabId;
+      deadOnTrackTabIds.add(candidateTabId);
     }
   }
 
-  // 3. 情形 C：尚无任何存活正事记录（或原正事 Tab 已关闭降级）
+  // 3. 情形 C：尚无任何存活正事记录（或全部正事 Tab 均已关闭降级）
   // 3.1 优先尝试原标签页后退一级（回到跑偏前的上一页面）
   if (
     currentTabId !== undefined &&
@@ -1666,7 +2155,7 @@ export async function backToWork(
     try {
       await chrome.tabs.goBack(currentTabId);
       const runtimeState = await resetOffTrackAfterFallback(
-        deadOnTrackTabId !== undefined ? { deadOnTrackTabId } : undefined,
+        deadOnTrackTabIds.size > 0 ? { deadOnTrackTabIds } : undefined,
       );
       return {
         strategy: 'history_go_back',
@@ -1719,7 +2208,7 @@ export async function backToWork(
         await chrome.tabs.remove(currentTabId);
         const runtimeState = await resetOffTrackAfterFallback({
           closedOffTrackTabId: currentTabId,
-          ...(deadOnTrackTabId !== undefined ? { deadOnTrackTabId } : {}),
+          ...(deadOnTrackTabIds.size > 0 ? { deadOnTrackTabIds } : {}),
         });
         return {
           strategy: 'close_or_newtab',
@@ -1744,7 +2233,7 @@ export async function backToWork(
   }
 
   const runtimeState = await resetOffTrackAfterFallback(
-    deadOnTrackTabId !== undefined ? { deadOnTrackTabId } : undefined,
+    deadOnTrackTabIds.size > 0 ? { deadOnTrackTabIds } : undefined,
   );
 
   return {
@@ -1805,14 +2294,19 @@ export async function whitelistCurrentPage(
         ? { ...prevSession.tabLastOnTrackUrl, [tabId]: payload.url }
         : prevSession.tabLastOnTrackUrl;
 
+    const nextTabLastAt =
+      tabId !== undefined
+        ? { ...(prevSession.tabLastOnTrackAt ?? {}), [tabId]: now }
+        : prevSession.tabLastOnTrackAt;
+
     const nextSnoozedTabs =
       tabId !== undefined
-        ? omitNumericRecordKey(prevSession.snoozedTabs, tabId)
+        ? omitNumericRecordKeys(prevSession.snoozedTabs, new Set([tabId]))
         : prevSession.snoozedTabs;
 
     const nextSnoozedMeta =
       tabId !== undefined
-        ? omitNumericRecordKey(prevSession.snoozedTabMeta, tabId)
+        ? omitNumericRecordKeys(prevSession.snoozedTabMeta, new Set([tabId]))
         : prevSession.snoozedTabMeta;
 
     const nextOffTrackReasons: Record<string, string> = {};
@@ -1839,6 +2333,9 @@ export async function whitelistCurrentPage(
         consecutiveOffTrackCount: 0,
         ...(tabId !== undefined ? { lastOnTrackTabId: tabId } : {}),
         tabLastOnTrackUrl: nextTabLastUrl,
+        ...(nextTabLastAt && Object.keys(nextTabLastAt).length > 0
+          ? { tabLastOnTrackAt: nextTabLastAt }
+          : {}),
         whitelistUrls: nextWhitelist,
         snoozedTabs: nextSnoozedTabs,
         ...(nextSnoozedMeta && Object.keys(nextSnoozedMeta).length > 0
@@ -1966,22 +2463,33 @@ export async function checkIdleHighRisk(
   }
 
   const settings = await getUserSettings();
+  const startupMode = settings.preferences.startupPromptMode ?? 'first_web_page';
+
+  let effectiveState = runtimeState;
+  if (startupMode === 'off' && runtimeState.pendingStartupPrompt) {
+    resetStartupPageRetryTracker();
+    effectiveState = await updateRuntimeState((prev) => {
+      if (!prev.pendingStartupPrompt) {
+        return prev;
+      }
+      const { pendingStartupPrompt: _drop, ...rest } = prev;
+      return rest;
+    });
+  }
 
   if (!isHttpUrl(url) || isPrivacyUrl(url, settings.customPrivacyRules)) {
     return {
       shouldPromptIntent: false,
       shouldPromptStartup: false,
       expired,
-      runtimeState,
+      runtimeState: effectiveState,
       ...(expiredFocusSession ? { expiredFocusSession } : {}),
     };
   }
 
   const matchedDomain = matchHighRiskDomain(url, settings.highRiskDomains);
   const shouldPromptStartup = Boolean(
-    runtimeState.pendingStartupPrompt &&
-      (settings.preferences.startupPromptMode ?? 'first_web_page') ===
-        'first_web_page',
+    effectiveState.pendingStartupPrompt && startupMode === 'first_web_page',
   );
 
   return {
@@ -1989,7 +2497,7 @@ export async function checkIdleHighRisk(
     ...(matchedDomain ? { matchedDomain } : {}),
     shouldPromptStartup,
     expired,
-    runtimeState,
+    runtimeState: effectiveState,
     ...(expiredFocusSession ? { expiredFocusSession } : {}),
   };
 }
@@ -2099,6 +2607,43 @@ export async function evaluatePageCheck(
       entry === normalizedUrl || normalizeUrlForCache(entry) === normalizedUrl,
   );
   if (isWhitelisted) {
+    let activeSession = sessionSnapshot;
+    if (tabId !== undefined) {
+      const updated = await updateRuntimeState((prev) => {
+        if (
+          prev.mode !== 'focusing' ||
+          !prev.session ||
+          prev.session.id !== sessionSnapshot.id
+        ) {
+          return prev;
+        }
+        const {
+          lastOffTrackNormalizedUrl: _dropOffTrack,
+          lastShieldCountedUrl: _dropCounted,
+          ...restSession
+        } = prev.session;
+        return {
+          mode: 'focusing',
+          session: {
+            ...restSession,
+            consecutiveOffTrackCount: 0,
+            lastOnTrackTabId: tabId,
+            tabLastOnTrackUrl: {
+              ...prev.session.tabLastOnTrackUrl,
+              [tabId]: payload.url,
+            },
+            tabLastOnTrackAt: {
+              ...(prev.session.tabLastOnTrackAt ?? {}),
+              [tabId]: checkNow,
+            },
+          },
+        };
+      });
+      if (updated.session) {
+        activeSession = updated.session;
+      }
+    }
+
     const verdict: VerdictRecord = {
       status: 'on_track',
       reason: '已标记为本次会话正事',
@@ -2107,7 +2652,7 @@ export async function evaluatePageCheck(
     return {
       layer: 'whitelist',
       verdict,
-      pill: buildStatusPillPayload(sessionSnapshot, 'on_track', verdict.reason),
+      pill: buildStatusPillPayload(activeSession, 'on_track', verdict.reason),
       intervention: 'none',
     };
   }
@@ -2138,6 +2683,10 @@ export async function evaluatePageCheck(
             tabId !== undefined
               ? { ...prev.session.tabLastOnTrackUrl, [tabId]: payload.url }
               : prev.session.tabLastOnTrackUrl;
+          const nextTabLastAt =
+            tabId !== undefined
+              ? { ...(prev.session.tabLastOnTrackAt ?? {}), [tabId]: checkNow }
+              : prev.session.tabLastOnTrackAt;
           return {
             mode: 'focusing',
             session: {
@@ -2145,6 +2694,9 @@ export async function evaluatePageCheck(
               consecutiveOffTrackCount: 0,
               ...(tabId !== undefined ? { lastOnTrackTabId: tabId } : {}),
               tabLastOnTrackUrl: nextTabLast,
+              ...(nextTabLastAt && Object.keys(nextTabLastAt).length > 0
+                ? { tabLastOnTrackAt: nextTabLastAt }
+                : {}),
             },
           };
         });
@@ -2208,6 +2760,10 @@ export async function evaluatePageCheck(
         tabId !== undefined
           ? { ...prevSession.tabLastOnTrackUrl, [tabId]: payload.url }
           : prevSession.tabLastOnTrackUrl;
+      const nextTabLastAt =
+        tabId !== undefined
+          ? { ...(prevSession.tabLastOnTrackAt ?? {}), [tabId]: checkNow }
+          : prevSession.tabLastOnTrackAt;
       const nextPassedCache = isFeedPage
         ? prevSession.passedUrlCache
         : { ...prevSession.passedUrlCache, [normalizedUrl]: verdict };
@@ -2219,6 +2775,9 @@ export async function evaluatePageCheck(
           consecutiveOffTrackCount: 0,
           ...(tabId !== undefined ? { lastOnTrackTabId: tabId } : {}),
           tabLastOnTrackUrl: nextTabLast,
+          ...(nextTabLastAt && Object.keys(nextTabLastAt).length > 0
+            ? { tabLastOnTrackAt: nextTabLastAt }
+            : {}),
           passedUrlCache: nextPassedCache,
           onTrackRefs: upsertOnTrackRef(
             prevSession.onTrackRefs,
