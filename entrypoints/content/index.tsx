@@ -45,6 +45,7 @@ import type {
 } from '../../src/types/state';
 import {
   computeSessionDurationMin,
+  isToggleFocusShortcut,
   mergeIntentSuggestions,
 } from '../../src/utils/time';
 import './style.css';
@@ -63,6 +64,9 @@ const FEED_TICK_INTERVAL_MS = 1_000;
 
 /** 搜索框输入顺延宽限期的节流间隔（ms） */
 const GRACE_EXTEND_THROTTLE_MS = 400;
+
+/** 捕获阶段 ⌥⇧L 与 chrome.commands UI_OPEN_INTENT_CARD 共享防抖窗口（ms），防止双触发抵消 */
+const SHORTCUT_TOGGLE_DEBOUNCE_MS = 200;
 
 const NON_TEXT_INPUT_TYPES = new Set<string>([
   'button',
@@ -212,6 +216,7 @@ export default defineContentScript({
     let activeGraceRouteKey: string | null = null;
     let graceCompletedRouteKey: string | null = null;
     let lastGraceExtendAt = 0;
+    let lastShortcutToggleAt = 0;
 
     let settleDebounceTimer: number | null = null;
     let titleWaitTimer: number | null = null;
@@ -899,10 +904,13 @@ export default defineContentScript({
       applyIncomingRuntimeState(res.data.runtimeState);
     };
 
-    const handleStartLeisure = async (durationMin: number) => {
+    const handleStartLeisure = async (options: {
+      durationMin?: number;
+      untilEndOfDay?: boolean;
+    }) => {
       const res = await sendBackgroundMessage({
         type: 'START_LEISURE',
-        payload: { durationMin },
+        payload: options,
       });
       if (!res.ok) {
         throw new Error(res.error);
@@ -1029,6 +1037,54 @@ export default defineContentScript({
         return;
       }
       intentCard = { ...intentCard, open: false };
+      scheduleUiSync();
+    };
+
+    const handleShortcutToggle = () => {
+      if (ctx.isInvalid) return;
+
+      // 隐私直通页保持零打扰、零挂载
+      if (
+        isCurrentPagePrivacy ||
+        isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+      ) {
+        return;
+      }
+
+      // 全屏遮罩或收尾弹窗激活期间，快捷键不可绕过当前门禁
+      if (
+        activeIntervention.kind === 'fullscreen_shield' ||
+        wrapUpSession !== null
+      ) {
+        return;
+      }
+
+      // 高危站空闲门禁开启期间不可被快捷键覆盖或关闭
+      if (
+        intentCard.open &&
+        intentCard.source === 'high_risk_idle' &&
+        runtimeState.mode === 'idle'
+      ) {
+        scheduleUiSync();
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastShortcutToggleAt < SHORTCUT_TOGGLE_DEBOUNCE_MS) {
+        return;
+      }
+      lastShortcutToggleAt = now;
+
+      if (intentCard.open && intentCard.source === 'shortcut') {
+        intentCard = { ...intentCard, open: false };
+        scheduleUiSync();
+        return;
+      }
+
+      intentCard = {
+        open: true,
+        source: 'shortcut',
+      };
       scheduleUiSync();
     };
 
@@ -1249,6 +1305,7 @@ export default defineContentScript({
                 onSwitchIntent={handleSwitchIntent}
                 onStartLeisure={handleStartLeisure}
                 onDismiss={handleDismissIntentCard}
+                onShortcutToggle={handleShortcutToggle}
               />
             )}
         </React.StrictMode>,
@@ -1414,6 +1471,20 @@ export default defineContentScript({
       }
     };
 
+    const handleShortcutCaptureKeyDown = (event: KeyboardEvent) => {
+      if (!isToggleFocusShortcut(event)) {
+        return;
+      }
+      // 阻止 macOS 输入框内 Option+Shift+L 产生字符 Ò，并隔绝宿主页监听
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) {
+        return;
+      }
+      handleShortcutToggle();
+    };
+
+    window.addEventListener('keydown', handleShortcutCaptureKeyDown, true);
     window.addEventListener('popstate', handleUrlChangeDetected);
     window.addEventListener('hashchange', handleUrlChangeDetected);
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -1470,29 +1541,22 @@ export default defineContentScript({
           break;
         }
         case 'UI_OPEN_INTENT_CARD': {
-          // 全屏遮罩或收尾弹窗激活期间，快捷键不可绕过当前门禁
+          if (message.payload.source === 'shortcut') {
+            handleShortcutToggle();
+            break;
+          }
+          // 全屏遮罩或收尾弹窗激活期间，不可覆盖当前门禁
           if (
             activeIntervention.kind === 'fullscreen_shield' ||
             wrapUpSession !== null
           ) {
             return;
           }
-          // 高危站空闲门禁开启期间不可被快捷键覆盖或关闭
           if (
             intentCard.open &&
             intentCard.source === 'high_risk_idle' &&
             runtimeState.mode === 'idle'
           ) {
-            scheduleUiSync();
-            return;
-          }
-          // 快捷键触发时：若快捷键意图卡已打开，再次按 ⌥⇧L 直接收起关闭（真正 toggle）
-          if (
-            intentCard.open &&
-            intentCard.source === 'shortcut' &&
-            message.payload.source === 'shortcut'
-          ) {
-            intentCard = { ...intentCard, open: false };
             scheduleUiSync();
             return;
           }
@@ -1628,6 +1692,7 @@ export default defineContentScript({
 
     ctx.onInvalidated(() => {
       stopAllDetection();
+      window.removeEventListener('keydown', handleShortcutCaptureKeyDown, true);
       window.removeEventListener('popstate', handleUrlChangeDetected);
       window.removeEventListener('hashchange', handleUrlChangeDetected);
       document.removeEventListener('visibilitychange', handleVisibilityChange);

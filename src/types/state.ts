@@ -125,6 +125,8 @@ export interface RuntimeState {
   mode: RuntimeMode;
   /** 休闲模式到期时间戳（ms） */
   leisureEndAt?: number;
+  /** 休闲模式展示语义标签（如「今日结束前」免打扰） */
+  leisureLabel?: 'until_end_of_day';
   /** 专注中会话详情（仅在 focusing 态有效） */
   session?: SessionState;
 }

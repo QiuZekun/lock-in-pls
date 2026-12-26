@@ -130,7 +130,7 @@ export interface BackgroundRequestMap {
     response: { runtimeState: RuntimeState };
   };
   START_LEISURE: {
-    request: { durationMin: number };
+    request: { durationMin?: number; untilEndOfDay?: boolean };
     response: { runtimeState: RuntimeState };
   };
   END_LEISURE: {

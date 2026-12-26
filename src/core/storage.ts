@@ -296,6 +296,10 @@ export function normalizeRuntimeState(raw: unknown): RuntimeState {
     state.leisureEndAt = raw.leisureEndAt;
   }
 
+  if (mode === 'leisure' && raw.leisureLabel === 'until_end_of_day') {
+    state.leisureLabel = 'until_end_of_day';
+  }
+
   if (isPlainObject(raw.session)) {
     const session = cloneSessionState(raw.session);
     if (session) {

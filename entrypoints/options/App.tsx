@@ -99,6 +99,19 @@ function clampPositiveSeconds(value: number, fallback: number): number {
   return Math.max(5, Math.min(3600, Math.round(value)));
 }
 
+function detectIsMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const navWithUAData = navigator as Navigator & {
+    userAgentData?: { platform?: string };
+  };
+  const platformStr =
+    navWithUAData.userAgentData?.platform ||
+    navigator.platform ||
+    navigator.userAgent ||
+    '';
+  return /Mac|iPhone|iPad|iPod/i.test(platformStr);
+}
+
 export function App() {
   const [loaded, setLoaded] = useState(false);
 
@@ -141,6 +154,8 @@ export function App() {
   // 保存反馈状态
   const [saving, setSaving] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [isMac] = useState(detectIsMacPlatform);
+  const saveShortcutHint = isMac ? '按 ⌘S 也可保存' : '按 Ctrl+S 也可保存';
 
   useEffect(() => {
     let mounted = true;
@@ -463,8 +478,9 @@ export function App() {
                 role="status"
                 className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-500/10 px-3 py-1 text-xs font-medium text-amber-300"
               >
-                <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-400" />
-                有未保存更改
+                <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" />
+                <span>有未保存更改</span>
+                <span className="text-amber-300/80">· {saveShortcutHint}</span>
               </span>
             ) : (
               saveNotice && (
@@ -965,32 +981,6 @@ export function App() {
                 }`}
               />
             </button>
-          </div>
-
-          <div className="mt-6 flex flex-wrap items-center gap-4">
-            <button
-              type="button"
-              onClick={() => void handleSaveAll()}
-              disabled={saving}
-              className={`cursor-pointer rounded-xl px-5 py-2.5 text-sm transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-60 ${
-                isDirty
-                  ? 'bg-emerald-500 font-semibold text-slate-950 shadow-[0_0_20px_-4px_rgba(16,185,129,0.55)] hover:bg-emerald-400'
-                  : 'border border-white/12 bg-slate-900 font-medium text-slate-200 hover:border-white/20 hover:bg-slate-800 hover:text-slate-50'
-              }`}
-            >
-              {saving ? '保存中...' : '保存配置'}
-            </button>
-            {isDirty ? (
-              <span className="text-xs text-amber-300 sm:text-sm">
-                当前有未保存的修改（支持 ⌘S / Ctrl+S 保存）
-              </span>
-            ) : (
-              saveNotice && (
-                <span className="text-sm font-medium text-emerald-400 tabular-nums">
-                  {saveNotice}
-                </span>
-              )
-            )}
           </div>
         </section>
       </main>

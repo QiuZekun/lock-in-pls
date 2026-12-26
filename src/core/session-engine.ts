@@ -527,17 +527,63 @@ export async function cancelFocus(
 }
 
 /**
- * 开启纯休闲放行模式（到期通过 chrome.alarms 自动回到 idle）
+ * 计算本地时区当天结束（即次日 00:00:00.000）的毫秒时间戳
+ */
+export function computeEndOfLocalDayMs(now: number = Date.now()): number {
+  const current = new Date(now);
+  const nextMidnight = new Date(
+    current.getFullYear(),
+    current.getMonth(),
+    current.getDate() + 1,
+    0,
+    0,
+    0,
+    0,
+  ).getTime();
+  return nextMidnight > now ? nextMidnight : nextMidnight + 86_400_000;
+}
+
+export type StartLeisureInput =
+  | number
+  | {
+      durationMin?: number;
+      untilEndOfDay?: boolean;
+    };
+
+/**
+ * 开启纯休闲放行模式（支持固定/自定义分钟数或「今日结束前」，到期通过 chrome.alarms 自动回到 idle）
  */
 export async function startLeisure(
-  durationMin: number,
+  input: StartLeisureInput,
   now: number = Date.now(),
 ): Promise<RuntimeState> {
-  if (!Number.isFinite(durationMin) || durationMin <= 0) {
-    throw new Error('休闲时长必须为大于 0 的分钟数');
+  let leisureEndAt: number;
+  let isUntilEndOfDay = false;
+
+  if (typeof input === 'number') {
+    if (!Number.isFinite(input) || input <= 0) {
+      throw new Error('休闲时长必须为大于 0 的分钟数');
+    }
+    leisureEndAt = now + Math.round(input * 60_000);
+  } else if (input && typeof input === 'object') {
+    if (input.untilEndOfDay) {
+      isUntilEndOfDay = true;
+      leisureEndAt = computeEndOfLocalDayMs(now);
+    } else {
+      const durationMin = input.durationMin;
+      if (
+        durationMin === undefined ||
+        !Number.isFinite(durationMin) ||
+        durationMin <= 0
+      ) {
+        throw new Error('休闲时长必须为大于 0 的分钟数');
+      }
+      leisureEndAt = now + Math.round(durationMin * 60_000);
+    }
+  } else {
+    throw new Error('无效的休闲时长参数');
   }
 
-  const leisureEndAt = now + Math.round(durationMin * 60_000);
   await clearSessionAlarms();
 
   if (typeof chrome !== 'undefined' && chrome.alarms?.create) {
@@ -547,6 +593,7 @@ export async function startLeisure(
   const runtimeState = await setRuntimeState({
     mode: 'leisure',
     leisureEndAt,
+    ...(isUntilEndOfDay ? { leisureLabel: 'until_end_of_day' } : {}),
   });
 
   await syncExtensionBadge(runtimeState, now);
