@@ -189,11 +189,12 @@ stateDiagram-v2
 ### 3.4 FR-4｜收尾输出与 Obsidian 导出（可开关）
 
 - **触发时机**：在 `focusing` 态点击状态条/Popup 中的「完成任务」，或专注倒计时自然归零时弹出（可在设置页开关，默认开启）。
+  - **跨休眠/重启防丢失**：若倒计时自然到期时浏览器处于重启/休眠恢复或无可用网页 Tab，系统将过期会话持久化暂存为 `pendingWrapUpSession`，待用户下次打开普通非隐私网页或点开 Popup 时继续弹出收尾卡片；仅在用户提交保存或主动跳过后清除。
 - **收尾卡片内容**：
   - 一句话输入框：「用 20 字写下刚才查到了什么 / 结论是什么」（非强制，支持 `Enter` 保存或点「跳过直接结束」）。
   - **自动附带正事链接列表**：列出本次会话判为 `on_track`（及手动标为「这页算正事」）的去重页面列表（标题 + URL，按停留/访问顺序排列，默认全选，支持用户单条取消勾选）。
 - **本地存储与导出**：
-  - 保存至 `chrome.storage.local` 历史记录（默认保留最近 100 条，可在 Popup「最近记录」随时查看与二次复制）。
+  - 保存至 `chrome.storage.local` 历史记录（默认保留最近 100 条，可在 Popup「最近记录」随时查看与二次复制）；写入操作必须在存储锁内按 `session.id` **原子去重**，防止多页面并发提交产生重复记录或提前挤掉有效历史。
   - 提交后立即提供两个按钮：**「一键复制 Markdown」** 与 **「下载 `.md` 文件」**（默认文件名 `YYYY-MM-DD-意图关键词.md`），可直接粘贴或拖入 Obsidian Vault。
 - **标准 Markdown 输出格式**：
   ```markdown
@@ -225,11 +226,12 @@ stateDiagram-v2
 2. **高危站点管理**：管理默认高危域名列表、对应的信息流路径规则（如 `x.com/home`）以及**首页分流策略（`可搜索门户` vs `纯刷屏强拦截`，默认仅 `douyin.com` 为纯刷屏强拦截）**，支持新增、逐站切换策略、删除与恢复默认。
 3. **隐私直通管理**：展示内置核心敏感保护说明，并支持自定义添加/移除隐私跳过域名或路径关键词。
 4. **行为偏好**：
-   - **浏览器启动时询问意图**（三选一：`首次访问网页弹出（默认）` / `启动时打开一次询问页` / `关闭`）
+   - **浏览器启动时询问意图**（三选一：`首次访问网页弹出（默认）` / `启动时打开一次询问页` / `关闭`；附带「预览询问页」沙盒预览按钮，预览态操作绝不改动真实会话状态）
    - 首页/搜索宽限期时长（默认 `45s`）
    - 信息流视口重检周期（默认 `60s`）
    - 软提醒倒计时时长（默认 `30s`）
    - 收尾输出弹窗开关（默认开启）
+   - 多开设置页保存时按修改字段增量提交，避免不同设置页相互覆盖；存储写入失败时提示错误并允许重试。
 
 ---
 
@@ -279,6 +281,7 @@ interface RuntimeState {
   leisureEndAt?: number;                 // 休闲模式到期时间戳
   leisureLabel?: 'until_end_of_day';     // 今日结束前免打扰标识
   pendingStartupPrompt?: boolean;        // 冷启动待弹出意图询问标记
+  pendingWrapUpSession?: SessionState;   // 自然到期尚未完成收尾的会话快照（跨重启防丢失）
   session?: {
     id: string;
     intent: string;
@@ -288,6 +291,7 @@ interface RuntimeState {
     nudgeCount: number;                  // 本次拉回次数
     lastOnTrackTabId?: number;           // 最近一次正事 Tab ID
     tabLastOnTrackUrl: Record<number, string>; // 各 Tab 内最近一个正事 URL（支持同 Tab 回退）
+    tabLastOnTrackAt?: Record<number, number>; // 各正事 Tab 最近访问时间戳（原正事 Tab 被关时按最近存活顺序回退）
     passedUrlCache: Record<string, VerdictRecord>; // 非信息流 URL 缓存
     whitelistUrls: string[];             // 用户点「这页算正事」的白名单
     snoozedTabs: Record<number, number>; // tabId -> snooze 到期时间戳

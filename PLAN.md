@@ -249,9 +249,24 @@ lock-in-pls/
 
 **目标**：在正式开启 7 天主力自用前，先由独立 QA / 红蓝对抗 Agent 对 Milestone 1（Phase 0–6 全部代码）做一次冒烟回归与攻防大体检，清零 P0/P1 隐患后再按测试矩阵通关并收集日常打磨点。
 
-- [ ] **7.0 Milestone 1 独立红蓝对抗 & 冒烟大体检**：
-  - 派驻独立 QA / 红蓝对抗 Agent（不直接改业务代码，独立 worktree 执行静态代码审计 + 自动化对抗测试 + 构建产物审计），产出按 `P0 / P1 / P2` 分级的缺陷报告；
-  - PM 复核过滤误报并由产品负责人拍板后，开独立 Bugfix worktree 集中修复确认缺陷、补齐回归单测并提 PR 合入 `main`。
+- [x] **7.0 Milestone 1 独立 QA 冒烟与边界大体检**：
+  - 独立 QA Agent 已完成全量审计并输出《Milestone 1 QA 冒烟与边界排查报告》（发现 1 个 P0、13 个 P1、5 个 P2，均具代码位置与 Chromium 实证复现）。
+- [ ] **7.0-A Milestone 1 核心缺陷修复（后台数据原子性、状态恢复与 LLM 容错）**：
+  - **QA-01 [P0]**：将历史记录按 `session.id` 查重、插入与 100 条裁剪合并至单次 `withKeyLock` 原子写入，并对历史已有重复 ID 保守去重。
+  - **QA-02 [P1]**：新增持久化 `RuntimeState.pendingWrapUpSession`，统一所有专注到期入口（含 Worker 初始化/重启），仅在收尾提交或跳过后清除，确保倒计时到期收尾零丢失。
+  - **QA-05 [P1]**：`llm.ts` 检测未闭合 `<think>` 思考段与 `finish_reason === 'length'` 截断，禁止将思考草稿中的 JSON 当作正式判定，强制 `uncertain + degraded: true`。
+  - **QA-06 [P1]**：新增 `SessionState.tabLastOnTrackAt` 记录各正事 Tab 最近访问时间；`backToWork()` 情形 B 当最近正事 Tab 已关闭时，按最近访问顺序自动切回其他仍存活正事 Tab，全失效才进情形 C。
+  - **QA-11 [P1]（存储锁队列部分）**：修复 `storage.ts` 中 `withKeyLock` 异常拒绝传递与引用清理。
+  - **QA-12 / QA-13 / QA-15 [P1/P2]**：开机询问页全窗口去重与聚焦、冷启动窗口未就绪时的有界重试恢复，以及切为 `startupPromptMode: 'off'` 时清除旧 `pendingStartupPrompt`。
+- [ ] **7.0-B Milestone 1 前台交互、生命周期与设置页缺陷修复**：
+  - **QA-03 [P1]**：设置页「预览询问页」采用 `?preview=1` 纯沙盒模式，操作仅演示不改动真实专注/休闲状态。
+  - **QA-04 [P1]**：修复网页版 `WrapUpModal` 捕获阶段 `stopPropagation` 导致输入框按 `Enter` 无法保存的问题。
+  - **QA-07 [P1]**：信息流周期重检（`isFeedRecheck`）视口无文本时禁止回退整页正文抽取，避免误采屏幕外旧文章。
+  - **QA-08 [P1]**：SPA 路由切换及进入宽限期统一递增 `checkSequence` 并在消费响应前校验当前归一化 URL，防止旧页迟到响应覆盖新页状态。
+  - **QA-09 [P1]**：切走 Tab（页面不可见）时按 PRD §3.3 自动撤回软提醒与倒计时，切回由激活检测重新判定。
+  - **QA-10 / QA-11（Options）/ QA-16 [P1/P2]**：设置页按字段维护 dirty 增量保存防双开覆盖、`try/catch/finally` 修复写入失败按钮卡死、统一字段数值范围校验与按钮/`⌘S` 共享。
+  - **QA-14 / QA-17 / QA-18 / QA-19 [P1/P2]**：异步挂载 Shadow UI 后二次校验 `ctx.isInvalid` 并复用实例消除监听器累积、`StatusPill` 卸载/失焦时清理拖动监听与定时器、普通内容页首次 `tab_activated` 遵循 700ms 稳定防抖。
+- [ ] **7.0-C QA Gate 回归复验**：确认 19 项缺陷全部清零且单测/构建全绿，正式通过 Milestone 1 QA Gate。
 - [ ] **7.1 完整执行 PRD 第 6.2 节 T1–T10 端到端测试矩阵**。
 - [ ] **7.2 高危站点实测适配微调**：
   - 实测 **B 站、YouTube、X、小红书、淘宝、抖音** 六大站点：确认 SPA 切视频时标题提取不拿到上一页旧标题、侧边推荐栏文字不被误抽进正文。
