@@ -134,7 +134,7 @@ async function dispatchBackgroundRequest(
     }
 
     case 'START_LEISURE': {
-      const runtimeState = await startLeisure(message.payload.durationMin);
+      const runtimeState = await startLeisure(message.payload);
       void broadcastRuntimeState(runtimeState);
       return { runtimeState };
     }

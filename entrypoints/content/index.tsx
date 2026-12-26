@@ -21,6 +21,7 @@ import { isPrivacyUrl } from '../../src/core/privacy';
 import {
   onRuntimeStateChanged,
   onUserSettingsChanged,
+  updateUserSettings,
 } from '../../src/core/storage';
 import {
   classifyPage,
@@ -36,6 +37,7 @@ import type {
   StatusPillPayload,
 } from '../../src/types/messages';
 import type {
+  PillCorner,
   RuntimeState,
   SessionLog,
   SessionState,
@@ -43,6 +45,7 @@ import type {
 } from '../../src/types/state';
 import {
   computeSessionDurationMin,
+  isToggleFocusShortcut,
   mergeIntentSuggestions,
 } from '../../src/utils/time';
 import './style.css';
@@ -61,6 +64,9 @@ const FEED_TICK_INTERVAL_MS = 1_000;
 
 /** 搜索框输入顺延宽限期的节流间隔（ms） */
 const GRACE_EXTEND_THROTTLE_MS = 400;
+
+/** 捕获阶段 ⌥⇧L 与 chrome.commands UI_OPEN_INTENT_CARD 共享防抖窗口（ms），防止双触发抵消 */
+const SHORTCUT_TOGGLE_DEBOUNCE_MS = 200;
 
 const NON_TEXT_INPUT_TYPES = new Set<string>([
   'button',
@@ -210,6 +216,7 @@ export default defineContentScript({
     let activeGraceRouteKey: string | null = null;
     let graceCompletedRouteKey: string | null = null;
     let lastGraceExtendAt = 0;
+    let lastShortcutToggleAt = 0;
 
     let settleDebounceTimer: number | null = null;
     let titleWaitTimer: number | null = null;
@@ -897,10 +904,13 @@ export default defineContentScript({
       applyIncomingRuntimeState(res.data.runtimeState);
     };
 
-    const handleStartLeisure = async (durationMin: number) => {
+    const handleStartLeisure = async (options: {
+      durationMin?: number;
+      untilEndOfDay?: boolean;
+    }) => {
       const res = await sendBackgroundMessage({
         type: 'START_LEISURE',
-        payload: { durationMin },
+        payload: options,
       });
       if (!res.ok) {
         throw new Error(res.error);
@@ -917,7 +927,26 @@ export default defineContentScript({
       if (!res.ok) {
         throw new Error(res.error);
       }
+      intentCard = { ...intentCard, open: false };
       applyIncomingRuntimeState(res.data.runtimeState);
+    };
+
+    const handlePillCornerChange = async (nextCorner: PillCorner) => {
+      settings = {
+        ...settings,
+        preferences: {
+          ...settings.preferences,
+          pillCorner: nextCorner,
+        },
+      };
+      scheduleUiSync();
+      try {
+        await updateUserSettings({
+          preferences: { pillCorner: nextCorner },
+        });
+      } catch {
+        // Ignore transient storage write errors
+      }
     };
 
     const handleCompleteFocus = async () => {
@@ -1008,6 +1037,54 @@ export default defineContentScript({
         return;
       }
       intentCard = { ...intentCard, open: false };
+      scheduleUiSync();
+    };
+
+    const handleShortcutToggle = () => {
+      if (ctx.isInvalid) return;
+
+      // 隐私直通页保持零打扰、零挂载
+      if (
+        isCurrentPagePrivacy ||
+        isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+      ) {
+        return;
+      }
+
+      // 全屏遮罩或收尾弹窗激活期间，快捷键不可绕过当前门禁
+      if (
+        activeIntervention.kind === 'fullscreen_shield' ||
+        wrapUpSession !== null
+      ) {
+        return;
+      }
+
+      // 高危站空闲门禁开启期间不可被快捷键覆盖或关闭
+      if (
+        intentCard.open &&
+        intentCard.source === 'high_risk_idle' &&
+        runtimeState.mode === 'idle'
+      ) {
+        scheduleUiSync();
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastShortcutToggleAt < SHORTCUT_TOGGLE_DEBOUNCE_MS) {
+        return;
+      }
+      lastShortcutToggleAt = now;
+
+      if (intentCard.open && intentCard.source === 'shortcut') {
+        intentCard = { ...intentCard, open: false };
+        scheduleUiSync();
+        return;
+      }
+
+      intentCard = {
+        open: true,
+        source: 'shortcut',
+      };
       scheduleUiSync();
     };
 
@@ -1149,6 +1226,13 @@ export default defineContentScript({
         !isCurrentPagePrivacy &&
         wrapUpSession === null;
 
+      const activePillCorner: PillCorner =
+        settings.preferences.pillCorner ?? 'bottom-right';
+      const isSwitchShortcut =
+        intentCard.source === 'shortcut' &&
+        runtimeState.mode === 'focusing' &&
+        Boolean(runtimeState.session);
+
       reactRoot.render(
         <React.StrictMode>
           {showFocusingUi && runtimeState.session && (
@@ -1156,6 +1240,8 @@ export default defineContentScript({
               session={runtimeState.session}
               indicator={pillOverride?.indicator ?? 'on_track'}
               reason={pillOverride?.reason}
+              corner={activePillCorner}
+              onCornerChange={handlePillCornerChange}
               onSwitchIntent={handleSwitchIntent}
               onCompleteFocus={handleCompleteFocus}
               onCancelFocus={handleCancelFocus}
@@ -1170,6 +1256,7 @@ export default defineContentScript({
                 intent={runtimeState.session.intent}
                 reason={activeIntervention.reason}
                 countdownSec={activeIntervention.countdownSec}
+                offsetBelowTopRightPill={activePillCorner === 'top-right'}
                 onBackToWork={handleBackToWork}
                 onWhitelist={handleWhitelistCurrentPage}
                 onExpired={handleSoftNudgeExpired}
@@ -1185,9 +1272,11 @@ export default defineContentScript({
                 endAt={runtimeState.session.endAt}
                 trigger={activeIntervention.trigger}
                 snoozeSec={settings.preferences.snoozeSec}
+                onTrackRefs={runtimeState.session.onTrackRefs}
                 onBackToWork={handleBackToWork}
                 onWhitelist={handleWhitelistCurrentPage}
                 onSnooze={handleSnoozeCurrentPage}
+                onSwitchIntent={handleSwitchIntent}
               />
             )}
           {wrapUpSession !== null && !isCurrentPagePrivacy && (
@@ -1204,16 +1293,19 @@ export default defineContentScript({
             activeIntervention.kind !== 'fullscreen_shield' && (
               <IntentCard
                 source={intentCard.source}
+                mode={isSwitchShortcut ? 'switch' : 'start'}
                 matchedDomain={intentCard.matchedDomain}
                 initialIntent={
-                  intentCard.source === 'shortcut' && runtimeState.session
+                  isSwitchShortcut && runtimeState.session
                     ? runtimeState.session.intent
                     : ''
                 }
                 suggestions={suggestions}
                 onStartFocus={handleStartFocus}
+                onSwitchIntent={handleSwitchIntent}
                 onStartLeisure={handleStartLeisure}
                 onDismiss={handleDismissIntentCard}
+                onShortcutToggle={handleShortcutToggle}
               />
             )}
         </React.StrictMode>,
@@ -1296,11 +1388,12 @@ export default defineContentScript({
       const previousIntent = runtimeState.session?.intent;
       runtimeState = nextState;
 
-      // 其他标签页或 Popup 已进入专注/休闲态时，自动关闭当前打开的意图声明卡片
+      // 其他标签页或 Popup 已进入专注/休闲态或已切换意图时，自动关闭当前打开的意图声明卡片
       if (nextState.mode !== 'idle' && intentCard.open) {
         if (
           intentCard.source === 'high_risk_idle' ||
-          previousMode !== nextState.mode
+          previousMode !== nextState.mode ||
+          previousIntent !== nextState.session?.intent
         ) {
           intentCard = { ...intentCard, open: false };
         }
@@ -1378,6 +1471,20 @@ export default defineContentScript({
       }
     };
 
+    const handleShortcutCaptureKeyDown = (event: KeyboardEvent) => {
+      if (!isToggleFocusShortcut(event)) {
+        return;
+      }
+      // 阻止 macOS 输入框内 Option+Shift+L 产生字符 Ò，并隔绝宿主页监听
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) {
+        return;
+      }
+      handleShortcutToggle();
+    };
+
+    window.addEventListener('keydown', handleShortcutCaptureKeyDown, true);
     window.addEventListener('popstate', handleUrlChangeDetected);
     window.addEventListener('hashchange', handleUrlChangeDetected);
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -1434,6 +1541,17 @@ export default defineContentScript({
           break;
         }
         case 'UI_OPEN_INTENT_CARD': {
+          if (message.payload.source === 'shortcut') {
+            handleShortcutToggle();
+            break;
+          }
+          // 全屏遮罩或收尾弹窗激活期间，不可覆盖当前门禁
+          if (
+            activeIntervention.kind === 'fullscreen_shield' ||
+            wrapUpSession !== null
+          ) {
+            return;
+          }
           if (
             intentCard.open &&
             intentCard.source === 'high_risk_idle' &&
@@ -1574,6 +1692,7 @@ export default defineContentScript({
 
     ctx.onInvalidated(() => {
       stopAllDetection();
+      window.removeEventListener('keydown', handleShortcutCaptureKeyDown, true);
       window.removeEventListener('popstate', handleUrlChangeDetected);
       window.removeEventListener('hashchange', handleUrlChangeDetected);
       document.removeEventListener('visibilitychange', handleVisibilityChange);

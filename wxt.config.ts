@@ -8,7 +8,22 @@ export default defineConfig({
     name: 'lock-in-pls',
     version: '0.1.0',
     description:
-      '基于意图与页面语义的 AI 专注浏览器扩展 / AI intent-based focus browser extension',
+      '基于意图与页面语义的 AI 专注浏览器扩展，温和防跑偏，顺手沉淀结论',
+    icons: {
+      16: 'icon/16.png',
+      32: 'icon/32.png',
+      48: 'icon/48.png',
+      128: 'icon/128.png',
+    },
+    action: {
+      default_title: 'lock-in-pls',
+      default_icon: {
+        16: 'icon/16.png',
+        32: 'icon/32.png',
+        48: 'icon/48.png',
+        128: 'icon/128.png',
+      },
+    },
     permissions: ['storage', 'tabs', 'webNavigation', 'alarms'],
     host_permissions: ['http://*/*', 'https://*/*'],
     commands: {
@@ -17,7 +32,7 @@ export default defineConfig({
           default: 'Alt+Shift+L',
           mac: 'Alt+Shift+L',
         },
-        description: '开启或切换专注模式 (Toggle focus mode)',
+        description: '开启专注或切换当前专注意图',
       },
     },
   },

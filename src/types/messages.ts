@@ -45,7 +45,8 @@ export type ShieldTriggerReason =
 export type SmartFallbackStrategy =
   | 'same_tab_previous_url'
   | 'switch_to_on_track_tab'
-  | 'open_focus_home';
+  | 'history_go_back'
+  | 'close_or_newtab';
 
 export interface StateSnapshot {
   runtimeState: RuntimeState;
@@ -93,7 +94,7 @@ export type TestConnectionResult =
     };
 
 /**
- * 前台（Popup / Options / Content / FocusHome） -> Background 请求协议映射表
+ * 前台（Popup / Options / Content） -> Background 请求协议映射表
  */
 export interface BackgroundRequestMap {
   /** 1. 获取状态与历史记录 */
@@ -129,7 +130,7 @@ export interface BackgroundRequestMap {
     response: { runtimeState: RuntimeState };
   };
   START_LEISURE: {
-    request: { durationMin: number };
+    request: { durationMin?: number; untilEndOfDay?: boolean };
     response: { runtimeState: RuntimeState };
   };
   END_LEISURE: {

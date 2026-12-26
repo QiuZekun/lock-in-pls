@@ -6,6 +6,8 @@ export interface SoftNudgeToastProps {
   intent: string;
   reason: string;
   countdownSec: number;
+  /** 当常驻状态条也停靠在右上角时自动下移提醒条，避免遮挡状态条 */
+  offsetBelowTopRightPill?: boolean;
   onBackToWork: () => Promise<void>;
   onWhitelist: () => Promise<void>;
   onExpired: () => Promise<void> | void;
@@ -19,6 +21,7 @@ export function SoftNudgeToast({
   intent,
   reason,
   countdownSec,
+  offsetBelowTopRightPill = false,
   onBackToWork,
   onWhitelist,
   onExpired,
@@ -124,7 +127,9 @@ export function SoftNudgeToast({
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
       onKeyUp={(e) => e.stopPropagation()}
-      className="fixed top-4 right-4 z-[2147483645] w-[336px] max-w-[calc(100vw-32px)] overflow-hidden rounded-2xl border border-amber-500/35 bg-slate-950/95 text-slate-100 shadow-2xl backdrop-blur-xl select-none"
+      className={`lip-surface-toast lip-toast-in pointer-events-auto fixed right-4 ${
+        offsetBelowTopRightPill ? 'top-14' : 'top-4'
+      } z-[2147483645] w-[340px] max-w-[calc(100vw-32px)] overflow-hidden rounded-2xl text-slate-100 transition-[top] duration-200 select-none motion-reduce:transition-none`}
     >
       <div className="p-3.5">
         {/* 顶部温和琥珀色状态标识 + 实时倒计时 */}
@@ -140,7 +145,7 @@ export function SoftNudgeToast({
           </div>
           <span
             title="仅在当前标签页可见时倒计时，归零后将展开全屏提醒"
-            className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-xs font-semibold text-amber-300 tabular-nums"
+            className="rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-0.5 text-xs font-semibold text-amber-300 tabular-nums"
           >
             {secondsLeft}s
           </span>
@@ -148,14 +153,11 @@ export function SoftNudgeToast({
 
         {/* AI 一句话跑偏理由 */}
         <p className="mt-2 text-sm leading-snug font-medium break-words text-slate-100">
-          {reason || '当前页面内容似乎与本次专注意图无关。'}
+          {reason || '当前页面与本次专注意图关联较弱。'}
         </p>
 
         {/* 当前专注意图轻提示 */}
-        <p
-          title={intent}
-          className="mt-1 truncate text-xs text-slate-400"
-        >
+        <p title={intent} className="mt-1 truncate text-xs text-slate-400">
           当前意图：{intent}
         </p>
 
@@ -173,7 +175,7 @@ export function SoftNudgeToast({
             type="button"
             onClick={() => void handleWhitelistClick()}
             disabled={busyAction !== null}
-            className="cursor-pointer rounded-xl border border-slate-700/90 bg-slate-900/90 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors duration-150 hover:border-slate-600 hover:bg-slate-800 hover:text-slate-50 disabled:cursor-not-allowed disabled:opacity-55"
+            className="cursor-pointer rounded-xl border border-white/12 bg-slate-900/90 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors duration-150 hover:border-white/20 hover:bg-slate-800 hover:text-slate-50 disabled:cursor-not-allowed disabled:opacity-55"
           >
             {busyAction === 'whitelist' ? '标记中...' : '这页算正事'}
           </button>
@@ -181,10 +183,7 @@ export function SoftNudgeToast({
       </div>
 
       {/* 底部平滑倒计时进度条 */}
-      <div
-        aria-hidden="true"
-        className="h-1 w-full bg-slate-800/90"
-      >
+      <div aria-hidden="true" className="h-1 w-full bg-slate-800/90">
         <div
           style={{ width: `${progressPercent}%` }}
           className="h-full bg-amber-400 transition-[width] duration-100 ease-linear motion-reduce:transition-none"

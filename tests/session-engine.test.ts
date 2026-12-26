@@ -4,6 +4,7 @@ import {
   cancelFocus,
   checkIdleHighRisk,
   completeFocus,
+  computeEndOfLocalDayMs,
   endLeisure,
   evaluatePageCheck,
   getStateSnapshot,
@@ -21,6 +22,7 @@ import {
   updateRuntimeState,
   updateUserSettings,
 } from '../src/core/storage';
+import { isToggleFocusShortcut, parseBoundedMinutes } from '../src/utils/time';
 
 type StorageChangeListener = (
   changes: Record<string, chrome.storage.StorageChange>,
@@ -375,6 +377,118 @@ describe('Phase 1 session-engine & BYOK connection probe', () => {
       const ended = await endLeisure(t0 + 5 * 60_000);
       expect(ended).toEqual({ mode: 'idle' });
       expect(env.alarms.size).toBe(0);
+    });
+
+    it('supports custom duration object and untilEndOfDay (exact local next-day 00:00:00) with auto-expiry reconciliation', async () => {
+      // Afternoon local timestamp: 2026-12-26 14:35:20.450 (local timezone)
+      const afternoonLocal = new Date(2026, 11, 26, 14, 35, 20, 450).getTime();
+      const expectedMidnight = new Date(2026, 11, 27, 0, 0, 0, 0).getTime();
+
+      expect(computeEndOfLocalDayMs(afternoonLocal)).toBe(expectedMidnight);
+
+      const eodState = await startLeisure(
+        { untilEndOfDay: true },
+        afternoonLocal,
+      );
+      expect(eodState).toEqual({
+        mode: 'leisure',
+        leisureEndAt: expectedMidnight,
+        leisureLabel: 'until_end_of_day',
+      });
+      // Persisted cleanly in chrome.storage.local including leisureLabel
+      expect(await getRuntimeState()).toEqual({
+        mode: 'leisure',
+        leisureEndAt: expectedMidnight,
+        leisureLabel: 'until_end_of_day',
+      });
+      expect(env.alarms.get(ALARM_NAMES.LEISURE_END)?.scheduledTime).toBe(
+        expectedMidnight,
+      );
+      expect(env.getBadgeState().text).toBe('休');
+
+      // 1 second before midnight -> still in leisure
+      const beforeMidnight = await reconcileExpiredState(
+        expectedMidnight - 1_000,
+      );
+      expect(beforeMidnight.expired).toBe(false);
+      expect(beforeMidnight.runtimeState.leisureLabel).toBe(
+        'until_end_of_day',
+      );
+
+      // At midnight -> alarm / reconciliation resets back to idle and clears leisureLabel
+      const atMidnight = await handleSessionAlarm(
+        ALARM_NAMES.LEISURE_END,
+        expectedMidnight,
+      );
+      expect(atMidnight.expired).toBe(true);
+      expect(atMidnight.runtimeState).toEqual({ mode: 'idle' });
+      expect(await getRuntimeState()).toEqual({ mode: 'idle' });
+
+      // Custom object durationMin (e.g. 95 minutes)
+      const customLeisure = await startLeisure(
+        { durationMin: 95 },
+        afternoonLocal,
+      );
+      expect(customLeisure).toEqual({
+        mode: 'leisure',
+        leisureEndAt: afternoonLocal + 95 * 60_000,
+      });
+      expect(customLeisure.leisureLabel).toBeUndefined();
+
+      // Rejects invalid custom durations
+      await expect(startLeisure({ durationMin: 0 })).rejects.toThrow(
+        '休闲时长必须为大于 0 的分钟数',
+      );
+      await expect(startLeisure({ durationMin: -10 })).rejects.toThrow(
+        '休闲时长必须为大于 0 的分钟数',
+      );
+      await expect(startLeisure({})).rejects.toThrow(
+        '休闲时长必须为大于 0 的分钟数',
+      );
+    });
+
+    it('validates bounded custom focus/leisure minutes and macOS Option+Shift+L shortcut physical keyCode', () => {
+      // Focus custom bounds: 1..480
+      expect(parseBoundedMinutes('1', 1, 480)).toBe(1);
+      expect(parseBoundedMinutes(' 25 ', 1, 480)).toBe(25);
+      expect(parseBoundedMinutes('480', 1, 480)).toBe(480);
+      expect(parseBoundedMinutes('0', 1, 480)).toBeNull();
+      expect(parseBoundedMinutes('481', 1, 480)).toBeNull();
+      expect(parseBoundedMinutes('25.5', 1, 480)).toBeNull();
+      expect(parseBoundedMinutes('', 1, 480)).toBeNull();
+
+      // Leisure custom bounds: 1..720
+      expect(parseBoundedMinutes('720', 1, 720)).toBe(720);
+      expect(parseBoundedMinutes('721', 1, 720)).toBeNull();
+
+      // macOS Option+Shift+L inside <input> produces key: 'Ò' with physical code: 'KeyL'
+      expect(
+        isToggleFocusShortcut({
+          metaKey: false,
+          ctrlKey: false,
+          altKey: true,
+          shiftKey: true,
+          code: 'KeyL',
+        }),
+      ).toBe(true);
+      expect(
+        isToggleFocusShortcut({
+          metaKey: true,
+          ctrlKey: false,
+          altKey: true,
+          shiftKey: true,
+          code: 'KeyL',
+        }),
+      ).toBe(false);
+      expect(
+        isToggleFocusShortcut({
+          metaKey: false,
+          ctrlKey: false,
+          altKey: true,
+          shiftKey: false,
+          code: 'KeyL',
+        }),
+      ).toBe(false);
     });
   });
 

@@ -20,6 +20,13 @@ export interface HighRiskSiteRule {
   feedPaths: string[];
 }
 
+/** 页面常驻极简状态条停靠角落 */
+export type PillCorner =
+  | 'top-left'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-right';
+
 export interface UserPreferences {
   /** 首页/搜索过渡宽限期时长（秒），默认 45 */
   gracePeriodSec: number;
@@ -31,6 +38,8 @@ export interface UserPreferences {
   snoozeSec: number;
   /** 完成任务时是否弹出收尾输出卡片，默认 true */
   enableWrapUp: boolean;
+  /** 常驻状态条停靠角落，默认 'bottom-right' */
+  pillCorner?: PillCorner;
 }
 
 /** 1. 用户配置 */
@@ -116,6 +125,8 @@ export interface RuntimeState {
   mode: RuntimeMode;
   /** 休闲模式到期时间戳（ms） */
   leisureEndAt?: number;
+  /** 休闲模式展示语义标签（如「今日结束前」免打扰） */
+  leisureLabel?: 'until_end_of_day';
   /** 专注中会话详情（仅在 focusing 态有效） */
   session?: SessionState;
 }

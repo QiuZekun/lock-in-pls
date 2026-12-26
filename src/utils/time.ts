@@ -99,3 +99,40 @@ export function computeSessionDurationMin(
       : safeNow;
   return Math.max(1, Math.round((effectiveEndAt - session.startedAt) / 60_000));
 }
+
+/**
+ * 校验并解析限定区间内的正整数分钟输入（如专注 1–480 分钟、休闲 1–720 分钟）
+ */
+export function parseBoundedMinutes(
+  raw: string,
+  min: number,
+  max: number,
+): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    return null;
+  }
+  return value;
+}
+
+/**
+ * 判断键盘事件是否命中默认全局专注快捷键 Option+Shift+L / Alt+Shift+L（通过物理按键码 KeyL 规避 macOS Option 组合字符 Ò）
+ */
+export function isToggleFocusShortcut(
+  event: Pick<
+    KeyboardEvent,
+    'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'code'
+  >,
+): boolean {
+  return (
+    !event.metaKey &&
+    !event.ctrlKey &&
+    event.altKey &&
+    event.shiftKey &&
+    event.code === 'KeyL'
+  );
+}

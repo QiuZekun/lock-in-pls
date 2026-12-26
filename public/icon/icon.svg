@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="bg-grad" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111C2E" />
+      <stop offset="55%" stop-color="#090F1D" />
+      <stop offset="100%" stop-color="#020617" />
+    </linearGradient>
+    <radialGradient id="core-glow" cx="64" cy="64" r="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.28" />
+      <stop offset="65%" stop-color="#10B981" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="ring-grad" x1="24" y1="22" x2="104" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="50%" stop-color="#10B981" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+    <linearGradient id="rim-grad" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22" />
+      <stop offset="50%" stop-color="#34D399" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06" />
+    </linearGradient>
+  </defs>
+
+  <!-- Deep obsidian rounded squircle base -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg-grad)" />
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#core-glow)" />
+  <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="url(#rim-grad)" stroke-width="3" />
+
+  <!-- Four symmetric emerald focus-lock reticle arcs (r = 36 around 64,64) -->
+  <!-- Top-Right arc (18° to 72°) -->
+  <path
+    d="M 75.12 29.76 A 36 36 0 0 1 98.24 52.88"
+    stroke="url(#ring-grad)"
+    stroke-width="11"
+    stroke-linecap="round"
+  />
+  <!-- Bottom-Right arc (108° to 162°) -->
+  <path
+    d="M 98.24 75.12 A 36 36 0 0 1 75.12 98.24"
+    stroke="url(#ring-grad)"
+    stroke-width="11"
+    stroke-linecap="round"
+  />
+  <!-- Bottom-Left arc (198° to 252°) -->
+  <path
+    d="M 52.88 98.24 A 36 36 0 0 1 29.76 75.12"
+    stroke="url(#ring-grad)"
+    stroke-width="11"
+    stroke-linecap="round"
+  />
+  <!-- Top-Left arc (288° to 342°) -->
+  <path
+    d="M 29.76 52.88 A 36 36 0 0 1 52.88 29.76"
+    stroke="url(#ring-grad)"
+    stroke-width="11"
+    stroke-linecap="round"
+  />
+
+  <!-- Locked-in emerald target core -->
+  <circle cx="64" cy="64" r="12.5" fill="#34D399" />
+  <circle cx="61" cy="61" r="3.5" fill="#ECFDF5" fill-opacity="0.7" />
+</svg>

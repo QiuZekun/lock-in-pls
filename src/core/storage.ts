@@ -8,6 +8,7 @@ import type {
   ApiConfig,
   HighRiskSiteRule,
   OnTrackRef,
+  PillCorner,
   RuntimeMode,
   RuntimeState,
   SessionLog,
@@ -29,6 +30,12 @@ export interface UserSettingsPatch {
 }
 
 const VALID_RUNTIME_MODES = new Set<RuntimeMode>(['idle', 'focusing', 'leisure']);
+const VALID_PILL_CORNERS = new Set<PillCorner>([
+  'top-left',
+  'top-right',
+  'bottom-left',
+  'bottom-right',
+]);
 
 /** 进程内按存储键串行化锁，防止并发读改写产生覆盖竞态 */
 const keyLocks = new Map<string, Promise<unknown>>();
@@ -135,6 +142,9 @@ export function mergeUserSettings(
         typeof rawPrefs.enableWrapUp === 'boolean'
           ? rawPrefs.enableWrapUp
           : base.preferences.enableWrapUp,
+      pillCorner: VALID_PILL_CORNERS.has(rawPrefs.pillCorner as PillCorner)
+        ? (rawPrefs.pillCorner as PillCorner)
+        : (base.preferences.pillCorner ?? 'bottom-right'),
     },
   };
 }
@@ -284,6 +294,10 @@ export function normalizeRuntimeState(raw: unknown): RuntimeState {
 
   if (typeof raw.leisureEndAt === 'number' && Number.isFinite(raw.leisureEndAt)) {
     state.leisureEndAt = raw.leisureEndAt;
+  }
+
+  if (mode === 'leisure' && raw.leisureLabel === 'until_end_of_day') {
+    state.leisureLabel = 'until_end_of_day';
   }
 
   if (isPlainObject(raw.session)) {

@@ -149,13 +149,14 @@ export const DEFAULT_PRIVACY_RULES: BuiltinPrivacyRules = {
   ],
 };
 
-/** 默认行为偏好（45s 宽限 / 60s 信息流重检 / 30s 软提醒 / 120s 再看2分钟 / 开启收尾） */
+/** 默认行为偏好（45s 宽限 / 60s 信息流重检 / 30s 软提醒 / 120s 再看2分钟 / 开启收尾 / 右下角状态条） */
 export const DEFAULT_PREFERENCES: UserPreferences = {
   gracePeriodSec: 45,
   feedRecheckSec: 60,
   softNudgeSec: 30,
   snoozeSec: 120,
   enableWrapUp: true,
+  pillCorner: 'bottom-right',
 };
 
 /** 默认预设高频意图（PRD 3.1） */
