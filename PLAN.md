@@ -1,6 +1,6 @@
 # lock-in-pls — 分步开发与实施计划（PLAN）
 
-本文档对应 [PRD.md](./PRD.md)（v1.0 MVP），将整个 Chrome 扩展拆解为 **7 个可独立验证的实施阶段（Phase 0 ~ Phase 6）**。遵循「先打通全部核心功能闭环，再集中做 UI 视觉与易用性精修，最后 7 天实景自用」的节奏：完成 **Phase 3** 即可跑通完整防跑偏闭环，**Phase 4** 实现全功能闭环（Feature Complete），**Phase 5** 统一做一轮全局 UI 视觉精修与易用性打磨，**Phase 6** 完成实景联调、Prompt 调优与 7 天自用验收。
+本文档对应 [PRD.md](./PRD.md)（v1.0 MVP），将整个 Chrome 扩展拆解为 **8 个可独立验证的实施阶段（Phase 0 ~ Phase 7）**。遵循「先打通全部核心功能闭环，再集中做 UI 视觉与易用性精修，再迭代开机引导与首页分流，最后 7 天实景自用」的节奏：完成 **Phase 0–4** 实现核心全功能闭环，**Phase 5** 完成全局 UI 视觉与易用性精修，**Phase 6** 落地开机意图询问与门户/刷屏首页分流策略，**Phase 7** 完成全量实景联调、Prompt 调优与 7 天自用验收。
 
 ---
 
@@ -217,18 +217,46 @@ lock-in-pls/
 
 ---
 
-### Phase 6｜实景联调、Prompt 调优与 7 天自用打磨（预计 0.5 天 + 7 天自用）
+### Phase 6｜开机意图询问与高危首页分流策略（预计 0.5–1 天）
 
-**目标**：按 PRD 测试矩阵逐项通关，在真实高频网站打磨防误杀与拉回手感。
+**目标**：落地两项来自真实体验的高价值防遗忘与防误退机制——「浏览器冷启动主动询问意图（三模式可选）」与「可搜索门户首页原地刷新重搜 vs 抖音类纯刷屏强撤离」。
 
-- [ ] **6.1 完整执行 PRD 第 6.2 节 T1–T8 端到端测试矩阵**。
-- [ ] **6.2 高危站点实测适配微调**：
-  - 实测 **B 站、YouTube、X、小红书、淘宝** 五大站点：确认 SPA 切视频时标题提取不拿到上一页旧标题、侧边推荐栏文字不被误抽进正文。
-  - 实测搜索宽限期在各站点搜索框聚焦时的顺延效果。
-- [ ] **6.3 Prompt 误杀/漏拦校准**：
+- [ ] **6.1 扩展数据模型与设置页配置（`state.ts` / `defaults.ts` / `storage.ts` / `options`）**：
+  - `UserPreferences` 新增 `startupPromptMode: 'off' | 'first_web_page' | 'startup_page'`（默认 `'first_web_page'`）；
+  - `HighRiskSiteRule` 新增 `homePolicy?: 'searchable_portal' | 'immersive_feed'`（默认 `searchable_portal`，`douyin.com` 默认 `immersive_feed`）；
+  - `RuntimeState` 新增 `pendingStartupPrompt?: boolean`，`SessionState` 新增 `portalRefreshCountByUrl?: Record<string, number>`；
+  - 在 `Options` 设置页行为偏好中增加「浏览器启动时询问意图」三选一选择器，在高危站点列表中支持逐站切换「可搜索门户」与「纯刷屏强拦截」。
+- [ ] **6.2 浏览器冷启动主动意图询问（`background.ts` / `content/index.tsx` / `entrypoints/startup-prompt/`）**：
+  - 监听 `chrome.runtime.onStartup`：若处于 `idle` 且 `startupPromptMode !== 'off'`，持久化置位 `pendingStartupPrompt = true`；
+  - `first_web_page` 模式：冷启动后若当前激活 Tab 已是普通非隐私网页则立刻下发 `UI_OPEN_INTENT_CARD`（`source: 'startup'`），否则在用户打开首个普通非隐私网页时弹出居中毛玻璃意图卡（带「开启专注」「纯休闲」「这次先跳过」三出口）；
+  - `startup_page` 模式：冷启动时自动打开一次内置轻量毛玻璃开机询问页（`entrypoints/startup-prompt/`），复用 `IntentCard` 视觉风格，用户表态或跳过后自动关闭/切回新标签页，**绝不劫持平时 `Cmd+T` 的原生新标签页**；
+  - 任意入口表态（开启专注 / 开启休闲 / 点击跳过）立即清零 `pendingStartupPrompt`。
+- [ ] **6.3 高危站首页分流判定与原地刷新重搜（`url.ts` / `session-engine.ts` / `FullscreenShield.tsx` / `content/index.tsx`）**：
+  - `classifyPage` 返回 `homePolicy`（除按站点规则外，将 `youtube.com/shorts`、`tiktok.com`、`bilibili.com/v/popular` 等纯刷屏路径显式判为 `immersive_feed`）；
+  - `immersive_feed` 页面零搜索宽限期（`isGraceEligible = false`），直接进入快速语义检测，点击「回到正事」严格执行撤离（情形 A → B → C）；
+  - `searchable_portal` 门户首页（如 B 站 / YouTube / 小红书 / 知乎首页）首次被拦截时，遮罩主按钮动态文案显示 **「刷新首页去搜正事」**，点击调用 `BACK_TO_WORK` 返回 `strategy: 'reload_portal_home'`：记录该首页已刷新次数（`portalRefreshCountByUrl[normUrl] = 1`），原地重置宽限、滚回顶部并刷新页面（刷新完成后尝试平滑聚焦站内搜索框）；
+  - 防无限刷新兜底：同一首页 `portalRefreshCountByUrl[normUrl] >= 1` 时再次被拦截，取消原地刷新豁免，主按钮恢复「回到正事」执行严格撤离。
+- [ ] **6.4 单元测试与计划同步**：
+  - 补充 `url.test.ts`、`session-engine.test.ts`、`intervention.test.ts` 单测，覆盖 `startupPromptMode` 三态流转、`searchable_portal` 首次刷新重搜 vs 第 2 次强制撤离、以及 `douyin.com` / `/shorts` 零豁免撤离；
+  - 勾选 `PLAN.md` Phase 6 复选框。
+
+**Phase 6 验收标准（DoD）**：
+- 完整跑通 PRD 第 6.2 节 **T9（开机意图询问三模式）** 与 **T10（B 站首页首次刷新重搜 + 二次强撤离 vs 抖音零豁免强撤离）**。
+
+---
+
+### Phase 7｜实景联调、Prompt 调优与 7 天自用打磨（预计 0.5 天 + 7 天自用）
+
+**目标**：按 PRD 测试矩阵逐项通关，在真实高频网站打磨防误杀与拉回手感，并收集日常自用中的增量打磨点。
+
+- [ ] **7.1 完整执行 PRD 第 6.2 节 T1–T10 端到端测试矩阵**。
+- [ ] **7.2 高危站点实测适配微调**：
+  - 实测 **B 站、YouTube、X、小红书、淘宝、抖音** 六大站点：确认 SPA 切视频时标题提取不拿到上一页旧标题、侧边推荐栏文字不被误抽进正文。
+  - 实测搜索宽限期在各站点搜索框聚焦时的顺延效果，以及首页刷新重搜后的聚焦体验。
+- [ ] **7.3 Prompt 误杀/漏拦校准**：
   - 收集 10~15 个容易边界模糊的真实页面（如 B 站硬核科普、知乎技术问答、GitHub Discussions、X 技术大佬 thread），微调 Prompt 与正文抽取权重。
-- [ ] **6.4 打包发布本地正式版并开启 7 天 Dogfooding**：
-  - 运行 `pnpm build` 生成稳定包，导入主力浏览器连续使用 7 天，记录所有误杀、卡顿或交互摩擦点作为 v1.1 迭代输入。
+- [ ] **7.4 打包发布本地正式版并开启 7 天 Dogfooding**：
+  - 运行 `pnpm build` 生成稳定包，导入主力浏览器连续使用 7 天，记录所有误杀、卡顿或交互摩擦点作为后续小步迭代输入。
 
 ---
 

@@ -68,7 +68,13 @@ stateDiagram-v2
 #### 触发入口
 1. 点击浏览器工具栏扩展图标（Popup）手动开启；
 2. 触发全局快捷键（默认 `Alt+Shift+L` / Mac `Option+Shift+L`，支持用户在 Chrome 扩展快捷键页自定义）；
-3. `idle` 态下访问高危站点（默认内置 `bilibili.com`、`youtube.com`、`x.com`、`twitter.com`、`xiaohongshu.com`、`taobao.com`、`jd.com`、`zhihu.com`、`weibo.com`、`douyin.com`，支持自定义）。
+3. `idle` 态下访问高危站点（默认内置 `bilibili.com`、`youtube.com`、`x.com`、`twitter.com`、`xiaohongshu.com`、`taobao.com`、`jd.com`、`zhihu.com`、`weibo.com`、`douyin.com`，支持自定义）；
+4. **浏览器冷启动主动询问（`chrome.runtime.onStartup`，可在设置页自由选择模式）**：
+   - 防止刚打开浏览器顺手浏览而忘记开启专注。支持用户在设置页三选一：
+     - **`first_web_page`（默认，零侵入新标签页）**：浏览器冷启动处于 `idle` 态时标记 `pendingStartupPrompt = true`；若当前活动 Tab 已是普通非隐私网页（如开启了「恢复上次会话」）则立即弹出居中毛玻璃意图卡，否则在用户打开任意**首个普通网页**（不限于高危站）时立即弹出；
+     - **`startup_page`（开机即弹，不劫持 `Cmd+T`）**：浏览器刚启动处于 `idle` 态时，自动打开一次内置的轻量毛玻璃「开机意图询问页」，表态后自动切回/关闭，**绝不劫持平时按 `Cmd+T` 的原生新标签页**；
+     - **`off`（关闭）**：浏览器启动时不主动弹窗。
+   - 开机询问卡片提供「填写意图开启专注」「纯休闲（15 分钟 / 30 分钟 / 今日结束前 / 自定义）」与弱化的「这次先跳过」三出口；任选其一即清零本次启动标记，直到下次重启浏览器前不再重复打扰。
 
 #### 意图声明卡片（Shadow DOM 居中/轻量浮卡）
 - **高频意图快选**：展示最近使用过的 5 条历史意图 + 可自定义的常用预设标签（如「查技术报错」「写代码查文档」「看课程视频」），支持一键填入并开始。
@@ -97,13 +103,15 @@ stateDiagram-v2
 2. **页面加载完成或 SPA 路由变更**（`chrome.webNavigation.onHistoryStateUpdated` + Content Script 监听 `popstate` / URL 变更）；
 3. **信息流周期重检**：当用户停留在高危站信息流页面（如 `x.com/home`、`xiaohongshu.com/explore`、`bilibili.com/` 等）且页面处于前台活跃状态，每持续停留或滚动满 **60 秒**，重新采样当前视口可见文本送检一次。
 
-#### 首页与搜索过渡宽限期（防误杀核心机制）
-- **适用范围**：命中高危站点的**首页**（路径为 `/` 或 `/home`、`/explore`）或**搜索结果页**（如 `search.bilibili.com`、`youtube.com/results`、`x.com/search`）。
-- **宽限规则**：
-  - 首次进入上述过渡页面时，启动 **45 秒搜索宽限期**（状态条显示「搜索过渡中」），宽限期内不触发 AI 判定。
-  - 若期间用户聚焦在页面 `<input>` / `<textarea>` 搜索框打字，宽限期自动顺延，绝不打断输入。
-  - 若用户在 45 秒内点击进入具体内容详情页（如 `/video/BV...`、`/watch?v=...`），宽限期结束并立即对目标内容页执行正常检测。
-  - 若 45 秒到期后用户仍停留在首页/混合信息流，则结束宽限期，立即触发一次视口文本 AI 检测；此后进入 **60 秒周期视口重检**。
+#### 首页分流策略与搜索过渡宽限期（防误杀 + 防刷屏核心机制）
+不同高危站点首页的交互性质存在本质差异，系统通过可配置的 **`homePolicy`** 将高危站点首页/信息流分为两类差异化处理（支持在设置页逐站切换）：
+
+1. **`searchable_portal`（可搜索门户首页，默认）**：适用于 `bilibili.com`、`youtube.com`、`x.com`、`twitter.com`、`xiaohongshu.com`、`zhihu.com`、`taobao.com`、`jd.com`、`weibo.com` 等带搜索入口的混合门户首页及搜索结果页。
+   - 首次进入时启动 **45 秒搜索宽限期**（状态条显示「搜索过渡中」），宽限期内不触发 AI 判定；聚焦/在搜索框打字自动顺延；
+   - 45 秒内点进具体内容详情页 → 宽限期结束并立即执行常规内容检测；
+   - 45 秒到期后仍停留在首页/瀑布流 → 结束宽限期，立即触发一次视口文本 AI 检测，并进入 **60 秒周期视口重检**。
+2. **`immersive_feed`（纯沉浸刷屏流）**：适用于 `douyin.com`（打开即全屏自动播短视频）及特定纯刷屏子路径（如 `youtube.com/shorts`、`tiktok.com`、`bilibili.com/v/popular` 等）。
+   - **不享有首页搜索宽限期**（`grace = 0`，直接进入快速语义检测），避免打开即被短视频流吸走。
 
 #### 三层检测漏斗
 
@@ -164,10 +172,15 @@ stateDiagram-v2
 - **界面内容**：
   - 毛玻璃半透明全屏遮罩（高 `z-index` 置于 Shadow DOM 顶层），展示：当前专注意图、AI 一句话理由、本次已专注时长。
   - 提供 **3 个明确动作按钮**：
-    1. **回到正事（主按钮，支持 `Enter` 触发）—— 智能回退逻辑**：
-       - **情形 A（同 Tab 跑偏）**：若当前 Tab 导航栈中记录过最近一个 `on_track` URL（例如在 B 站看教程视频时同 Tab 点进了右侧推荐视频），则直接在该 Tab 跳转回上一个 `on_track` URL，**不关闭当前 Tab**；
-       - **情形 B（跨 Tab 跑偏）**：若当前 Tab 无 `on_track` 历史，但存在其他存活的最近 `on_track` Tab，则**切换激活该 `on_track` Tab 并自动关闭当前跑偏 Tab**；
-       - **情形 C（尚无正事记录）**：不再跳转令人困惑的独立中转页；优先**回退一级（`chrome.tabs.goBack()`）回到跑偏之前的上一个页面**；若当前 Tab 为新开页面无历史可退，则关闭当前跑偏页（或退回新标签页），并由**全局毛玻璃 + 中间正事弹窗（`FullscreenShield`）** 统一承载意图展示与切换（此交互减法优化排入 Phase 5 统一落地，取代早期 `focus-home` 中转页）。
+    1. **回到正事（主按钮，支持 `Enter` 触发）—— 首页分流 + 智能回退逻辑**：
+       - **特例分流｜`searchable_portal` 门户首页首次拦截（原地刷新重搜）**：
+         - 当当前页面属于 `searchable_portal` 类门户首页（如 B 站 / YouTube / 小红书 / 知乎首页）且为**本次会话该首页第 1 次被拦截**时，主按钮文案动态显示为 **「刷新首页去搜正事」**；点击后**不退出/不关闭主页**，而是原地**自动刷新主页 + 滚回顶部 + 重置一次 45s 搜索宽限期（并尝试聚焦站内搜索框）**，把用户从推荐瀑布流拉回搜索起点；
+         - **防无限刷新兜底**：同一首页原地刷新重置**最多豁免 1 次**——若刷新后仍在同一首页瀑布流刷超时触发第 2 次拦截，则取消原地刷新豁免，主按钮恢复「回到正事」执行下方严格撤离逻辑；
+         - **`immersive_feed`（如抖音网页版、YouTube Shorts）零刷新豁免**：刷新只会换下一条短视频继续刷，始终直接执行下方严格撤离逻辑。
+       - **常规严格撤离（情形 A → B → C）**：
+         - **情形 A（同 Tab 跑偏）**：若当前 Tab 导航栈中记录过最近一个 `on_track` URL（例如在 B 站看教程视频时同 Tab 点进了右侧推荐视频），则直接在该 Tab 跳转回上一个 `on_track` URL，**不关闭当前 Tab**；
+         - **情形 B（跨 Tab 跑偏）**：若当前 Tab 无 `on_track` 历史，但存在其他存活的最近 `on_track` Tab，则**切换激活该 `on_track` Tab 并自动关闭当前跑偏 Tab**；
+         - **情形 C（尚无正事记录）**：不再跳转令人困惑的独立中转页；优先**回退一级（`chrome.tabs.goBack()`）回到跑偏之前的上一个页面**；若当前 Tab 为新开页面无历史可退，则关闭当前跑偏页（多 Tab 时）或退回浏览器原生新标签页 `chrome://newtab`（仅剩最后 1 个 Tab 时）。
     2. **这页算正事（次按钮）**：将该页归一化 URL 加入本次会话临时白名单，立即撤除遮罩，记入本次 `on_track` 参考列表，并清零连续跑偏计数。
     3. **再看 2 分钟（次按钮）**：通过 `chrome.alarms` 创建 2 分钟定时器并撤除遮罩；到点时若用户仍在该页（或切回该页），直接再次弹出全屏遮罩。
 
@@ -209,9 +222,10 @@ stateDiagram-v2
    - 快捷服务商预设下拉（OpenAI / Gemini OpenAI-Compat / DeepSeek / OpenRouter / 自定义）
    - `Base URL`、`API Key`（密码框脱敏展示）、`Model Name`
    - **「测试连接」按钮**：发送一条极简探测请求，实时返回成功耗时（如 `成功 · 640ms`）或具体报错信息（401 Key 无效 / 404 模型名错误 / 网络不通）。
-2. **高危站点管理**：管理默认高危域名列表及对应的信息流路径规则（如 `x.com/home`），支持新增、删除与恢复默认。
+2. **高危站点管理**：管理默认高危域名列表、对应的信息流路径规则（如 `x.com/home`）以及**首页分流策略（`可搜索门户` vs `纯刷屏强拦截`，默认仅 `douyin.com` 为纯刷屏强拦截）**，支持新增、逐站切换策略、删除与恢复默认。
 3. **隐私直通管理**：展示内置核心敏感保护说明，并支持自定义添加/移除隐私跳过域名或路径关键词。
 4. **行为偏好**：
+   - **浏览器启动时询问意图**（三选一：`首次访问网页弹出（默认）` / `启动时打开一次询问页` / `关闭`）
    - 首页/搜索宽限期时长（默认 `45s`）
    - 信息流视口重检周期（默认 `60s`）
    - 软提醒倒计时时长（默认 `30s`）
@@ -244,7 +258,7 @@ interface UserSettings {
     apiKey: string;
     model: string;
   };
-  highRiskDomains: HighRiskSiteRule[];   // 含 domain 与 feedPaths（如 ['/','/home','/explore']）
+  highRiskDomains: HighRiskSiteRule[];   // 含 domain、feedPaths 与 homePolicy ('searchable_portal' | 'immersive_feed')
   customPrivacyRules: string[];          // 用户追加的隐私跳过域名/关键词
   presetIntents: string[];               // 自定义高频意图
   recentIntents: string[];               // 最近 5 条使用过的意图
@@ -254,6 +268,8 @@ interface UserSettings {
     softNudgeSec: number;                // 默认 30
     snoozeSec: number;                   // 默认 120
     enableWrapUp: boolean;               // 默认 true
+    pillCorner?: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+    startupPromptMode?: 'off' | 'first_web_page' | 'startup_page'; // 默认 'first_web_page'
   };
 }
 
@@ -261,6 +277,8 @@ interface UserSettings {
 interface RuntimeState {
   mode: 'idle' | 'focusing' | 'leisure';
   leisureEndAt?: number;                 // 休闲模式到期时间戳
+  leisureLabel?: 'until_end_of_day';     // 今日结束前免打扰标识
+  pendingStartupPrompt?: boolean;        // 冷启动待弹出意图询问标记
   session?: {
     id: string;
     intent: string;
@@ -273,6 +291,7 @@ interface RuntimeState {
     passedUrlCache: Record<string, VerdictRecord>; // 非信息流 URL 缓存
     whitelistUrls: string[];             // 用户点「这页算正事」的白名单
     snoozedTabs: Record<number, number>; // tabId -> snooze 到期时间戳
+    portalRefreshCountByUrl?: Record<string, number>; // 各门户首页原地刷新重搜已用次数（防无限刷新）
     onTrackRefs: Array<{ title: string; url: string; visitedAt: number }>; // 收尾附带正事链接
   };
 }
@@ -343,3 +362,5 @@ interface SessionLog {
 | **T6** | 隐私页零触碰 | 专注态打开 `localhost:3000`、Gmail、支付宝或登录页 → 零正文读取、零 AI 请求、零遮罩注入。 |
 | **T7** | 断网 / 错 Key 容错 | 故意填错 API Key 或断网后浏览任意网页 → 5 秒内静默降级 `uncertain` 放行，状态条圆点变灰并提示配置异常，绝不卡死或误拦。 |
 | **T8** | 收尾沉淀与导出 | 点「完成任务」→ 输入 20 字结论、取消勾选 1 条无关链接 → 点击「一键复制 Markdown」与「下载 `.md`」→ 格式干净可直接贴入 Obsidian。 |
+| **T9** | 浏览器开机意图询问 | 分别在设置页切 `first_web_page` 与 `startup_page` 模式重启浏览器：`first_web_page` 进首个普通网页弹毛玻璃询问卡，`startup_page` 启动即弹一次开机询问页且不劫持平时 `Cmd+T`；表态或点跳过后不再重复打扰。 |
+| **T10** | 首页分流（可搜索门户 vs 抖音强撤离） | 在 B 站首页瀑布流刷超时触发遮罩 → 点「刷新首页去搜正事」→ 原地刷新滚回顶部并重置宽限（不退出 B 站）；若再次超时被拦 → 取消刷新豁免强制撤离。而在抖音网页版触发遮罩 → 零宽限、零刷新豁免，点「回到正事」直接撤离离开。 |
