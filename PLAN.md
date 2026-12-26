@@ -251,7 +251,7 @@ lock-in-pls/
 
 - [x] **7.0 Milestone 1 独立 QA 冒烟与边界大体检**：
   - 独立 QA Agent 已完成全量审计并输出《Milestone 1 QA 冒烟与边界排查报告》（发现 1 个 P0、13 个 P1、5 个 P2，均具代码位置与 Chromium 实证复现）。
-- [ ] **7.0-A Milestone 1 核心缺陷修复（后台数据原子性、状态恢复与 LLM 容错）**：
+- [x] **7.0-A Milestone 1 核心缺陷修复（后台数据原子性、状态恢复与 LLM 容错）**：
   - **QA-01 [P0]**：将历史记录按 `session.id` 查重、插入与 100 条裁剪合并至单次 `withKeyLock` 原子写入，并对历史已有重复 ID 保守去重。
   - **QA-02 [P1]**：新增持久化 `RuntimeState.pendingWrapUpSession`，统一所有专注到期入口（含 Worker 初始化/重启），仅在收尾提交或跳过后清除，确保倒计时到期收尾零丢失。
   - **QA-05 [P1]**：`llm.ts` 检测未闭合 `<think>` 思考段与 `finish_reason === 'length'` 截断，禁止将思考草稿中的 JSON 当作正式判定，强制 `uncertain + degraded: true`。

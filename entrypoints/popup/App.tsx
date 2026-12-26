@@ -90,6 +90,7 @@ export function App() {
   // 视图切换：主控面板 vs 最近记录 vs Popup 内嵌收尾
   const [showHistory, setShowHistory] = useState(false);
   const [wrapUpSession, setWrapUpSession] = useState<SessionState | null>(null);
+  const localSavedWrapUpIdRef = useRef<string | null>(null);
 
   // 最近记录交互状态
   const [copiedLogId, setCopiedLogId] = useState<string | null>(null);
@@ -145,11 +146,22 @@ export function App() {
       sendBackgroundMessage({ type: 'GET_SESSION_LOGS' }),
     ]);
     if (stateRes.ok) {
-      setRuntimeState(stateRes.data.runtimeState);
-      setSettings(stateRes.data.settings);
-      if (stateRes.data.settings.api.apiKey.trim()) {
+      const nextRuntime = stateRes.data.runtimeState;
+      const nextSettings = stateRes.data.settings;
+      setRuntimeState(nextRuntime);
+      setSettings(nextSettings);
+      if (nextSettings.api.apiKey.trim()) {
         writeApiGuideDismissed(false);
         setApiGuideDismissed(false);
+      }
+      if (
+        nextRuntime.mode === 'idle' &&
+        nextRuntime.pendingWrapUpSession &&
+        nextSettings.preferences.enableWrapUp
+      ) {
+        const pending = nextRuntime.pendingWrapUpSession;
+        setShowHistory(false);
+        setWrapUpSession((prev) => (prev?.id === pending.id ? prev : pending));
       }
     }
     if (logsRes.ok) {
@@ -164,6 +176,20 @@ export function App() {
     const unsubRuntime = onRuntimeStateChanged((next) => {
       setRuntimeState(next);
       setNow(Date.now());
+      if (next.mode === 'idle' && next.pendingWrapUpSession) {
+        const pending = next.pendingWrapUpSession;
+        setShowHistory(false);
+        setWrapUpSession((prev) => (prev?.id === pending.id ? prev : pending));
+      } else if (!next.pendingWrapUpSession) {
+        setWrapUpSession((prev) => {
+          if (!prev) return null;
+          if (localSavedWrapUpIdRef.current === prev.id) return prev;
+          if (next.mode === 'focusing' && next.session?.id === prev.id) {
+            return prev;
+          }
+          return null;
+        });
+      }
     });
     const unsubSettings = onUserSettingsChanged((next) => {
       setSettings(next);
@@ -422,6 +448,7 @@ export function App() {
     refs,
     sessionSnapshot,
   }: WrapUpSaveInput): Promise<SessionLog> => {
+    localSavedWrapUpIdRef.current = sessionSnapshot.id;
     const res = await sendBackgroundMessage({
       type: 'COMPLETE_FOCUS',
       payload: {
@@ -431,6 +458,7 @@ export function App() {
       },
     });
     if (!res.ok) {
+      localSavedWrapUpIdRef.current = null;
       throw new Error(res.error);
     }
     setRuntimeState(res.data.runtimeState);
@@ -452,6 +480,7 @@ export function App() {
   };
 
   const handleSkipWrapUp = async (sessionSnapshot: SessionState) => {
+    localSavedWrapUpIdRef.current = null;
     const res = await sendBackgroundMessage({
       type: 'COMPLETE_FOCUS',
       payload: {
@@ -672,7 +701,10 @@ export function App() {
             session={wrapUpSession}
             onSave={handleSaveWrapUp}
             onSkip={handleSkipWrapUp}
-            onClose={() => setWrapUpSession(null)}
+            onClose={() => {
+              localSavedWrapUpIdRef.current = null;
+              setWrapUpSession(null);
+            }}
           />
         ) : showHistory ? (
           /* ======================== 最近记录历史面板 ======================== */

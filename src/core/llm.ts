@@ -175,15 +175,64 @@ function extractBalancedJsonObjects(text: string): string[] {
   return candidates;
 }
 
+function stripClosedThinkBlocks(rawContent: string): string {
+  return rawContent.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '');
+}
+
 /**
- * 容错 JSON 提取器：兼容裸 JSON、```json 代码块包裹、<think> 思考标签及前后解释文本
+ * 检测剥离成对 <think>...</think> 后是否仍残留未闭合的 <think> 标签
+ */
+export function hasUnclosedThinkTag(rawContent: string): boolean {
+  const withoutClosed = stripClosedThinkBlocks(rawContent);
+  return /<think\b[^>]*>/i.test(withoutClosed);
+}
+
+function parseCompleteTopLevelVerdict(
+  rawContent: string,
+): { status: VerdictStatus; reason: string } | null {
+  if (hasUnclosedThinkTag(rawContent)) {
+    return null;
+  }
+
+  const stripped = stripClosedThinkBlocks(rawContent).trim();
+  if (!stripped) {
+    return null;
+  }
+
+  try {
+    const direct = tryValidateParsedVerdict(JSON.parse(stripped));
+    if (direct) return direct;
+  } catch {
+    // Try single closed code fence wrapping the top-level JSON
+  }
+
+  const fullFenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(stripped);
+  if (fullFenceMatch?.[1]) {
+    try {
+      const parsed = tryValidateParsedVerdict(
+        JSON.parse(fullFenceMatch[1].trim()),
+      );
+      if (parsed) return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 容错 JSON 提取器：兼容裸 JSON、```json 代码块包裹、<think> 思考标签及前后解释文本；
+ * 若存在未闭合的 <think> 思考段，立即拒绝提取草稿中的 JSON 并返回 null
  */
 export function parseJudgeJsonOutput(
   rawContent: string,
 ): { status: VerdictStatus; reason: string } | null {
-  const stripped = rawContent
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .trim();
+  if (hasUnclosedThinkTag(rawContent)) {
+    return null;
+  }
+
+  const stripped = stripClosedThinkBlocks(rawContent).trim();
 
   if (!stripped) {
     return null;
@@ -226,29 +275,50 @@ export function parseJudgeJsonOutput(
   return null;
 }
 
-function extractMessageContent(data: unknown): string | null {
+interface ExtractedMessagePayload {
+  hasChoice: boolean;
+  content: string | null;
+  finishReason?: string;
+}
+
+function extractMessageContent(data: unknown): ExtractedMessagePayload {
   if (typeof data !== 'object' || data === null) {
-    return null;
+    return { hasChoice: false, content: null };
   }
 
   const choices = (data as Record<string, unknown>).choices;
   if (!Array.isArray(choices) || choices.length === 0) {
-    return null;
+    return { hasChoice: false, content: null };
   }
 
   const firstChoice = choices[0];
   if (typeof firstChoice !== 'object' || firstChoice === null) {
-    return null;
+    return { hasChoice: false, content: null };
   }
+
+  const rawFinishReason = (firstChoice as Record<string, unknown>)
+    .finish_reason;
+  const finishReason =
+    typeof rawFinishReason === 'string' && rawFinishReason.trim().length > 0
+      ? rawFinishReason.trim().toLowerCase()
+      : undefined;
 
   const message = (firstChoice as Record<string, unknown>).message;
   if (typeof message !== 'object' || message === null) {
-    return null;
+    return {
+      hasChoice: true,
+      content: null,
+      ...(finishReason ? { finishReason } : {}),
+    };
   }
 
   const content = (message as Record<string, unknown>).content;
   if (typeof content === 'string') {
-    return content;
+    return {
+      hasChoice: true,
+      content,
+      ...(finishReason ? { finishReason } : {}),
+    };
   }
 
   if (Array.isArray(content)) {
@@ -266,10 +336,18 @@ function extractMessageContent(data: unknown): string | null {
       })
       .filter(Boolean);
 
-    return parts.length > 0 ? parts.join('\n') : null;
+    return {
+      hasChoice: true,
+      content: parts.length > 0 ? parts.join('\n') : null,
+      ...(finishReason ? { finishReason } : {}),
+    };
   }
 
-  return null;
+  return {
+    hasChoice: true,
+    content: null,
+    ...(finishReason ? { finishReason } : {}),
+  };
 }
 
 function degradedVerdict(reason: string, judgedAt: number): VerdictRecord {
@@ -381,9 +459,31 @@ export class ByokOpenAiProvider implements AiJudgeProvider {
         return degradedVerdict('模型返回非 JSON，已默认放行', this.nowFn());
       }
 
-      const content = extractMessageContent(rawBody);
+      const { hasChoice, content, finishReason } =
+        extractMessageContent(rawBody);
+      if (!hasChoice) {
+        return degradedVerdict('模型响应结构异常，已放行', this.nowFn());
+      }
+
+      if (finishReason === 'length') {
+        const completeVerdict =
+          content !== null ? parseCompleteTopLevelVerdict(content) : null;
+        if (!completeVerdict) {
+          return degradedVerdict('模型思考未完成，已默认放行', this.nowFn());
+        }
+        return {
+          status: completeVerdict.status,
+          reason: completeVerdict.reason,
+          judgedAt: this.nowFn(),
+        };
+      }
+
       if (content === null) {
         return degradedVerdict('模型响应结构异常，已放行', this.nowFn());
+      }
+
+      if (hasUnclosedThinkTag(content)) {
+        return degradedVerdict('模型思考未完成，已默认放行', this.nowFn());
       }
 
       const parsed = parseJudgeJsonOutput(content);

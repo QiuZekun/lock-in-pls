@@ -314,6 +314,7 @@ export default defineContentScript({
     };
     let activeIntervention: ActiveInterventionState = { kind: 'none' };
     let wrapUpSession: SessionState | null = null;
+    let localSavedWrapUpId: string | null = null;
 
     let shadowUi: ShadowRootContentScriptUi<Root> | null = null;
     let reactRoot: Root | null = null;
@@ -1210,6 +1211,7 @@ export default defineContentScript({
       refs,
       sessionSnapshot,
     }: WrapUpSaveInput): Promise<SessionLog> => {
+      localSavedWrapUpId = sessionSnapshot.id;
       const res = await sendBackgroundMessage({
         type: 'COMPLETE_FOCUS',
         payload: {
@@ -1219,6 +1221,7 @@ export default defineContentScript({
         },
       });
       if (!res.ok) {
+        localSavedWrapUpId = null;
         throw new Error(res.error);
       }
       applyIncomingRuntimeState(res.data.runtimeState);
@@ -1239,6 +1242,7 @@ export default defineContentScript({
     };
 
     const handleSkipWrapUp = async (sessionSnapshot: SessionState) => {
+      localSavedWrapUpId = null;
       const res = await sendBackgroundMessage({
         type: 'COMPLETE_FOCUS',
         payload: {
@@ -1255,6 +1259,7 @@ export default defineContentScript({
     };
 
     const handleCloseWrapUp = () => {
+      localSavedWrapUpId = null;
       wrapUpSession = null;
       scheduleUiSync();
     };
@@ -1657,6 +1662,21 @@ export default defineContentScript({
       const previousIntent = runtimeState.session?.intent;
       runtimeState = nextState;
 
+      // 若其他标签页或 Popup 已完成/跳过当前待收尾会话，且非本页刚保存待导出状态，自动收起残留收尾弹窗
+      if (wrapUpSession !== null) {
+        const currentWrapId = wrapUpSession.id;
+        const stillActiveFocus =
+          nextState.mode === 'focusing' &&
+          nextState.session?.id === currentWrapId;
+        const stillPendingWrapUp =
+          nextState.pendingWrapUpSession?.id === currentWrapId;
+        const savedLocallyForExport = localSavedWrapUpId === currentWrapId;
+
+        if (!stillActiveFocus && !stillPendingWrapUp && !savedLocallyForExport) {
+          wrapUpSession = null;
+        }
+      }
+
       // 其他标签页已跳过开机意图询问时，同步收起本页打开的开机询问卡片
       if (
         !nextState.pendingStartupPrompt &&
@@ -1738,7 +1758,11 @@ export default defineContentScript({
     };
 
     const checkAndOpenIdlePrompt = async () => {
-      if (ctx.isInvalid || runtimeState.mode !== 'idle') {
+      if (
+        ctx.isInvalid ||
+        runtimeState.mode !== 'idle' ||
+        wrapUpSession !== null
+      ) {
         return;
       }
 
@@ -1847,7 +1871,11 @@ export default defineContentScript({
     });
 
     // 2. 监听 Background 主动下发的 UI 指令与导航/切页检测通知
-    const handleRuntimeMessage = (rawMessage: unknown) => {
+    const handleRuntimeMessage = (
+      rawMessage: unknown,
+      _sender: chrome.runtime.MessageSender,
+      sendResponse: (response?: unknown) => void,
+    ) => {
       if (
         typeof rawMessage !== 'object' ||
         rawMessage === null ||
@@ -1978,10 +2006,12 @@ export default defineContentScript({
         }
         case 'UI_OPEN_WRAP_UP': {
           if (
+            ctx.isInvalid ||
             isCurrentPagePrivacy ||
             isPrivacyUrl(window.location.href, settings.customPrivacyRules)
           ) {
-            return;
+            sendResponse({ delivered: false });
+            return false;
           }
           activeIntervention = { kind: 'none' };
           pillOverride = null;
@@ -1989,9 +2019,11 @@ export default defineContentScript({
           stopAllDetection();
           if (wrapUpSession?.id !== message.payload.session.id) {
             wrapUpSession = message.payload.session;
+            localSavedWrapUpId = null;
           }
           scheduleUiSync();
-          break;
+          sendResponse({ delivered: true });
+          return false;
         }
         case 'UI_TRIGGER_PAGE_CHECK': {
           if (runtimeState.mode !== 'focusing' || !runtimeState.session) {

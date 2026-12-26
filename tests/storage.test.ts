@@ -8,6 +8,8 @@ import {
 } from '../src/constants/defaults';
 import {
   appendSessionLog,
+  appendSessionLogIfAbsent,
+  getPendingKeyLockCount,
   getRuntimeState,
   getSessionLogs,
   getUserSettings,
@@ -17,8 +19,11 @@ import {
   resetRuntimeState,
   resetUserSettings,
   setRuntimeState,
+  setSessionLogs,
+  setUserSettings,
   updateRuntimeState,
   updateUserSettings,
+  withKeyLock,
 } from '../src/core/storage';
 import type { RuntimeState, SessionLog } from '../src/types/state';
 
@@ -521,6 +526,82 @@ describe('chrome.storage.local typed storage wrapper', () => {
         'https://www.bilibili.com/': 1,
       });
     });
+
+    it('[QA-02 / QA-06 / QA-15] persists pendingWrapUpSession & tabLastOnTrackAt cleanly and clears pendingStartupPrompt when startupPromptMode becomes off', async () => {
+      const pendingSession = {
+        id: 'sess-expired-wrapup',
+        intent: '查电路仿真报错',
+        startedAt: 1_700_000_000_000,
+        endAt: 1_700_001_500_000,
+        consecutiveOffTrackCount: 0,
+        nudgeCount: 1,
+        lastOnTrackTabId: 12,
+        tabLastOnTrackUrl: {
+          11: 'https://developer.mozilla.org/en-US/docs/Web',
+          12: 'https://example.com/ltspice',
+        },
+        tabLastOnTrackAt: {
+          11: 1_700_000_100_000,
+          12: 1_700_000_200_000,
+        },
+        passedUrlCache: {},
+        whitelistUrls: [],
+        snoozedTabs: {},
+        onTrackRefs: [
+          {
+            title: 'LTspice 接地参考点排查',
+            url: 'https://example.com/ltspice',
+            visitedAt: 1_700_000_200_000,
+          },
+        ],
+      };
+
+      await setRuntimeState({
+        mode: 'idle',
+        pendingStartupPrompt: true,
+        pendingWrapUpSession: pendingSession,
+      });
+
+      const loadedIdle = await getRuntimeState();
+      expect(loadedIdle.mode).toBe('idle');
+      expect(loadedIdle.pendingStartupPrompt).toBe(true);
+      expect(loadedIdle.pendingWrapUpSession).toEqual(pendingSession);
+      expect(loadedIdle.pendingWrapUpSession?.tabLastOnTrackAt).toEqual({
+        11: 1_700_000_100_000,
+        12: 1_700_000_200_000,
+      });
+
+      // QA-15: updating startupPromptMode to 'off' immediately clears residual pendingStartupPrompt while preserving pendingWrapUpSession
+      await updateUserSettings({
+        preferences: { startupPromptMode: 'off' },
+      });
+      const afterOff = await getRuntimeState();
+      expect(afterOff.pendingStartupPrompt).toBeUndefined();
+      expect(afterOff.pendingWrapUpSession?.id).toBe('sess-expired-wrapup');
+
+      // setUserSettings with startupPromptMode: 'off' also clears pendingStartupPrompt
+      await updateRuntimeState((prev) => ({
+        ...prev,
+        pendingStartupPrompt: true,
+      }));
+      expect((await getRuntimeState()).pendingStartupPrompt).toBe(true);
+      await setUserSettings({
+        ...DEFAULT_USER_SETTINGS,
+        preferences: {
+          ...DEFAULT_PREFERENCES,
+          startupPromptMode: 'off',
+        },
+      });
+      expect((await getRuntimeState()).pendingStartupPrompt).toBeUndefined();
+
+      // Transitioning out of idle strips pendingWrapUpSession
+      const intoLeisure = await setRuntimeState({
+        mode: 'leisure',
+        leisureEndAt: 1_700_002_000_000,
+        pendingWrapUpSession: pendingSession,
+      });
+      expect(intoLeisure.pendingWrapUpSession).toBeUndefined();
+    });
   });
 
   describe('SessionLog persistence & storage change listeners', () => {
@@ -597,6 +678,141 @@ describe('chrome.storage.local typed storage wrapper', () => {
 
       expect(settingsEvents).toEqual(['gemini-2.5-flash']);
       expect(runtimeEvents).toEqual(['leisure']);
+    });
+
+    it('[QA-01] appendSessionLogIfAbsent atomically deduplicates concurrent submissions with 99 existing logs without evicting the earliest record, and cleans legacy duplicate IDs', async () => {
+      const makeLog = (
+        id: string,
+        index: number,
+        takeaway = `结论 ${index}`,
+      ): SessionLog => ({
+        id,
+        intent: `意图 ${index}`,
+        startedAt: 1_700_000_000_000 + index * 60_000,
+        endedAt: 1_700_000_000_000 + index * 60_000 + 30_000,
+        durationMin: 15,
+        takeaway,
+        refs: [{ title: `参考 ${index}`, url: `https://example.com/${index}` }],
+        nudgeCount: 0,
+      });
+
+      // Seed 99 valid historical logs (newest log-099 at index 0, earliest log-001 at index 98)
+      const existing99: SessionLog[] = [];
+      for (let i = 99; i >= 1; i -= 1) {
+        existing99.push(makeLog(`log-${String(i).padStart(3, '0')}`, i));
+      }
+      await setSessionLogs(existing99);
+      expect(await getSessionLogs()).toHaveLength(99);
+
+      // Add a small async delay to chrome.storage.local.get to force realistic concurrent interleaving if unlocked
+      const originalGet = mockStorage.local.get.getMockImplementation()!;
+      mockStorage.local.get.mockImplementation(async (keys) => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return originalGet(keys);
+      });
+
+      const concurrentSubA = makeLog('sess-100', 100, '来自网页收尾弹窗的提交');
+      const concurrentSubB = makeLog('sess-100', 100, '来自 Popup 的并发重复提交');
+
+      const [resA, resB] = await Promise.all([
+        appendSessionLogIfAbsent(concurrentSubA),
+        appendSessionLogIfAbsent(concurrentSubB),
+      ]);
+
+      expect(resA.inserted).toBe(true);
+      expect(resB.inserted).toBe(false);
+      // Second caller receives the canonical already-persisted SessionLog
+      expect(resB.log).toEqual(resA.log);
+      expect(resB.log.takeaway).toBe('来自网页收尾弹窗的提交');
+
+      const finalLogs = await getSessionLogs();
+      expect(finalLogs).toHaveLength(100);
+      expect(finalLogs[0]?.id).toBe('sess-100');
+      expect(finalLogs.filter((item) => item.id === 'sess-100')).toHaveLength(1);
+      // Earliest historical record log-001 MUST NOT be evicted!
+      expect(finalLogs[99]?.id).toBe('log-001');
+
+      // Legacy corrupted storage with duplicate IDs is conservatively deduplicated (preserving newest/first entry & order)
+      mockStorage.setRaw(STORAGE_KEYS.SESSION_LOGS, [
+        makeLog('legacy-dup', 3, '最新保留版'),
+        makeLog('legacy-dup', 2, '旧重复脏数据'),
+        makeLog('legacy-keep', 1, '正常旧记录'),
+      ]);
+
+      const readDeduped = await getSessionLogs();
+      expect(readDeduped.map((item) => item.id)).toEqual([
+        'legacy-dup',
+        'legacy-keep',
+      ]);
+      expect(readDeduped[0]?.takeaway).toBe('最新保留版');
+
+      const cleanupRes = await appendSessionLogIfAbsent(
+        makeLog('legacy-dup', 4, '再次重复提交'),
+      );
+      expect(cleanupRes.inserted).toBe(false);
+      expect(cleanupRes.log.takeaway).toBe('最新保留版');
+      expect(cleanupRes.logs.map((item) => item.id)).toEqual([
+        'legacy-dup',
+        'legacy-keep',
+      ]);
+    });
+
+    it('[QA-11] withKeyLock recovers cleanly after a storage write rejection, cleans lock map references, and emits zero unhandledRejection events', async () => {
+      const unhandledRejections: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandledRejections.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+
+      try {
+        // 1. Direct withKeyLock rejection + queued successor recovery + reference cleanup
+        const failFirst = withKeyLock('test-lock-key', async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          throw new Error('disk-write-failed');
+        });
+        const succeedSecond = withKeyLock('test-lock-key', async () => {
+          return 'recovered-ok';
+        });
+
+        expect(getPendingKeyLockCount()).toBe(1);
+        await expect(failFirst).rejects.toThrow('disk-write-failed');
+        await expect(succeedSecond).resolves.toBe('recovered-ok');
+
+        // Flush macrotask queue so V8/Node would report any orphaned rejected tail promise
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(unhandledRejections).toEqual([]);
+        expect(getPendingKeyLockCount()).toBe(0);
+
+        // 2. Real storage wrapper failure (chrome.storage.local.set fails once) -> subsequent writes succeed normally
+        const originalSet = mockStorage.local.set.getMockImplementation()!;
+        let shouldFailNextSet = true;
+        mockStorage.local.set.mockImplementation(async (items) => {
+          if (shouldFailNextSet) {
+            shouldFailNextSet = false;
+            throw new Error('QuotaExceededError: simulated write failure');
+          }
+          return originalSet(items);
+        });
+
+        await expect(
+          updateUserSettings({ api: { model: 'failed-model' } }),
+        ).rejects.toThrow('QuotaExceededError');
+
+        // Allow microtasks & macrotask turn to settle before next write (exact scenario that triggered unhandled rejection before fix)
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(unhandledRejections).toEqual([]);
+        expect(getPendingKeyLockCount()).toBe(0);
+
+        const recovered = await updateUserSettings({
+          api: { model: 'deepseek-chat' },
+        });
+        expect(recovered.api.model).toBe('deepseek-chat');
+        expect((await getUserSettings()).api.model).toBe('deepseek-chat');
+        expect(getPendingKeyLockCount()).toBe(0);
+        expect(unhandledRejections).toEqual([]);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
     });
   });
 });

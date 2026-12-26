@@ -14,6 +14,7 @@ import {
   handleSoftNudgeExpired,
   handleTabRemoved,
   reconcileExpiredState,
+  retryPendingStartupPageIfNeeded,
   snoozeCurrentPage,
   startFocus,
   startLeisure,
@@ -22,7 +23,12 @@ import {
   testApiConnection,
   whitelistCurrentPage,
 } from '../src/core/session-engine';
-import { getSessionLogs, getUserSettings } from '../src/core/storage';
+import {
+  getRuntimeState,
+  getSessionLogs,
+  getUserSettings,
+  onUserSettingsChanged,
+} from '../src/core/storage';
 import type {
   BackgroundRequestMessage,
   ContentUiCommandMessage,
@@ -68,22 +74,32 @@ async function broadcastRuntimeState(runtimeState: RuntimeState): Promise<void> 
   }
 }
 
-async function broadcastExpiredStateAndWrapUp(
+async function syncExpiredStateAndPendingWrapUp(
   runtimeState: RuntimeState,
+  expired: boolean,
   expiredFocusSession?: SessionState,
+  preferredTabId?: number,
 ): Promise<void> {
-  await broadcastRuntimeState(runtimeState);
-  if (expiredFocusSession) {
-    await dispatchExpiredFocusWrapUp(expiredFocusSession);
+  if (expired) {
+    await broadcastRuntimeState(runtimeState);
+  }
+  const pendingWrapUp =
+    runtimeState.pendingWrapUpSession ??
+    (expired ? expiredFocusSession : undefined);
+  if (pendingWrapUp) {
+    await dispatchExpiredFocusWrapUp(pendingWrapUp, preferredTabId);
   }
 }
 
 async function initializeServiceWorkerState(): Promise<void> {
-  const { runtimeState, expired } = await reconcileExpiredState();
+  const { runtimeState, expired, expiredFocusSession } =
+    await reconcileExpiredState();
   await syncExtensionBadge(runtimeState);
-  if (expired) {
-    await broadcastRuntimeState(runtimeState);
-  }
+  await syncExpiredStateAndPendingWrapUp(
+    runtimeState,
+    expired,
+    expiredFocusSession,
+  );
 }
 
 async function dispatchBackgroundRequest(
@@ -94,12 +110,12 @@ async function dispatchBackgroundRequest(
     case 'GET_STATE': {
       const { snapshot, expired, expiredFocusSession } =
         await getStateSnapshot();
-      if (expired) {
-        void broadcastExpiredStateAndWrapUp(
-          snapshot.runtimeState,
-          expiredFocusSession,
-        );
-      }
+      void syncExpiredStateAndPendingWrapUp(
+        snapshot.runtimeState,
+        expired,
+        expiredFocusSession,
+        sender.tab?.id,
+      );
       return snapshot;
     }
 
@@ -162,9 +178,12 @@ async function dispatchBackgroundRequest(
         runtimeState,
         expiredFocusSession,
       } = await checkIdleHighRisk(message.payload.url);
-      if (expired) {
-        void broadcastExpiredStateAndWrapUp(runtimeState, expiredFocusSession);
-      }
+      void syncExpiredStateAndPendingWrapUp(
+        runtimeState,
+        expired,
+        expiredFocusSession,
+        sender.tab?.id,
+      );
       return {
         shouldPromptIntent,
         ...(matchedDomain ? { matchedDomain } : {}),
@@ -243,9 +262,14 @@ export default defineBackground(() => {
     void (async () => {
       const { runtimeState, expired, expiredFocusSession } =
         await handleBrowserStartup();
-      if (expired) {
-        await broadcastExpiredStateAndWrapUp(runtimeState, expiredFocusSession);
-      } else if (runtimeState.pendingStartupPrompt) {
+      if (expired || runtimeState.pendingWrapUpSession) {
+        await syncExpiredStateAndPendingWrapUp(
+          runtimeState,
+          expired,
+          expiredFocusSession,
+        );
+      }
+      if (!expired && runtimeState.pendingStartupPrompt) {
         await broadcastRuntimeState(runtimeState);
       }
     })();
@@ -255,13 +279,48 @@ export default defineBackground(() => {
     void (async () => {
       const { runtimeState, expired, expiredFocusSession } =
         await handleSessionAlarm(alarm.name);
-      if (expired) {
-        await broadcastExpiredStateAndWrapUp(runtimeState, expiredFocusSession);
+      if (expired || runtimeState.pendingWrapUpSession) {
+        await syncExpiredStateAndPendingWrapUp(
+          runtimeState,
+          expired,
+          expiredFocusSession,
+        );
       }
     })();
   });
 
-  // 切 Tab 激活：按需通知当前激活的前台 Tab 同步状态并触发检测
+  // 当用户将开机询问模式切为 'off' 时，立即清除残留 pendingStartupPrompt 并同步前台
+  onUserSettingsChanged((next, previous) => {
+    if (next.preferences.startupPromptMode === 'off') {
+      void (async () => {
+        const current = await getRuntimeState();
+        if (
+          current.pendingStartupPrompt ||
+          previous.preferences.startupPromptMode !== 'off'
+        ) {
+          const updated = await dismissStartupPrompt();
+          if (current.pendingStartupPrompt && !updated.pendingStartupPrompt) {
+            await broadcastRuntimeState(updated);
+          }
+        }
+      })();
+    }
+  });
+
+  // 冷启动窗口尚未就绪导致 startup-prompt.html 未能创建时，在首个窗口/标签页创建时执行有界重试
+  if (chrome.windows?.onCreated) {
+    chrome.windows.onCreated.addListener(() => {
+      void retryPendingStartupPageIfNeeded();
+    });
+  }
+
+  if (chrome.tabs?.onCreated) {
+    chrome.tabs.onCreated.addListener(() => {
+      void retryPendingStartupPageIfNeeded();
+    });
+  }
+
+  // 切 Tab 激活：按需通知当前激活的前台 Tab 同步状态、投递待收尾快照并触发检测
   if (chrome.tabs?.onActivated) {
     chrome.tabs.onActivated.addListener((activeInfo) => {
       void (async () => {
@@ -271,11 +330,25 @@ export default defineBackground(() => {
             settings,
           ] = await Promise.all([reconcileExpiredState(), getUserSettings()]);
 
-          if (expired) {
-            await broadcastExpiredStateAndWrapUp(
+          if (expired || runtimeState.pendingWrapUpSession) {
+            await syncExpiredStateAndPendingWrapUp(
               runtimeState,
+              expired,
               expiredFocusSession,
+              activeInfo.tabId,
             );
+            if (expired) {
+              return;
+            }
+          }
+
+          if (
+            runtimeState.mode === 'idle' &&
+            runtimeState.pendingStartupPrompt &&
+            (settings.preferences.startupPromptMode ?? 'first_web_page') ===
+              'startup_page'
+          ) {
+            await retryPendingStartupPageIfNeeded();
             return;
           }
 
@@ -327,12 +400,16 @@ export default defineBackground(() => {
       void (async () => {
         const { runtimeState, expired, expiredFocusSession } =
           await reconcileExpiredState();
-        if (expired) {
-          await broadcastExpiredStateAndWrapUp(
+        if (expired || runtimeState.pendingWrapUpSession) {
+          await syncExpiredStateAndPendingWrapUp(
             runtimeState,
+            expired,
             expiredFocusSession,
+            details.tabId,
           );
-          return;
+          if (expired) {
+            return;
+          }
         }
 
         if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
