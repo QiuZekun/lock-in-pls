@@ -100,10 +100,20 @@ export function StatusPill({
 
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
+  const suppressClickTimerRef = useRef<number | null>(null);
   const expiredNotifiedRef = useRef(false);
   const suppressClickRef = useRef(false);
   const pendingFlipRectRef = useRef<DOMRect | null>(null);
   const snapCleanupTimerRef = useRef<number | null>(null);
+
+  const clearSuppressClickTimer = () => {
+    if (suppressClickTimerRef.current !== null) {
+      window.clearTimeout(suppressClickTimerRef.current);
+      suppressClickTimerRef.current = null;
+    }
+  };
 
   // 同步外部存储变更的角落位置
   useEffect(() => {
@@ -111,9 +121,21 @@ export function StatusPill({
   }, [corner]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      if (activeDragCleanupRef.current) {
+        activeDragCleanupRef.current();
+        activeDragCleanupRef.current = null;
+      }
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current);
+        suppressClickTimerRef.current = null;
+      }
+      suppressClickRef.current = false;
       if (snapCleanupTimerRef.current !== null) {
         window.clearTimeout(snapCleanupTimerRef.current);
+        snapCleanupTimerRef.current = null;
       }
     };
   }, []);
@@ -241,9 +263,15 @@ export function StatusPill({
   }, [menuOpen, editing]);
 
   const handlePillPointerDown = (e: ReactPointerEvent<HTMLElement>) => {
-    if (e.button !== 0) return;
-    const rootEl = rootRef.current;
-    if (!rootEl) return;
+    if (e.button !== 0 || !mountedRef.current) return;
+    const currentRoot = rootRef.current;
+    if (!currentRoot) return;
+    const rootEl: HTMLDivElement = currentRoot;
+
+    if (activeDragCleanupRef.current) {
+      activeDragCleanupRef.current();
+      activeDragCleanupRef.current = null;
+    }
 
     if (snapCleanupTimerRef.current !== null) {
       window.clearTimeout(snapCleanupTimerRef.current);
@@ -256,8 +284,48 @@ export function StatusPill({
     const startY = e.clientY;
     const startRect = rootEl.getBoundingClientRect();
     let dragging = false;
+    let cleaned = false;
 
-    const handlePointerMove = (moveEv: globalThis.PointerEvent) => {
+    const removeWindowDragListeners = () => {
+      window.removeEventListener('pointermove', handlePointerMove, true);
+      window.removeEventListener('pointerup', finishPointerDrag, true);
+      window.removeEventListener('pointercancel', cancelPointerDrag, true);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+
+    const cleanupDragResources = (options?: {
+      keepSuppressClickDelay?: boolean;
+    }) => {
+      if (cleaned) return;
+      cleaned = true;
+      removeWindowDragListeners();
+      if (activeDragCleanupRef.current === abortActiveDrag) {
+        activeDragCleanupRef.current = null;
+      }
+      if (!options?.keepSuppressClickDelay) {
+        clearSuppressClickTimer();
+        suppressClickRef.current = false;
+      }
+    };
+
+    const abortActiveDrag = () => {
+      const wasDragging = dragging;
+      dragging = false;
+      cleanupDragResources({ keepSuppressClickDelay: false });
+      if (rootRef.current) {
+        rootRef.current.style.transition = '';
+        rootRef.current.style.transform = '';
+      }
+      if (wasDragging && mountedRef.current) {
+        setIsDragging(false);
+      }
+    };
+
+    function handlePointerMove(moveEv: globalThis.PointerEvent) {
+      if (cleaned || !mountedRef.current) {
+        abortActiveDrag();
+        return;
+      }
       const rawDx = moveEv.clientX - startX;
       const rawDy = moveEv.clientY - startY;
 
@@ -295,19 +363,35 @@ export function StatusPill({
       const dy = clampedTop - startRect.top;
       rootEl.style.transition = 'none';
       rootEl.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
-    };
+    }
 
-    const finishPointerDrag = (endEv: globalThis.PointerEvent) => {
-      window.removeEventListener('pointermove', handlePointerMove, true);
-      window.removeEventListener('pointerup', finishPointerDrag, true);
-      window.removeEventListener('pointercancel', finishPointerDrag, true);
+    function cancelPointerDrag() {
+      abortActiveDrag();
+    }
 
-      if (!dragging) {
+    function handleWindowBlur() {
+      abortActiveDrag();
+    }
+
+    function finishPointerDrag(endEv: globalThis.PointerEvent) {
+      if (cleaned || !mountedRef.current) {
+        abortActiveDrag();
         return;
       }
 
+      const wasDragging = dragging;
+      dragging = false;
+
+      if (!wasDragging) {
+        cleanupDragResources({ keepSuppressClickDelay: false });
+        return;
+      }
+
+      cleanupDragResources({ keepSuppressClickDelay: true });
       setIsDragging(false);
-      window.setTimeout(() => {
+      clearSuppressClickTimer();
+      suppressClickTimerRef.current = window.setTimeout(() => {
+        suppressClickTimerRef.current = null;
         suppressClickRef.current = false;
       }, 80);
 
@@ -325,6 +409,10 @@ export function StatusPill({
         window.innerWidth,
         window.innerHeight,
       );
+
+      if (!mountedRef.current) {
+        return;
+      }
 
       if (targetCorner !== activeCorner) {
         pendingFlipRectRef.current = dropRect;
@@ -345,11 +433,13 @@ export function StatusPill({
         rootEl.style.transition = '';
         rootEl.style.transform = '';
       }
-    };
+    }
 
+    activeDragCleanupRef.current = abortActiveDrag;
     window.addEventListener('pointermove', handlePointerMove, true);
     window.addEventListener('pointerup', finishPointerDrag, true);
-    window.addEventListener('pointercancel', finishPointerDrag, true);
+    window.addEventListener('pointercancel', cancelPointerDrag, true);
+    window.addEventListener('blur', handleWindowBlur);
   };
 
   const timeText =

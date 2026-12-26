@@ -13,6 +13,14 @@ import {
 import type { UserSettings } from '../../src/types/state';
 import { mergeIntentSuggestions } from '../../src/utils/time';
 
+export const PREVIEW_EXIT_DELAY_MS = 320;
+
+export function isStartupPromptPreviewMode(
+  search: string = typeof window !== 'undefined' ? window.location.search : '',
+): boolean {
+  return new URLSearchParams(search).get('preview') === '1';
+}
+
 /**
  * 完成表态（专注 / 纯休闲 / 跳过）后退出开机询问页：
  * - 若当前窗口还有其他标签页，直接关闭本页回到原标签页；
@@ -21,17 +29,23 @@ import { mergeIntentSuggestions } from '../../src/utils/time';
 async function exitStartupPromptTab(): Promise<void> {
   try {
     const currentTab =
+      typeof chrome !== 'undefined' &&
       typeof chrome.tabs?.getCurrent === 'function'
         ? await chrome.tabs.getCurrent()
         : undefined;
 
     const windowTabs =
-      typeof currentTab?.windowId === 'number'
-        ? await chrome.tabs.query({ windowId: currentTab.windowId })
-        : await chrome.tabs.query({ currentWindow: true });
+      typeof chrome !== 'undefined' && typeof chrome.tabs?.query === 'function'
+        ? typeof currentTab?.windowId === 'number'
+          ? await chrome.tabs.query({ windowId: currentTab.windowId })
+          : await chrome.tabs.query({ currentWindow: true })
+        : [];
 
     if (windowTabs.length > 1) {
-      if (typeof currentTab?.id === 'number') {
+      if (
+        typeof currentTab?.id === 'number' &&
+        typeof chrome.tabs?.remove === 'function'
+      ) {
         await chrome.tabs.remove(currentTab.id);
         return;
       }
@@ -39,7 +53,11 @@ async function exitStartupPromptTab(): Promise<void> {
       return;
     }
 
-    if (typeof currentTab?.id === 'number') {
+    if (
+      windowTabs.length === 1 &&
+      typeof currentTab?.id === 'number' &&
+      typeof chrome.tabs?.update === 'function'
+    ) {
       await chrome.tabs.update(currentTab.id, { url: 'chrome://newtab' });
       return;
     }
@@ -51,10 +69,13 @@ async function exitStartupPromptTab(): Promise<void> {
 }
 
 export function App() {
+  const isPreview = useMemo(() => isStartupPromptPreviewMode(), []);
   const [loaded, setLoaded] = useState(false);
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_USER_SETTINGS);
+  const [previewFeedback, setPreviewFeedback] = useState<string | null>(null);
   const exitingRef = useRef(false);
   const openedForColdStartupRef = useRef(false);
+  const previewExitTimerRef = useRef<number | null>(null);
 
   const finishAndExit = useCallback(async () => {
     if (exitingRef.current) return;
@@ -62,8 +83,56 @@ export function App() {
     await exitStartupPromptTab();
   }, []);
 
+  const completePreviewDemo = useCallback(
+    (feedbackText: string) => {
+      if (exitingRef.current || previewExitTimerRef.current !== null) {
+        return;
+      }
+      setPreviewFeedback(feedbackText);
+      previewExitTimerRef.current = window.setTimeout(() => {
+        previewExitTimerRef.current = null;
+        void finishAndExit();
+      }, PREVIEW_EXIT_DELAY_MS);
+    },
+    [finishAndExit],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (previewExitTimerRef.current !== null) {
+        window.clearTimeout(previewExitTimerRef.current);
+        previewExitTimerRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     let mounted = true;
+
+    if (isPreview) {
+      // 纯沙盒预览模式：仅只读加载建议标签配置，绝不发送后台状态消息，也不随外部运行态变化自动关闭
+      void (async () => {
+        try {
+          const localSettings = await getUserSettings();
+          if (!mounted) return;
+          setSettings(localSettings);
+        } catch {
+          // Fallback to DEFAULT_USER_SETTINGS in restricted environments
+        }
+        if (mounted) {
+          setLoaded(true);
+        }
+      })();
+
+      const unsubSettings = onUserSettingsChanged((next) => {
+        setSettings(next);
+      });
+
+      return () => {
+        mounted = false;
+        unsubSettings();
+      };
+    }
 
     void (async () => {
       const stateRes = await sendBackgroundMessage({ type: 'GET_STATE' });
@@ -101,7 +170,7 @@ export function App() {
       unsubSettings();
       unsubRuntime();
     };
-  }, [finishAndExit]);
+  }, [finishAndExit, isPreview]);
 
   const suggestions = useMemo(
     () =>
@@ -110,6 +179,13 @@ export function App() {
   );
 
   const handleStartFocus = async (intent: string, durationMin?: number) => {
+    if (isPreview) {
+      completePreviewDemo(
+        `预览演示：已模拟开启专注「${intent}」，不会影响当前真实状态，正在关闭预览页...`,
+      );
+      return;
+    }
+
     const res = await sendBackgroundMessage({
       type: 'START_FOCUS',
       payload: {
@@ -124,6 +200,13 @@ export function App() {
   };
 
   const handleStartLeisure = async (options: StartLeisureRequest) => {
+    if (isPreview) {
+      completePreviewDemo(
+        '预览演示：已模拟开启纯休闲，不会影响当前真实状态，正在关闭预览页...',
+      );
+      return;
+    }
+
     const res = await sendBackgroundMessage({
       type: 'START_LEISURE',
       payload: options,
@@ -135,6 +218,13 @@ export function App() {
   };
 
   const handleDismiss = () => {
+    if (isPreview) {
+      completePreviewDemo(
+        '预览演示：已模拟跳过询问，不会影响当前真实状态，正在关闭预览页...',
+      );
+      return;
+    }
+
     void (async () => {
       await sendBackgroundMessage({ type: 'DISMISS_STARTUP_PROMPT' });
       await finishAndExit();
@@ -151,7 +241,7 @@ export function App() {
 
       <div className="relative z-10 flex w-full max-w-[444px] flex-col items-center">
         {/* 品牌顶栏标识 */}
-        <div className="mb-6 flex items-center gap-2.5">
+        <div className="mb-5 flex items-center gap-2.5">
           <img
             src="/icon/32.png"
             alt=""
@@ -164,6 +254,24 @@ export function App() {
           </span>
           <span className="text-xs text-slate-500">· 意图专注助手</span>
         </div>
+
+        {/* 预览沙盒模式顶部温和提示条 */}
+        {isPreview && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mb-4 w-full rounded-2xl border border-amber-400/35 bg-amber-500/10 px-4 py-2.5 text-center text-xs leading-relaxed text-amber-200"
+          >
+            <p className="font-medium text-amber-300">
+              预览模式 · 操作仅演示交互，不会影响当前专注或休闲状态
+            </p>
+            {previewFeedback && (
+              <p className="mt-1 font-medium text-emerald-300">
+                {previewFeedback}
+              </p>
+            )}
+          </div>
+        )}
 
         {loaded ? (
           <IntentCard
@@ -181,7 +289,9 @@ export function App() {
         )}
 
         <p className="mt-5 text-center text-xs text-slate-500">
-          表态或跳过后本页将自动关闭 · 不会劫持平时的新标签页
+          {isPreview
+            ? '预览沙盒演示中 · 点击任一操作后将关闭当前预览标签页'
+            : '表态或跳过后本页将自动关闭 · 不会劫持平时的新标签页'}
         </p>
       </div>
     </main>

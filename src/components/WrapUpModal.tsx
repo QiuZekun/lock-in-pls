@@ -68,6 +68,8 @@ export function WrapUpModal({
     computeSessionDurationMin(session),
   );
 
+  const modalBackdropRef = useRef<HTMLDivElement>(null);
+  const modalCardRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const copyBtnRef = useRef<HTMLButtonElement>(null);
   const downloadBtnRef = useRef<HTMLButtonElement>(null);
@@ -128,8 +130,45 @@ export function WrapUpModal({
     };
   }, [phase]);
 
+  // 模态框外层冒泡阶段阻断原生 keypress 事件泄漏至宿主页
+  useEffect(() => {
+    if (isEmbedded) return;
+    const container = modalBackdropRef.current ?? modalCardRef.current;
+    if (!container) return;
+
+    const stopNativeKeypress = (event: globalThis.KeyboardEvent) => {
+      event.stopPropagation();
+    };
+    container.addEventListener('keypress', stopNativeKeypress);
+    return () => {
+      container.removeEventListener('keypress', stopNativeKeypress);
+    };
+  }, [isEmbedded]);
+
   // 全局键盘快捷键与宿主页隔离（阶段 B 支持 Esc / Enter 关闭；浮层模式下阻断宿主页快捷键）
   useEffect(() => {
+    const isEventInsideModal = (event: Event): boolean => {
+      const path =
+        typeof event.composedPath === 'function' ? event.composedPath() : [];
+      const cardEl = modalCardRef.current;
+      if (
+        cardEl &&
+        (path.includes(cardEl) ||
+          (event.target instanceof Node && cardEl.contains(event.target)))
+      ) {
+        return true;
+      }
+      const backdropEl = modalBackdropRef.current;
+      if (
+        backdropEl &&
+        (path.includes(backdropEl) ||
+          (event.target instanceof Node && backdropEl.contains(event.target)))
+      ) {
+        return true;
+      }
+      return false;
+    };
+
     const handleWindowKeyDown = (event: globalThis.KeyboardEvent) => {
       const hasModifier = event.metaKey || event.ctrlKey || event.altKey;
 
@@ -168,12 +207,17 @@ export function WrapUpModal({
           inputRef.current?.focus();
           return;
         }
-        event.stopPropagation();
+
+        // 来自模态框内部（如 inputRef）的按键不在 window 捕获阶段截断，使 Shadow DOM 内 React onKeyDown 正常响应 Enter 保存；
+        // 模态框内部元素按键统一在容器冒泡阶段阻断，避免触发宿主页快捷键。
+        if (!isEventInsideModal(event)) {
+          event.stopPropagation();
+        }
       }
     };
 
     const handleWindowKeyUpOrPress = (event: globalThis.KeyboardEvent) => {
-      if (!isEmbedded) {
+      if (!isEmbedded && !isEventInsideModal(event)) {
         event.stopPropagation();
       }
     };
@@ -289,10 +333,27 @@ export function WrapUpModal({
     e.stopPropagation();
   };
 
+  const handleCardKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
+    e.stopPropagation();
+    if (
+      phase === 'edit' &&
+      e.key === 'Enter' &&
+      !e.nativeEvent.isComposing &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !(e.target instanceof HTMLButtonElement)
+    ) {
+      e.preventDefault();
+      void handleSave();
+    }
+  };
+
   const cardBody = (
     <div
+      ref={modalCardRef}
       onClick={(e) => e.stopPropagation()}
-      onKeyDown={stopKeyBubble}
+      onKeyDown={handleCardKeyDown}
       onKeyUp={stopKeyBubble}
       className={
         isEmbedded
@@ -553,9 +614,12 @@ export function WrapUpModal({
 
   return (
     <div
+      ref={modalBackdropRef}
       role="dialog"
       aria-modal="true"
       aria-label="专注收尾沉淀与 Markdown 导出"
+      onKeyDown={stopKeyBubble}
+      onKeyUp={stopKeyBubble}
       onClick={(e) => {
         e.stopPropagation();
         if (phase === 'export') {

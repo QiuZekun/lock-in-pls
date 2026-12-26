@@ -1,0 +1,795 @@
+// @vitest-environment happy-dom
+import React, { act } from 'react';
+import ReactDOM, { type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App as OptionsApp } from '../entrypoints/options/App';
+import {
+  App as StartupPromptApp,
+  PREVIEW_EXIT_DELAY_MS,
+} from '../entrypoints/startup-prompt/App';
+import { StatusPill } from '../src/components/StatusPill';
+import { WrapUpModal } from '../src/components/WrapUpModal';
+import {
+  DEFAULT_USER_SETTINGS,
+  STORAGE_KEYS,
+} from '../src/constants/defaults';
+import type { BackgroundRequestMessage } from '../src/types/messages';
+import type { RuntimeState, SessionLog, SessionState } from '../src/types/state';
+
+(
+  globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+
+type StorageChangeListener = (
+  changes: Record<string, chrome.storage.StorageChange>,
+  areaName: string,
+) => void;
+
+function createSessionFixture(overrides?: Partial<SessionState>): SessionState {
+  return {
+    id: 'sess-ui-test-1',
+    intent: '排查 LTspice 仿真收敛报错',
+    startedAt: 1_700_000_000_000,
+    endAt: 1_700_001_800_000,
+    consecutiveOffTrackCount: 0,
+    nudgeCount: 1,
+    tabLastOnTrackUrl: {},
+    passedUrlCache: {},
+    whitelistUrls: [],
+    snoozedTabs: {},
+    onTrackRefs: [
+      {
+        title: 'LTspice Timestep Too Small 排查指南',
+        url: 'https://example.com/ltspice-fix',
+        visitedAt: 1_700_000_100_000,
+      },
+      {
+        title: '运放电路稳定性分析教程',
+        url: 'https://www.bilibili.com/video/BV1opamp',
+        visitedAt: 1_700_000_200_000,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function installMockChromeEnv(options?: {
+  initialRuntimeState?: RuntimeState;
+}) {
+  let store: Record<string, unknown> = {
+    [STORAGE_KEYS.USER_SETTINGS]: structuredClone(DEFAULT_USER_SETTINGS),
+    [STORAGE_KEYS.RUNTIME_STATE]: structuredClone(
+      options?.initialRuntimeState ?? {
+        mode: 'idle',
+        pendingStartupPrompt: true,
+      },
+    ),
+  };
+
+  const storageListeners = new Set<StorageChangeListener>();
+  const sentMessages: BackgroundRequestMessage[] = [];
+
+  const emitStorageChange = (
+    changes: Record<string, chrome.storage.StorageChange>,
+  ) => {
+    for (const listener of storageListeners) {
+      listener(changes, 'local');
+    }
+  };
+
+  const local = {
+    get: vi.fn(async (keys?: string | string[] | null) => {
+      if (!keys) return structuredClone(store);
+      if (typeof keys === 'string') {
+        return keys in store ? { [keys]: structuredClone(store[keys]) } : {};
+      }
+      const out: Record<string, unknown> = {};
+      for (const k of keys) {
+        if (k in store) out[k] = structuredClone(store[k]);
+      }
+      return out;
+    }),
+    set: vi.fn(async (items: Record<string, unknown>) => {
+      const changes: Record<string, chrome.storage.StorageChange> = {};
+      for (const [k, v] of Object.entries(items)) {
+        changes[k] = {
+          oldValue: k in store ? structuredClone(store[k]) : undefined,
+          newValue: structuredClone(v),
+        };
+        store[k] = structuredClone(v);
+      }
+      emitStorageChange(changes);
+    }),
+  };
+
+  const tabsCreate = vi.fn(async (_props: chrome.tabs.CreateProperties) => ({
+    id: 99,
+    windowId: 1,
+  }));
+  const tabsRemove = vi.fn(async (_tabId: number) => undefined);
+  const tabsUpdate = vi.fn(async (_tabId: number, _props: unknown) => ({}));
+  const tabsGetCurrent = vi.fn(async () => ({ id: 77, windowId: 1 }));
+  const tabsQuery = vi.fn(async () => [
+    { id: 10, windowId: 1, url: 'chrome-extension://test-id/options.html' },
+    {
+      id: 77,
+      windowId: 1,
+      url: 'chrome-extension://test-id/startup-prompt.html?preview=1',
+    },
+  ]);
+
+  const sendMessage = vi.fn(async (msg: BackgroundRequestMessage) => {
+    sentMessages.push(msg);
+    if (msg.type === 'GET_STATE') {
+      return {
+        ok: true,
+        data: {
+          runtimeState: structuredClone(store[STORAGE_KEYS.RUNTIME_STATE]),
+          settings: structuredClone(store[STORAGE_KEYS.USER_SETTINGS]),
+        },
+      };
+    }
+    return {
+      ok: true,
+      data: {
+        runtimeState: structuredClone(store[STORAGE_KEYS.RUNTIME_STATE]),
+      },
+    };
+  });
+
+  vi.stubGlobal('chrome', {
+    storage: {
+      local,
+      onChanged: {
+        addListener: vi.fn((fn: StorageChangeListener) => {
+          storageListeners.add(fn);
+        }),
+        removeListener: vi.fn((fn: StorageChangeListener) => {
+          storageListeners.delete(fn);
+        }),
+      },
+    },
+    runtime: {
+      id: 'test-ext-id',
+      getURL: vi.fn((path: string) => `chrome-extension://test-ext-id/${path}`),
+      sendMessage,
+    },
+    tabs: {
+      create: tabsCreate,
+      remove: tabsRemove,
+      update: tabsUpdate,
+      getCurrent: tabsGetCurrent,
+      query: tabsQuery,
+    },
+  });
+
+  return {
+    local,
+    sentMessages,
+    sendMessage,
+    tabsCreate,
+    tabsRemove,
+    tabsUpdate,
+    emitRuntimeStateChange(nextState: RuntimeState) {
+      const prev = structuredClone(store[STORAGE_KEYS.RUNTIME_STATE]);
+      store[STORAGE_KEYS.RUNTIME_STATE] = structuredClone(nextState);
+      emitStorageChange({
+        [STORAGE_KEYS.RUNTIME_STATE]: {
+          oldValue: prev,
+          newValue: structuredClone(nextState),
+        },
+      });
+    },
+    clearStore() {
+      store = {};
+    },
+  };
+}
+
+function setInputValue(input: HTMLInputElement, nextValue: string) {
+  const nativeSetter = Object.getOwnPropertyDescriptor(
+    window.HTMLInputElement.prototype,
+    'value',
+  )?.set;
+  if (nativeSetter) {
+    nativeSetter.call(input, nextValue);
+  } else {
+    input.value = nextValue;
+  }
+  input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+}
+
+describe('Phase 7.0-B UI Interactions & Preview Sandbox Regression (QA-03 / QA-04 / QA-17)', () => {
+  const activeRoots: Array<{ root: Root; host: HTMLElement }> = [];
+
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    window.location.href = 'https://www.bilibili.com/video/BV1test';
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    while (activeRoots.length > 0) {
+      const entry = activeRoots.pop()!;
+      await act(async () => {
+        entry.root.unmount();
+      });
+      entry.host.remove();
+    }
+    vi.unstubAllGlobals();
+  });
+
+  function mountInDom(element: React.ReactElement) {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = ReactDOM.createRoot(container);
+    activeRoots.push({ root, host: container });
+    return { container, root };
+  }
+
+  function mountInShadowDom(element: React.ReactElement) {
+    const shadowHost = document.createElement('lock-in-pls-ui');
+    document.documentElement.appendChild(shadowHost);
+    const shadowRoot = shadowHost.attachShadow({ mode: 'open' });
+    const shadowContainer = document.createElement('div');
+    const mountEl = document.createElement('div');
+    mountEl.setAttribute('data-lock-in-pls-root', 'true');
+    shadowContainer.appendChild(mountEl);
+    shadowRoot.appendChild(shadowContainer);
+    const root = ReactDOM.createRoot(mountEl);
+    activeRoots.push({ root, host: shadowHost });
+    return { shadowHost, shadowRoot, shadowContainer, mountEl, root };
+  }
+
+  describe('[QA-03] Options "预览询问页" & startup-prompt.html?preview=1 pure sandbox isolation', () => {
+    it('opens startup-prompt.html?preview=1 from Options preview button', async () => {
+      const env = installMockChromeEnv();
+      window.location.href = 'chrome-extension://test-ext-id/options.html';
+
+      const { container, root } = mountInDom(<OptionsApp />);
+      await act(async () => {
+        root.render(<OptionsApp />);
+      });
+
+      const previewBtn = Array.from(container.querySelectorAll('button')).find(
+        (btn) => btn.textContent?.includes('预览询问页'),
+      );
+      expect(previewBtn).toBeDefined();
+
+      await act(async () => {
+        previewBtn!.click();
+      });
+
+      expect(env.tabsCreate).toHaveBeenCalledTimes(1);
+      expect(env.tabsCreate).toHaveBeenCalledWith({
+        url: 'chrome-extension://test-ext-id/startup-prompt.html?preview=1',
+        active: true,
+      });
+    });
+
+    it('renders preview banner, ignores external onRuntimeStateChanged, and performs zero background state mutations on Start Focus / Start Leisure / Skip', async () => {
+      vi.useFakeTimers();
+
+      for (const actionKind of ['focus', 'leisure', 'skip'] as const) {
+        const env = installMockChromeEnv({
+          initialRuntimeState: {
+            mode: 'focusing',
+            session: createSessionFixture(),
+          },
+        });
+        window.location.href =
+          'chrome-extension://test-ext-id/startup-prompt.html?preview=1';
+
+        const { container, root } = mountInDom(<StartupPromptApp />);
+        await act(async () => {
+          root.render(<StartupPromptApp />);
+        });
+
+        // 1. Shows clear preview mode banner
+        expect(container.textContent).toContain(
+          '预览模式 · 操作仅演示交互，不会影响当前专注或休闲状态',
+        );
+
+        // 2. External runtime state transitions MUST NOT auto-close the preview tab
+        await act(async () => {
+          env.emitRuntimeStateChange({
+            mode: 'idle',
+            pendingStartupPrompt: false,
+          });
+          env.emitRuntimeStateChange({
+            mode: 'leisure',
+            leisureEndAt: Date.now() + 900_000,
+          });
+        });
+        expect(env.tabsRemove).not.toHaveBeenCalled();
+
+        // 3. Trigger the user action in preview mode
+        if (actionKind === 'focus') {
+          const input = container.querySelector(
+            'input[name="lock-in-pls-intent-query"]',
+          ) as HTMLInputElement;
+          expect(input).not.toBeNull();
+          await act(async () => {
+            setInputValue(input, '仅演示查文档');
+          });
+          const startBtn = Array.from(
+            container.querySelectorAll('button'),
+          ).find((b) => b.textContent?.includes('开始专注'));
+          expect(startBtn).toBeDefined();
+          await act(async () => {
+            startBtn!.click();
+          });
+          expect(container.textContent).toContain('预览演示：已模拟开启专注');
+        } else if (actionKind === 'leisure') {
+          const leisure15Btn = Array.from(
+            container.querySelectorAll('button'),
+          ).find((b) => b.textContent?.trim() === '15 分钟');
+          expect(leisure15Btn).toBeDefined();
+          await act(async () => {
+            leisure15Btn!.click();
+          });
+          expect(container.textContent).toContain('预览演示：已模拟开启纯休闲');
+        } else {
+          const skipBtn = Array.from(container.querySelectorAll('button')).find(
+            (b) => b.textContent?.includes('这次先跳过'),
+          );
+          expect(skipBtn).toBeDefined();
+          await act(async () => {
+            skipBtn!.click();
+          });
+          expect(container.textContent).toContain('预览演示：已模拟跳过询问');
+        }
+
+        // Advance preview feedback timer so the preview tab closes
+        await act(async () => {
+          vi.advanceTimersByTime(PREVIEW_EXIT_DELAY_MS + 30);
+        });
+
+        // 4. Zero mutating background messages & zero storage writes!
+        expect(env.sentMessages).toEqual([]);
+        expect(env.local.set).not.toHaveBeenCalled();
+        expect(env.tabsRemove).toHaveBeenCalledWith(77);
+
+        await act(async () => {
+          root.unmount();
+        });
+        container.remove();
+        activeRoots.pop();
+      }
+    });
+  });
+
+  describe('[QA-04] Web WrapUpModal inside Shadow DOM saves on Enter while isolating host page shortcuts', () => {
+    it('saves takeaway on Enter inside Shadow DOM input, ignores IME composing Enter, keeps Stage A Esc in input, closes Stage B on Enter/Esc, and never leaks key events to host page', async () => {
+      const session = createSessionFixture();
+      const savedLogFixture: SessionLog = {
+        id: session.id,
+        intent: session.intent,
+        startedAt: session.startedAt,
+        endedAt: session.startedAt + 1_200_000,
+        durationMin: 20,
+        takeaway: '补 GND 参考节点后仿真正常收敛',
+        refs: [{ title: 'LTspice Timestep Too Small 排查指南', url: 'https://example.com/ltspice-fix' }],
+        nudgeCount: 1,
+      };
+
+      const onSave = vi.fn(async () => savedLogFixture);
+      const onSkip = vi.fn(async () => undefined);
+      const onClose = vi.fn();
+
+      // Host page (e.g. Bilibili / YouTube) bubble listeners that MUST NEVER fire
+      const hostBubbleKeyDown = vi.fn();
+      const hostBubbleKeyUp = vi.fn();
+      const hostBubbleKeyPress = vi.fn();
+      window.addEventListener('keydown', hostBubbleKeyDown);
+      window.addEventListener('keyup', hostBubbleKeyUp);
+      window.addEventListener('keypress', hostBubbleKeyPress);
+
+      try {
+        const { shadowRoot, root } = mountInShadowDom(
+          <WrapUpModal
+            session={session}
+            variant="modal"
+            onSave={onSave}
+            onSkip={onSkip}
+            onClose={onClose}
+          />,
+        );
+
+        await act(async () => {
+          root.render(
+            <WrapUpModal
+              session={session}
+              variant="modal"
+              onSave={onSave}
+              onSkip={onSkip}
+              onClose={onClose}
+            />,
+          );
+        });
+
+        const input = shadowRoot.querySelector(
+          '#lock-in-pls-wrapup-input',
+        ) as HTMLInputElement;
+        expect(input).not.toBeNull();
+
+        await act(async () => {
+          setInputValue(input, '  补 GND 参考节点后仿真正常收敛  ');
+        });
+
+        // 1. Typing shortcut keys like 'f' / 'k' / Space inside input must NOT leak to host bubble listeners
+        await act(async () => {
+          input.dispatchEvent(
+            new window.KeyboardEvent('keydown', {
+              key: 'f',
+              bubbles: true,
+              composed: true,
+            }),
+          );
+          input.dispatchEvent(
+            new window.KeyboardEvent('keypress', {
+              key: 'f',
+              bubbles: true,
+              composed: true,
+            }),
+          );
+          input.dispatchEvent(
+            new window.KeyboardEvent('keyup', {
+              key: 'f',
+              bubbles: true,
+              composed: true,
+            }),
+          );
+        });
+        expect(hostBubbleKeyDown).not.toHaveBeenCalled();
+        expect(hostBubbleKeyPress).not.toHaveBeenCalled();
+        expect(hostBubbleKeyUp).not.toHaveBeenCalled();
+
+        // 2. Stage A Escape keeps modal open and focuses input (does NOT call onClose)
+        input.blur();
+        await act(async () => {
+          input.dispatchEvent(
+            new window.KeyboardEvent('keydown', {
+              key: 'Escape',
+              bubbles: true,
+              composed: true,
+            }),
+          );
+        });
+        expect(onClose).not.toHaveBeenCalled();
+        expect(onSave).not.toHaveBeenCalled();
+
+        // 3. Pressing Enter while IME isComposing === true must NOT trigger save
+        await act(async () => {
+          input.dispatchEvent(
+            new window.KeyboardEvent('keydown', {
+              key: 'Enter',
+              isComposing: true,
+              bubbles: true,
+              composed: true,
+            }),
+          );
+        });
+        expect(onSave).not.toHaveBeenCalled();
+
+        // 4. Host page stray keydown outside modal (e.g. focus slipped to document.body) is blocked in capture phase
+        await act(async () => {
+          document.body.dispatchEvent(
+            new window.KeyboardEvent('keydown', {
+              key: ' ',
+              bubbles: true,
+              composed: true,
+            }),
+          );
+        });
+        expect(hostBubbleKeyDown).not.toHaveBeenCalled();
+
+        // 5. Pressing Enter (isComposing: false) inside Shadow DOM input MUST trigger onSave!
+        await act(async () => {
+          input.dispatchEvent(
+            new window.KeyboardEvent('keydown', {
+              key: 'Enter',
+              isComposing: false,
+              bubbles: true,
+              composed: true,
+              cancelable: true,
+            }),
+          );
+        });
+
+        expect(onSave).toHaveBeenCalledTimes(1);
+        expect(onSave).toHaveBeenCalledWith({
+          takeaway: '补 GND 参考节点后仿真正常收敛',
+          refs: [
+            {
+              title: 'LTspice Timestep Too Small 排查指南',
+              url: 'https://example.com/ltspice-fix',
+            },
+            {
+              title: '运放电路稳定性分析教程',
+              url: 'https://www.bilibili.com/video/BV1opamp',
+            },
+          ],
+          sessionSnapshot: session,
+        });
+        expect(hostBubbleKeyDown).not.toHaveBeenCalled();
+
+        // 6. Stage B ('export') is now rendered; pressing Enter closes the modal
+        expect(shadowRoot.textContent).toContain('笔记已保存至最近记录');
+        await act(async () => {
+          window.dispatchEvent(
+            new window.KeyboardEvent('keydown', {
+              key: 'Enter',
+              bubbles: true,
+              composed: true,
+            }),
+          );
+        });
+        expect(onClose).toHaveBeenCalledTimes(1);
+
+        // Stage B Escape also closes the modal
+        await act(async () => {
+          window.dispatchEvent(
+            new window.KeyboardEvent('keydown', {
+              key: 'Escape',
+              bubbles: true,
+              composed: true,
+            }),
+          );
+        });
+        expect(onClose).toHaveBeenCalledTimes(2);
+      } finally {
+        window.removeEventListener('keydown', hostBubbleKeyDown);
+        window.removeEventListener('keyup', hostBubbleKeyUp);
+        window.removeEventListener('keypress', hostBubbleKeyPress);
+      }
+    });
+  });
+
+  describe('[QA-17] StatusPill active drag cleanup on unmount and window blur', () => {
+    it('removes window pointer/blur listeners on mid-drag unmount, clears 80ms suppressClick timer, and never triggers onCornerChange after unmount', async () => {
+      vi.useFakeTimers();
+      Object.defineProperty(window, 'innerWidth', {
+        value: 1280,
+        configurable: true,
+      });
+      Object.defineProperty(window, 'innerHeight', {
+        value: 800,
+        configurable: true,
+      });
+
+      const addSpy = vi.spyOn(window, 'addEventListener');
+      const removeSpy = vi.spyOn(window, 'removeEventListener');
+      const onCornerChange = vi.fn();
+
+      const { container, root } = mountInDom(
+        <StatusPill
+          session={createSessionFixture()}
+          corner="bottom-right"
+          onCornerChange={onCornerChange}
+          onSwitchIntent={async () => undefined}
+          onCompleteFocus={async () => undefined}
+          onCancelFocus={async () => undefined}
+        />,
+      );
+
+      await act(async () => {
+        root.render(
+          <StatusPill
+            session={createSessionFixture()}
+            corner="bottom-right"
+            onCornerChange={onCornerChange}
+            onSwitchIntent={async () => undefined}
+            onCompleteFocus={async () => undefined}
+            onCancelFocus={async () => undefined}
+          />,
+        );
+      });
+
+      const pillWrapper = container.firstElementChild as HTMLElement;
+      expect(pillWrapper).not.toBeNull();
+      pillWrapper.getBoundingClientRect = () =>
+        ({
+          left: 1050,
+          top: 740,
+          right: 1260,
+          bottom: 772,
+          width: 210,
+          height: 32,
+          x: 1050,
+          y: 740,
+          toJSON: () => ({}),
+        }) as DOMRect;
+
+      const dragTarget = pillWrapper.querySelector('div') as HTMLElement;
+      expect(dragTarget).not.toBeNull();
+
+      // 1. Start dragging past threshold toward top-left
+      await act(async () => {
+        dragTarget.dispatchEvent(
+          new window.PointerEvent('pointerdown', {
+            button: 0,
+            clientX: 1150,
+            clientY: 755,
+            bubbles: true,
+          }),
+        );
+        window.dispatchEvent(
+          new window.PointerEvent('pointermove', {
+            clientX: 80,
+            clientY: 50,
+            bubbles: true,
+          }),
+        );
+      });
+
+      const dragEventTypes = ['pointermove', 'pointerup', 'pointercancel', 'blur'];
+      for (const evtType of dragEventTypes) {
+        expect(
+          addSpy.mock.calls.some((call) => call[0] === evtType),
+        ).toBe(true);
+      }
+
+      // 2. Unmount StatusPill while drag is still active!
+      await act(async () => {
+        root.unmount();
+      });
+      activeRoots.pop();
+      container.remove();
+
+      for (const evtType of dragEventTypes) {
+        expect(
+          removeSpy.mock.calls.some((call) => call[0] === evtType),
+        ).toBe(true);
+      }
+
+      // 3. Dispatching pointermove and pointerup at top-left after unmount MUST NOT call onCornerChange
+      await act(async () => {
+        window.dispatchEvent(
+          new window.PointerEvent('pointermove', {
+            clientX: 40,
+            clientY: 30,
+            bubbles: true,
+          }),
+        );
+        window.dispatchEvent(
+          new window.PointerEvent('pointerup', {
+            clientX: 40,
+            clientY: 30,
+            bubbles: true,
+          }),
+        );
+        vi.advanceTimersByTime(300);
+      });
+
+      expect(onCornerChange).not.toHaveBeenCalled();
+    });
+
+    it('cleans up active drag on window blur without persisting corner change, and clears 80ms suppressClick timer if unmounted right after drop', async () => {
+      vi.useFakeTimers();
+      Object.defineProperty(window, 'innerWidth', {
+        value: 1280,
+        configurable: true,
+      });
+      Object.defineProperty(window, 'innerHeight', {
+        value: 800,
+        configurable: true,
+      });
+
+      const clearTimeoutSpy = vi.spyOn(window, 'clearTimeout');
+      const onCornerChange = vi.fn();
+
+      const { container, root } = mountInDom(
+        <StatusPill
+          session={createSessionFixture()}
+          corner="bottom-right"
+          onCornerChange={onCornerChange}
+          onSwitchIntent={async () => undefined}
+          onCompleteFocus={async () => undefined}
+          onCancelFocus={async () => undefined}
+        />,
+      );
+
+      await act(async () => {
+        root.render(
+          <StatusPill
+            session={createSessionFixture()}
+            corner="bottom-right"
+            onCornerChange={onCornerChange}
+            onSwitchIntent={async () => undefined}
+            onCompleteFocus={async () => undefined}
+            onCancelFocus={async () => undefined}
+          />,
+        );
+      });
+
+      const pillWrapper = container.firstElementChild as HTMLElement;
+      pillWrapper.getBoundingClientRect = () =>
+        ({
+          left: 1050,
+          top: 740,
+          right: 1260,
+          bottom: 772,
+          width: 210,
+          height: 32,
+          x: 1050,
+          y: 740,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      const dragTarget = pillWrapper.querySelector('div') as HTMLElement;
+
+      // Part A: window blur mid-drag resets transform and aborts drag without calling onCornerChange
+      await act(async () => {
+        dragTarget.dispatchEvent(
+          new window.PointerEvent('pointerdown', {
+            button: 0,
+            clientX: 1150,
+            clientY: 755,
+            bubbles: true,
+          }),
+        );
+        window.dispatchEvent(
+          new window.PointerEvent('pointermove', {
+            clientX: 60,
+            clientY: 60,
+            bubbles: true,
+          }),
+        );
+      });
+      expect(pillWrapper.style.transform).toContain('translate3d');
+
+      await act(async () => {
+        window.dispatchEvent(new Event('blur'));
+        window.dispatchEvent(
+          new window.PointerEvent('pointerup', {
+            clientX: 60,
+            clientY: 60,
+            bubbles: true,
+          }),
+        );
+      });
+      expect(pillWrapper.style.transform).toBe('');
+      expect(onCornerChange).not.toHaveBeenCalled();
+
+      // Part B: complete a valid drop to top-left (starts 80ms suppressClick timer), then unmount at 20ms
+      await act(async () => {
+        dragTarget.dispatchEvent(
+          new window.PointerEvent('pointerdown', {
+            button: 0,
+            clientX: 1150,
+            clientY: 755,
+            bubbles: true,
+          }),
+        );
+        window.dispatchEvent(
+          new window.PointerEvent('pointermove', {
+            clientX: 50,
+            clientY: 40,
+            bubbles: true,
+          }),
+        );
+        window.dispatchEvent(
+          new window.PointerEvent('pointerup', {
+            clientX: 50,
+            clientY: 40,
+            bubbles: true,
+          }),
+        );
+      });
+      expect(onCornerChange).toHaveBeenCalledTimes(1);
+      expect(onCornerChange).toHaveBeenCalledWith('top-left');
+
+      clearTimeoutSpy.mockClear();
+      await act(async () => {
+        vi.advanceTimersByTime(20);
+        root.unmount();
+      });
+      activeRoots.pop();
+      container.remove();
+
+      // 80ms suppressClick timeout was cleared on unmount
+      expect(clearTimeoutSpy).toHaveBeenCalled();
+    });
+  });
+});
