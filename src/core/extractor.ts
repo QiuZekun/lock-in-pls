@@ -19,6 +19,10 @@ const EXCLUDED_TAGS = new Set<string>([
   'FOOTER',
   'ASIDE',
   'LOCK-IN-PLS-UI',
+  'YTD-GUIDE-RENDERER',
+  'YTD-MINI-GUIDE-RENDERER',
+  'YTD-MASTHEAD',
+  'TP-YT-APP-DRAWER',
 ]);
 
 const EXCLUDED_ROLES = new Set<string>([
@@ -31,6 +35,10 @@ const EXCLUDED_IDS = new Set<string>([
   'related',
   'reco_list',
   'right-container-inner',
+  'guide',
+  'guide-content',
+  'masthead',
+  'masthead-container',
 ]);
 
 const EXCLUDED_CLASSES = [
@@ -296,6 +304,274 @@ function extractBySelectors(
   return truncateSnippet(parts.join(' | '), maxChars);
 }
 
+const YOUTUBE_SHORTS_TITLE_SELECTORS = [
+  'yt-shorts-video-title-view-model',
+  '#overlay h2',
+  'reel-player-header-renderer h2',
+  '[class*="ReelPlayerHeader"]',
+  'h2.title',
+  'h2',
+] as const;
+
+const YOUTUBE_SHORTS_AUTHOR_SELECTORS = [
+  'ytd-channel-name',
+  '#channel-name',
+  'yt-reel-channel-bar-view-model',
+] as const;
+
+const YOUTUBE_SHORTS_DESC_SELECTORS = [
+  '#description-inline-expander',
+  '#description-inner',
+  '#description',
+  'ytd-text-inline-expander',
+  '#metapanel',
+  'yt-reel-metapanel-view-model',
+] as const;
+
+export function isYoutubeShortsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/g, '');
+    return (
+      (host === 'youtube.com' || host.endsWith('.youtube.com')) &&
+      parsed.pathname.toLowerCase().startsWith('/shorts')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function queryWithinElement(
+  root: Element,
+  doc: Document,
+  selector: string,
+): Element[] {
+  if (typeof root.querySelectorAll === 'function') {
+    try {
+      return Array.from(root.querySelectorAll(selector));
+    } catch {
+      return [];
+    }
+  }
+  try {
+    return Array.from(doc.querySelectorAll(selector)).filter(
+      (node) => node !== root && root.contains(node),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function pickUniqueWithinElement(
+  root: Element,
+  doc: Document,
+  selectors: readonly string[],
+): Element[] {
+  const picked: Element[] = [];
+
+  for (const selector of selectors) {
+    const found = queryWithinElement(root, doc, selector);
+    for (const candidate of found) {
+      const overlaps = picked.some(
+        (existing) =>
+          existing === candidate ||
+          existing.contains(candidate) ||
+          candidate.contains(existing),
+      );
+      if (!overlaps) {
+        picked.push(candidate);
+      }
+    }
+  }
+
+  return picked;
+}
+
+function extractBySelectorsWithin(
+  root: Element,
+  doc: Document,
+  win: Window | null | undefined,
+  selectorGroups: ReadonlyArray<readonly string[]>,
+  maxChars: number,
+): string {
+  const parts: string[] = [];
+  const visitedElements: Element[] = [];
+  const maxBuffer = Math.max(600, maxChars * 2);
+
+  for (const group of selectorGroups) {
+    const matches = pickUniqueWithinElement(root, doc, group);
+    let groupCollected = false;
+
+    for (const el of matches) {
+      if (
+        visitedElements.some(
+          (prev) => prev === el || prev.contains(el) || el.contains(prev),
+        )
+      ) {
+        continue;
+      }
+
+      const text = collectCleanTextFromNode(el, win, maxBuffer);
+      if (text) {
+        parts.push(text);
+        visitedElements.push(el);
+        groupCollected = true;
+        break;
+      }
+    }
+
+    if (groupCollected && parts.join(' | ').length >= maxChars) {
+      break;
+    }
+  }
+
+  return truncateSnippet(parts.join(' | '), maxChars);
+}
+
+function resolveActiveYoutubeShortsRenderer(
+  doc: Document,
+  win: Window | null | undefined,
+): Element | null {
+  try {
+    const activeReels = Array.from(
+      doc.querySelectorAll('ytd-reel-video-renderer[is-active]'),
+    );
+    for (const reel of activeReels) {
+      if (!isElementVisuallyHidden(reel, win)) {
+        return reel;
+      }
+    }
+    if (activeReels[0]) {
+      return activeReels[0];
+    }
+  } catch {
+    // Ignore selector error
+  }
+
+  let allReels: Element[] = [];
+  try {
+    allReels = Array.from(
+      doc.querySelectorAll('ytd-reel-video-renderer'),
+    ).filter((reel) => !isElementVisuallyHidden(reel, win));
+  } catch {
+    return null;
+  }
+
+  if (allReels.length === 0) {
+    return null;
+  }
+  if (allReels.length === 1) {
+    return allReels[0] ?? null;
+  }
+
+  const innerHeight =
+    win && win.innerHeight > 0
+      ? win.innerHeight
+      : doc.documentElement?.clientHeight || 0;
+
+  if (innerHeight > 0) {
+    const viewportMid = innerHeight / 2;
+    let bestInViewport: Element | null = null;
+    let bestDistance = Number.POSITIVE_INFINITY;
+
+    for (const reel of allReels) {
+      if (typeof reel.getBoundingClientRect !== 'function') {
+        continue;
+      }
+      const rect = reel.getBoundingClientRect();
+      const intersects =
+        rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight;
+      if (!intersects) {
+        continue;
+      }
+      const mid = (rect.top + rect.bottom) / 2;
+      const dist = Math.abs(mid - viewportMid);
+      if (dist < bestDistance) {
+        bestDistance = dist;
+        bestInViewport = reel;
+      }
+    }
+
+    if (bestInViewport) {
+      return bestInViewport;
+    }
+  }
+
+  return allReels[0] ?? null;
+}
+
+/**
+ * 提取当前活跃 YouTube Shorts 视频标题（供 SPA 上下滑切换防抖与标题兜底复用）
+ */
+export function extractYoutubeShortsActiveTitle(
+  doc: Document,
+  win?: Window | null,
+): string {
+  const effectiveWin = win ?? doc.defaultView;
+  const activeReel = resolveActiveYoutubeShortsRenderer(doc, effectiveWin);
+  if (!activeReel) {
+    return '';
+  }
+  return extractBySelectorsWithin(
+    activeReel,
+    doc,
+    effectiveWin,
+    [YOUTUBE_SHORTS_TITLE_SELECTORS],
+    160,
+  );
+}
+
+function extractYoutubeShortsSnippet(
+  doc: Document,
+  win: Window | null | undefined,
+  maxChars: number,
+): string {
+  const activeReel = resolveActiveYoutubeShortsRenderer(doc, win);
+  if (activeReel) {
+    const structured = extractBySelectorsWithin(
+      activeReel,
+      doc,
+      win,
+      [
+        YOUTUBE_SHORTS_TITLE_SELECTORS,
+        YOUTUBE_SHORTS_AUTHOR_SELECTORS,
+        YOUTUBE_SHORTS_DESC_SELECTORS,
+      ],
+      maxChars,
+    );
+    if (structured.length > 0) {
+      return structured;
+    }
+
+    const fallbackReelText = collectCleanTextFromNode(
+      activeReel,
+      win,
+      Math.max(600, maxChars * 2),
+    );
+    if (fallbackReelText.length > 0) {
+      return truncateSnippet(fallbackReelText, maxChars);
+    }
+  }
+
+  // 若 ytd-reel-video-renderer 尚未挂载，仅尝试 Shorts 容器内部，绝不回退抓取外层左侧订阅栏
+  const shortsContainer =
+    doc.querySelector('ytd-shorts') ?? doc.querySelector('#shorts-container');
+  if (
+    shortsContainer &&
+    !isNoiseOrExtensionElement(shortsContainer) &&
+    !isElementVisuallyHidden(shortsContainer, win)
+  ) {
+    const shellText = collectCleanTextFromNode(
+      shortsContainer,
+      win,
+      Math.max(600, maxChars * 2),
+    );
+    return truncateSnippet(shellText, maxChars);
+  }
+
+  return '';
+}
+
 function extractTargetedSiteSnippet(
   doc: Document,
   win: Window | null | undefined,
@@ -337,7 +613,15 @@ function extractTargetedSiteSnippet(
     }
   }
 
-  // 2. YouTube 视频页（youtube.com/watch）：跳过 #related 右侧推荐栏
+  // 2. YouTube Shorts 短视频流（youtube.com/shorts）：精准提取当前活跃 Shorts 节点，绝不回退抓取左侧订阅栏
+  if (
+    (host === 'youtube.com' || host.endsWith('.youtube.com')) &&
+    path.toLowerCase().startsWith('/shorts')
+  ) {
+    return extractYoutubeShortsSnippet(doc, win, maxChars);
+  }
+
+  // 3. YouTube 常规视频页（youtube.com/watch）：跳过 #related 右侧推荐栏与 #guide 左侧订阅栏
   if (
     (host === 'youtube.com' || host.endsWith('.youtube.com')) &&
     path.startsWith('/watch')
@@ -445,9 +729,9 @@ export function extractPageSnippet(
 
   const win = doc.defaultView;
 
-  // 1. 优先尝试高频混合站点定向抽取（避开右侧娱乐推荐栏噪声）
+  // 1. 优先尝试高频混合站点定向抽取（避开侧边推荐栏与订阅栏噪声）
   const targeted = extractTargetedSiteSnippet(doc, win, url, maxChars);
-  if (targeted && targeted.length > 0) {
+  if (targeted !== null) {
     return targeted;
   }
 
@@ -526,6 +810,14 @@ export function extractViewportSnippet(
   maxChars: number = DEFAULT_SNIPPET_MAX_CHARS,
 ): string {
   if (maxChars <= 0) return '';
+
+  const winHref = win?.location?.href ?? '';
+  if (winHref && isYoutubeShortsUrl(winHref)) {
+    const shortsSnippet = extractYoutubeShortsSnippet(doc, win, maxChars);
+    if (shortsSnippet.length > 0) {
+      return shortsSnippet;
+    }
+  }
 
   const root = doc.body ?? doc.documentElement;
   if (!root) return '';

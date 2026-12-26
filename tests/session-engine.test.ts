@@ -1043,6 +1043,48 @@ describe('Phase 1 session-engine & BYOK connection probe', () => {
       );
       expect(backOnTrack.intervention).toBe('none');
       expect((await getRuntimeState()).session?.consecutiveOffTrackCount).toBe(0);
+
+      // Visiting YouTube Shorts forwards homePolicy: 'immersive_feed' marker into LLM user prompt and never caches
+      let capturedShortsUserPrompt = '';
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body)) as {
+            messages: Array<{ role: string; content: string }>;
+          };
+          capturedShortsUserPrompt = body.messages[1]?.content ?? '';
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content:
+                      '{"status":"off_track","reason":"短视频刷屏与后端接口开发无关"}',
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }),
+      );
+
+      const shortsRes = await evaluatePageCheck(
+        13,
+        {
+          url: 'https://www.youtube.com/shorts/smooth123',
+          title: 'Ranking smoothest moments - YouTube Shorts',
+          pageType: 'feed',
+          snippet: 'Ranking smoothest moments',
+        },
+        t0 + 35_000,
+      );
+      expect(capturedShortsUserPrompt).toContain(
+        '高危属性：纯沉浸短视频刷屏流（immersive_feed）',
+      );
+      expect(shortsRes.verdict?.status).toBe('off_track');
+      expect(shortsRes.canReloadPortal).toBe(false);
     });
   });
 

@@ -2177,6 +2177,9 @@ export async function evaluatePageCheck(
     title: payload.title,
     pageType: effectivePageType,
     snippet: payload.snippet,
+    ...(classification.homePolicy
+      ? { homePolicy: classification.homePolicy }
+      : {}),
   });
 
   let sessionStillMatches = false;

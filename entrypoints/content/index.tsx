@@ -15,6 +15,8 @@ import {
 import {
   extractPageSnippet,
   extractViewportSnippet,
+  extractYoutubeShortsActiveTitle,
+  isYoutubeShortsUrl,
 } from '../../src/core/extractor';
 import { sendBackgroundMessage } from '../../src/core/messaging';
 import { isPrivacyUrl } from '../../src/core/privacy';
@@ -321,6 +323,9 @@ export default defineContentScript({
     let trackedRawUrl = window.location.href;
     let trackedNormalizedUrl = normalizeUrlForCache(trackedRawUrl);
     let lastStableTitle = document.title;
+    let lastStableShortsTitle = isYoutubeShortsUrl(trackedRawUrl)
+      ? extractYoutubeShortsActiveTitle(document, window)
+      : '';
 
     let currentClassification: PageClassification = classifyPage(
       trackedRawUrl,
@@ -535,9 +540,23 @@ export default defineContentScript({
         snippet = extractPageSnippet(document, targetUrl);
       }
 
+      let resolvedTitle = document.title || '';
+      if (isYoutubeShortsUrl(targetUrl)) {
+        const activeShortsTitle = extractYoutubeShortsActiveTitle(
+          document,
+          window,
+        );
+        if (activeShortsTitle) {
+          lastStableShortsTitle = activeShortsTitle;
+          if (!resolvedTitle.includes(activeShortsTitle)) {
+            resolvedTitle = `${activeShortsTitle} - YouTube Shorts`;
+          }
+        }
+      }
+
       const requestPayload: CheckPageRequestPayload = {
         url: targetUrl,
-        title: document.title || '',
+        title: resolvedTitle,
         pageType: options.isFeedRecheck ? 'feed' : classification.pageType,
         snippet,
         ...(options.isFeedRecheck ? { isFeedRecheck: true } : {}),
@@ -837,7 +856,11 @@ export default defineContentScript({
 
     const scheduleSettledContentCheck = (
       routeKey: string,
-      options: { isSpaTransition: boolean; previousTitle?: string },
+      options: {
+        isSpaTransition: boolean;
+        previousTitle?: string;
+        previousShortsTitle?: string;
+      },
     ) => {
       clearGracePeriod();
       clearFeedRecheck();
@@ -859,13 +882,28 @@ export default defineContentScript({
 
         const prevTitleTrimmed = options.previousTitle?.trim() ?? '';
         const currentTitleTrimmed = document.title.trim();
+        const prevShortsTrimmed = options.previousShortsTitle?.trim() ?? '';
+        const onShorts = isYoutubeShortsUrl(window.location.href);
+        const currentShortsTitle = onShorts
+          ? extractYoutubeShortsActiveTitle(document, window).trim()
+          : '';
 
-        // SPA 切换后若 document.title 仍与上一 URL 相同，最多额外用 MutationObserver 等待 800ms
-        if (
+        // YouTube Shorts 上下滑切换（/shorts/id1 -> /shorts/id2）或从主页点进 Shorts 时，
+        // 若 ytd-reel-video-renderer[is-active] 尚未完成切换或仍停留在上一条标题，额外用 MutationObserver 等待新活跃节点就绪
+        const shortsPending =
+          onShorts &&
+          (!currentShortsTitle ||
+            (prevShortsTrimmed.length > 0 &&
+              currentShortsTitle === prevShortsTrimmed));
+
+        // 常规 SPA 切换后若 document.title 仍与上一 URL 相同，最多额外用 MutationObserver 等待 800ms
+        const titlePending =
+          !onShorts &&
           options.isSpaTransition &&
           prevTitleTrimmed.length > 0 &&
-          currentTitleTrimmed === prevTitleTrimmed
-        ) {
+          currentTitleTrimmed === prevTitleTrimmed;
+
+        if (shortsPending || titlePending) {
           let settled = false;
           const finishWait = () => {
             if (settled) return;
@@ -885,13 +923,30 @@ export default defineContentScript({
           };
 
           if (typeof MutationObserver !== 'undefined') {
-            const observeTarget =
-              document.querySelector('title') ??
-              document.head ??
-              document.documentElement;
+            const observeTarget = onShorts
+              ? (document.querySelector('ytd-shorts') ??
+                document.querySelector('#shorts-container') ??
+                document.body ??
+                document.documentElement)
+              : (document.querySelector('title') ??
+                document.head ??
+                document.documentElement);
 
             if (observeTarget) {
               titleObserver = new MutationObserver(() => {
+                if (onShorts) {
+                  const latestShortsTitle = extractYoutubeShortsActiveTitle(
+                    document,
+                    window,
+                  ).trim();
+                  if (
+                    latestShortsTitle.length > 0 &&
+                    latestShortsTitle !== prevShortsTrimmed
+                  ) {
+                    finishWait();
+                  }
+                  return;
+                }
                 if (document.title.trim() !== prevTitleTrimmed) {
                   finishWait();
                 }
@@ -900,6 +955,9 @@ export default defineContentScript({
                 subtree: true,
                 childList: true,
                 characterData: true,
+                ...(onShorts
+                  ? { attributes: true, attributeFilter: ['is-active'] }
+                  : {}),
               });
             }
           }
@@ -930,6 +988,7 @@ export default defineContentScript({
     const evaluateFocusingRoute = (options: {
       trigger: 'init' | 'state_change' | 'spa_nav' | 'tab_activated' | 'settings_change';
       previousTitle?: string;
+      previousShortsTitle?: string;
     }) => {
       if (ctx.isInvalid) return;
 
@@ -1013,6 +1072,7 @@ export default defineContentScript({
       scheduleSettledContentCheck(routeKey, {
         isSpaTransition: options.trigger === 'spa_nav',
         previousTitle: options.previousTitle,
+        previousShortsTitle: options.previousShortsTitle,
       });
     };
 
@@ -1024,9 +1084,13 @@ export default defineContentScript({
 
       const prevNormalizedUrl = trackedNormalizedUrl;
       const prevTitle = lastStableTitle;
+      const prevShortsTitle = lastStableShortsTitle;
 
       trackedRawUrl = nextRawUrl;
       trackedNormalizedUrl = normalizeUrlForCache(nextRawUrl);
+      if (!isYoutubeShortsUrl(nextRawUrl)) {
+        lastStableShortsTitle = '';
+      }
 
       if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
         lastStableTitle = document.title || lastStableTitle;
@@ -1055,6 +1119,7 @@ export default defineContentScript({
       evaluateFocusingRoute({
         trigger: 'spa_nav',
         previousTitle: prevTitle,
+        previousShortsTitle: prevShortsTitle,
       });
     }
 
@@ -1543,7 +1608,7 @@ export default defineContentScript({
         shadowUi = await createShadowRootUi(ctx, {
           name: 'lock-in-pls-ui',
           position: 'inline',
-          anchor: 'body',
+          anchor: 'html',
           onMount: (shadowContainer) => {
             // 在 React 挂载节点外层兜底拦截输入框、全屏门禁遮罩及收尾弹窗的键盘事件冒泡，杜绝触发宿主页快捷键
             const stopKeyboardPropagation = (event: Event) => {
@@ -1744,6 +1809,7 @@ export default defineContentScript({
     window.addEventListener('keydown', handleShortcutCaptureKeyDown, true);
     window.addEventListener('popstate', handleUrlChangeDetected);
     window.addEventListener('hashchange', handleUrlChangeDetected);
+    window.addEventListener('yt-navigate-finish', handleUrlChangeDetected);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     document.addEventListener('focusin', handleHostUserInput, true);
     document.addEventListener('input', handleHostUserInput, true);
@@ -1961,6 +2027,7 @@ export default defineContentScript({
       window.removeEventListener('keydown', handleShortcutCaptureKeyDown, true);
       window.removeEventListener('popstate', handleUrlChangeDetected);
       window.removeEventListener('hashchange', handleUrlChangeDetected);
+      window.removeEventListener('yt-navigate-finish', handleUrlChangeDetected);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       document.removeEventListener('focusin', handleHostUserInput, true);
       document.removeEventListener('input', handleHostUserInput, true);
