@@ -756,7 +756,14 @@ async function findExistingStartupPromptTab(
         tab.url ||
         (tab as chrome.tabs.Tab & { pendingUrl?: string }).pendingUrl ||
         '';
-      return candidate.startsWith(startupPageUrl);
+      if (!candidate.startsWith(startupPageUrl)) {
+        return false;
+      }
+      try {
+        return new URL(candidate).searchParams.get('preview') !== '1';
+      } catch {
+        return !candidate.includes('preview=1');
+      }
     });
     return {
       ...(existingTab ? { tab: existingTab } : {}),

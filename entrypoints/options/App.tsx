@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from 'react';
 import {
   DEFAULT_HIGH_RISK_DOMAINS,
   DEFAULT_PREFERENCES,
@@ -10,6 +16,7 @@ import {
   getUserSettings,
   onUserSettingsChanged,
   updateUserSettings,
+  type UserSettingsPatch,
 } from '../../src/core/storage';
 import type { TestConnectionResult } from '../../src/types/messages';
 import type {
@@ -37,6 +44,121 @@ interface ProviderPreset {
 interface SavedFormBaseline {
   api: ApiConfig;
   preferences: UserPreferences;
+}
+
+export type EditableApiField = 'baseUrl' | 'apiKey' | 'model';
+
+export type NumericPreferenceKey =
+  | 'gracePeriodSec'
+  | 'feedRecheckSec'
+  | 'softNudgeSec'
+  | 'snoozeSec';
+
+export type EditablePrefField =
+  | NumericPreferenceKey
+  | 'enableWrapUp'
+  | 'startupPromptMode';
+
+export interface PreferenceRangeSpec {
+  readonly min: number;
+  readonly max: number;
+  readonly label: string;
+}
+
+export const NUMERIC_PREFERENCE_KEYS: readonly NumericPreferenceKey[] = [
+  'gracePeriodSec',
+  'feedRecheckSec',
+  'softNudgeSec',
+  'snoozeSec',
+];
+
+export const PREFERENCE_SECONDS_BOUNDS: Record<
+  NumericPreferenceKey,
+  PreferenceRangeSpec
+> = {
+  gracePeriodSec: {
+    min: 5,
+    max: 600,
+    label: '首页 / 搜索过渡宽限期',
+  },
+  feedRecheckSec: {
+    min: 10,
+    max: 600,
+    label: '信息流滚动重检周期',
+  },
+  softNudgeSec: {
+    min: 5,
+    max: 300,
+    label: '软提醒缓冲倒计时',
+  },
+  snoozeSec: {
+    min: 30,
+    max: 1800,
+    label: '「再看一会儿」暂停提醒时长',
+  },
+};
+
+export type NumericPreferenceDrafts = Record<NumericPreferenceKey, string>;
+export type NumericPreferenceErrors = Partial<
+  Record<NumericPreferenceKey, string>
+>;
+
+export function toNumericPreferenceDrafts(
+  prefs: Pick<UserPreferences, NumericPreferenceKey>,
+): NumericPreferenceDrafts {
+  return {
+    gracePeriodSec: String(prefs.gracePeriodSec),
+    feedRecheckSec: String(prefs.feedRecheckSec),
+    softNudgeSec: String(prefs.softNudgeSec),
+    snoozeSec: String(prefs.snoozeSec),
+  };
+}
+
+export function validatePreferenceSecondsDrafts(
+  drafts: NumericPreferenceDrafts,
+): {
+  valid: boolean;
+  values: Record<NumericPreferenceKey, number>;
+  errors: NumericPreferenceErrors;
+  firstError: string | null;
+} {
+  const values = {
+    gracePeriodSec: DEFAULT_PREFERENCES.gracePeriodSec,
+    feedRecheckSec: DEFAULT_PREFERENCES.feedRecheckSec,
+    softNudgeSec: DEFAULT_PREFERENCES.softNudgeSec,
+    snoozeSec: DEFAULT_PREFERENCES.snoozeSec,
+  };
+  const errors: NumericPreferenceErrors = {};
+  let firstError: string | null = null;
+
+  for (const key of NUMERIC_PREFERENCE_KEYS) {
+    const { min, max, label } = PREFERENCE_SECONDS_BOUNDS[key];
+    const raw = drafts[key].trim();
+    const parsed = raw === '' ? Number.NaN : Number(raw);
+
+    if (
+      !Number.isFinite(parsed) ||
+      !Number.isInteger(parsed) ||
+      parsed < min ||
+      parsed > max
+    ) {
+      const detail = raw === '' ? '未填写' : `当前输入：${raw}`;
+      const message = `「${label}」需填写 ${min}–${max} 秒之间的整数（${detail}）`;
+      errors[key] = message;
+      if (!firstError) {
+        firstError = message;
+      }
+    } else {
+      values[key] = parsed;
+    }
+  }
+
+  return {
+    valid: firstError === null,
+    values,
+    errors,
+    firstError,
+  };
 }
 
 const PROVIDER_PRESETS: readonly ProviderPreset[] = [
@@ -118,11 +240,6 @@ function parseFeedPathsInput(raw: string): string[] {
   return Array.from(new Set(parts));
 }
 
-function clampPositiveSeconds(value: number, fallback: number): number {
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(5, Math.min(3600, Math.round(value)));
-}
-
 function detectIsMacPlatform(): boolean {
   if (typeof navigator === 'undefined') return false;
   const navWithUAData = navigator as Navigator & {
@@ -166,57 +283,219 @@ export function App() {
   const [newPrivacyInput, setNewPrivacyInput] = useState('');
   const [privacyError, setPrivacyError] = useState<string | null>(null);
 
-  // 4. 行为偏好状态
+  // 4. 行为偏好状态与秒数输入草稿
   const [preferences, setPreferences] = useState<UserPreferences>(
     DEFAULT_PREFERENCES,
   );
+  const [prefDrafts, setPrefDrafts] = useState<NumericPreferenceDrafts>(() =>
+    toNumericPreferenceDrafts(DEFAULT_PREFERENCES),
+  );
+  const [prefErrors, setPrefErrors] = useState<NumericPreferenceErrors>({});
 
-  // 已保存基线（用于准确计算未保存脏状态 isDirty）
-  const [savedBaseline, setSavedBaseline] = useState<SavedFormBaseline>({
+  // 按字段粒度维护脏字段集合（防双开设置页互相覆盖）
+  const [dirtyApiFields, setDirtyApiFields] = useState<Set<EditableApiField>>(
+    () => new Set(),
+  );
+  const [dirtyPrefFields, setDirtyPrefFields] = useState<
+    Set<EditablePrefField>
+  >(() => new Set());
+
+  // 同步 Ref，确保 storage.onChanged 回调与快捷键保存始终读取最新草稿和脏字段集合
+  const apiFormRef = useRef<ApiConfig>(DEFAULT_USER_SETTINGS.api);
+  const preferencesRef = useRef<UserPreferences>(DEFAULT_PREFERENCES);
+  const prefDraftsRef = useRef<NumericPreferenceDrafts>(
+    toNumericPreferenceDrafts(DEFAULT_PREFERENCES),
+  );
+  const savedBaselineRef = useRef<SavedFormBaseline>({
     api: DEFAULT_USER_SETTINGS.api,
     preferences: DEFAULT_PREFERENCES,
   });
+  const dirtyApiFieldsRef = useRef<Set<EditableApiField>>(new Set());
+  const dirtyPrefFieldsRef = useRef<Set<EditablePrefField>>(new Set());
 
-  // 保存反馈状态
+  // 保存反馈与错误恢复状态
   const [saving, setSaving] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [isMac] = useState(detectIsMacPlatform);
   const saveShortcutHint = isMac ? '按 ⌘S 也可保存' : '按 Ctrl+S 也可保存';
+
+  const commitDirtyApiFields = useCallback(
+    (updater: (prev: Set<EditableApiField>) => Set<EditableApiField>) => {
+      const next = updater(dirtyApiFieldsRef.current);
+      dirtyApiFieldsRef.current = next;
+      setDirtyApiFields(next);
+    },
+    [],
+  );
+
+  const commitDirtyPrefFields = useCallback(
+    (updater: (prev: Set<EditablePrefField>) => Set<EditablePrefField>) => {
+      const next = updater(dirtyPrefFieldsRef.current);
+      dirtyPrefFieldsRef.current = next;
+      setDirtyPrefFields(next);
+    },
+    [],
+  );
+
+  const syncApiFieldDirtyWithBaseline = useCallback(
+    (field: EditableApiField, rawValue: string) => {
+      const matchesBaseline =
+        rawValue.trim() === savedBaselineRef.current.api[field].trim();
+      commitDirtyApiFields((prev) => {
+        const has = prev.has(field);
+        if (matchesBaseline && !has) return prev;
+        if (!matchesBaseline && has) return prev;
+        const next = new Set(prev);
+        if (matchesBaseline) {
+          next.delete(field);
+        } else {
+          next.add(field);
+        }
+        return next;
+      });
+    },
+    [commitDirtyApiFields],
+  );
 
   useEffect(() => {
     let mounted = true;
     void getUserSettings().then((settings) => {
       if (!mounted) return;
+      apiFormRef.current = settings.api;
+      preferencesRef.current = settings.preferences;
+      const initialDrafts = toNumericPreferenceDrafts(settings.preferences);
+      prefDraftsRef.current = initialDrafts;
+      savedBaselineRef.current = {
+        api: settings.api,
+        preferences: settings.preferences,
+      };
+      dirtyApiFieldsRef.current = new Set();
+      dirtyPrefFieldsRef.current = new Set();
+
       setApiForm(settings.api);
       setPresetId(detectPresetId(settings.api.baseUrl));
       setHighRiskDomains(settings.highRiskDomains);
       setCustomPrivacyRules(settings.customPrivacyRules);
       setPreferences(settings.preferences);
-      setSavedBaseline({
-        api: settings.api,
-        preferences: settings.preferences,
-      });
+      setPrefDrafts(initialDrafts);
+      setDirtyApiFields(new Set());
+      setDirtyPrefFields(new Set());
       setLoaded(true);
     });
 
     const unsubscribe = onUserSettingsChanged((next) => {
+      savedBaselineRef.current = {
+        api: next.api,
+        preferences: next.preferences,
+      };
+
       setHighRiskDomains(next.highRiskDomains);
       setCustomPrivacyRules(next.customPrivacyRules);
-      // 同步其他页面拖拽更新的 pillCorner，避免保存设置时回滚用户最新停靠角落或误判脏状态
-      const nextCorner = next.preferences.pillCorner ?? 'bottom-right';
-      setPreferences((prev) =>
-        prev.pillCorner === nextCorner
-          ? prev
-          : { ...prev, pillCorner: nextCorner },
-      );
-      setSavedBaseline((prev) =>
-        prev.preferences.pillCorner === nextCorner
-          ? prev
-          : {
-              ...prev,
-              preferences: { ...prev.preferences, pillCorner: nextCorner },
-            },
-      );
+
+      // 1. 仅同步当前未处于脏状态的 API 字段；若外部新值恰好与本地脏草稿一致则自动解除该字段脏标记
+      const dirtyApi = dirtyApiFieldsRef.current;
+      const nextDirtyApi = new Set(dirtyApi);
+      let dirtyApiChanged = false;
+      const mergedApi: ApiConfig = { ...apiFormRef.current };
+
+      for (const field of ['baseUrl', 'apiKey', 'model'] as const) {
+        if (!dirtyApi.has(field)) {
+          mergedApi[field] = next.api[field];
+        } else if (mergedApi[field].trim() === next.api[field].trim()) {
+          mergedApi[field] = next.api[field];
+          nextDirtyApi.delete(field);
+          dirtyApiChanged = true;
+        }
+      }
+
+      apiFormRef.current = mergedApi;
+      setApiForm(mergedApi);
+      if (!dirtyApi.has('baseUrl')) {
+        setPresetId(detectPresetId(mergedApi.baseUrl));
+      }
+      if (dirtyApiChanged) {
+        dirtyApiFieldsRef.current = nextDirtyApi;
+        setDirtyApiFields(nextDirtyApi);
+      }
+
+      // 2. 仅同步当前未处于脏状态的偏好字段（含其他页面拖拽更新的 pillCorner）
+      const dirtyPref = dirtyPrefFieldsRef.current;
+      const nextDirtyPref = new Set(dirtyPref);
+      let dirtyPrefChanged = false;
+
+      const mergedPrefs: UserPreferences = {
+        ...preferencesRef.current,
+        pillCorner: next.preferences.pillCorner ?? 'bottom-right',
+      };
+      const mergedDrafts: NumericPreferenceDrafts = {
+        ...prefDraftsRef.current,
+      };
+      const clearedErrorKeys: NumericPreferenceKey[] = [];
+
+      for (const key of NUMERIC_PREFERENCE_KEYS) {
+        if (!dirtyPref.has(key)) {
+          mergedPrefs[key] = next.preferences[key];
+          mergedDrafts[key] = String(next.preferences[key]);
+          clearedErrorKeys.push(key);
+        } else {
+          const rawDraft = mergedDrafts[key].trim();
+          const parsedDraft = rawDraft === '' ? Number.NaN : Number(rawDraft);
+          if (
+            Number.isInteger(parsedDraft) &&
+            parsedDraft === next.preferences[key]
+          ) {
+            mergedPrefs[key] = next.preferences[key];
+            mergedDrafts[key] = String(next.preferences[key]);
+            nextDirtyPref.delete(key);
+            dirtyPrefChanged = true;
+            clearedErrorKeys.push(key);
+          }
+        }
+      }
+
+      if (!dirtyPref.has('enableWrapUp')) {
+        mergedPrefs.enableWrapUp = next.preferences.enableWrapUp;
+      } else if (mergedPrefs.enableWrapUp === next.preferences.enableWrapUp) {
+        nextDirtyPref.delete('enableWrapUp');
+        dirtyPrefChanged = true;
+      }
+
+      const incomingStartupMode =
+        next.preferences.startupPromptMode ?? 'first_web_page';
+      if (!dirtyPref.has('startupPromptMode')) {
+        mergedPrefs.startupPromptMode = incomingStartupMode;
+      } else if (
+        (mergedPrefs.startupPromptMode ?? 'first_web_page') ===
+        incomingStartupMode
+      ) {
+        nextDirtyPref.delete('startupPromptMode');
+        dirtyPrefChanged = true;
+      }
+
+      preferencesRef.current = mergedPrefs;
+      prefDraftsRef.current = mergedDrafts;
+      setPreferences(mergedPrefs);
+      setPrefDrafts(mergedDrafts);
+
+      if (clearedErrorKeys.length > 0) {
+        setPrefErrors((prev) => {
+          let changed = false;
+          const copy: NumericPreferenceErrors = { ...prev };
+          for (const key of clearedErrorKeys) {
+            if (key in copy) {
+              delete copy[key];
+              changed = true;
+            }
+          }
+          return changed ? copy : prev;
+        });
+      }
+
+      if (dirtyPrefChanged) {
+        dirtyPrefFieldsRef.current = nextDirtyPref;
+        setDirtyPrefFields(nextDirtyPref);
+      }
     });
 
     return () => {
@@ -225,28 +504,8 @@ export function App() {
     };
   }, []);
 
-  const isApiDirty = useMemo(() => {
-    if (!loaded) return false;
-    return (
-      apiForm.baseUrl.trim() !== savedBaseline.api.baseUrl.trim() ||
-      apiForm.apiKey.trim() !== savedBaseline.api.apiKey.trim() ||
-      apiForm.model.trim() !== savedBaseline.api.model.trim()
-    );
-  }, [apiForm, loaded, savedBaseline.api]);
-
-  const isPrefsDirty = useMemo(() => {
-    if (!loaded) return false;
-    return (
-      preferences.gracePeriodSec !== savedBaseline.preferences.gracePeriodSec ||
-      preferences.feedRecheckSec !== savedBaseline.preferences.feedRecheckSec ||
-      preferences.softNudgeSec !== savedBaseline.preferences.softNudgeSec ||
-      preferences.snoozeSec !== savedBaseline.preferences.snoozeSec ||
-      preferences.enableWrapUp !== savedBaseline.preferences.enableWrapUp ||
-      (preferences.startupPromptMode ?? 'first_web_page') !==
-        (savedBaseline.preferences.startupPromptMode ?? 'first_web_page')
-    );
-  }, [loaded, preferences, savedBaseline.preferences]);
-
+  const isApiDirty = loaded && dirtyApiFields.size > 0;
+  const isPrefsDirty = loaded && dirtyPrefFields.size > 0;
   const isDirty = isApiDirty || isPrefsDirty;
 
   // 有未保存修改时关闭/刷新标签页进行浏览器原生提醒
@@ -275,6 +534,7 @@ export function App() {
     setPresetId(nextId);
     setTestResult(null);
     setSaveNotice(null);
+    setSaveError(null);
 
     if (nextId === 'custom') {
       setPresetNotice(
@@ -285,21 +545,142 @@ export function App() {
 
     const found = PROVIDER_PRESETS.find((item) => item.id === nextId);
     if (!found) return;
-    setApiForm((prev) => ({
-      ...prev,
+    const nextApi: ApiConfig = {
+      ...apiFormRef.current,
       baseUrl: found.baseUrl,
       model: found.defaultModel,
-    }));
+    };
+    apiFormRef.current = nextApi;
+    setApiForm(nextApi);
+    syncApiFieldDirtyWithBaseline('baseUrl', found.baseUrl);
+    syncApiFieldDirtyWithBaseline('model', found.defaultModel);
     setPresetNotice(
       `已填入 ${found.label} 默认接口与推荐模型（${found.defaultModel}），填入 API Key 后点击「保存配置」即可生效。`,
     );
   };
 
   const handleBaseUrlChange = (value: string) => {
-    setApiForm((prev) => ({ ...prev, baseUrl: value }));
+    const nextApi: ApiConfig = { ...apiFormRef.current, baseUrl: value };
+    apiFormRef.current = nextApi;
+    setApiForm(nextApi);
+    syncApiFieldDirtyWithBaseline('baseUrl', value);
     setPresetId(detectPresetId(value));
     setTestResult(null);
     setSaveNotice(null);
+    setSaveError(null);
+  };
+
+  const handleModelChange = (value: string) => {
+    const nextApi: ApiConfig = { ...apiFormRef.current, model: value };
+    apiFormRef.current = nextApi;
+    setApiForm(nextApi);
+    syncApiFieldDirtyWithBaseline('model', value);
+    setTestResult(null);
+    setSaveNotice(null);
+    setSaveError(null);
+  };
+
+  const handleApiKeyChange = (value: string) => {
+    const nextApi: ApiConfig = { ...apiFormRef.current, apiKey: value };
+    apiFormRef.current = nextApi;
+    setApiForm(nextApi);
+    syncApiFieldDirtyWithBaseline('apiKey', value);
+    setTestResult(null);
+    setSaveNotice(null);
+    setSaveError(null);
+  };
+
+  const handleNumericPrefChange = (
+    key: NumericPreferenceKey,
+    rawValue: string,
+  ) => {
+    const nextDrafts: NumericPreferenceDrafts = {
+      ...prefDraftsRef.current,
+      [key]: rawValue,
+    };
+    prefDraftsRef.current = nextDrafts;
+    setPrefDrafts(nextDrafts);
+
+    const trimmed = rawValue.trim();
+    const parsed = trimmed === '' ? Number.NaN : Number(trimmed);
+    if (Number.isFinite(parsed)) {
+      const nextPrefs: UserPreferences = {
+        ...preferencesRef.current,
+        [key]: parsed,
+      };
+      preferencesRef.current = nextPrefs;
+      setPreferences(nextPrefs);
+    }
+
+    const matchesBaseline =
+      trimmed !== '' &&
+      Number.isInteger(parsed) &&
+      parsed === savedBaselineRef.current.preferences[key];
+
+    commitDirtyPrefFields((prev) => {
+      const next = new Set(prev);
+      if (matchesBaseline) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+
+    setPrefErrors((prev) => {
+      if (!(key in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[key];
+      return copy;
+    });
+    setSaveNotice(null);
+    setSaveError(null);
+  };
+
+  const handleStartupPromptModeChange = (nextMode: StartupPromptMode) => {
+    const nextPrefs: UserPreferences = {
+      ...preferencesRef.current,
+      startupPromptMode: nextMode,
+    };
+    preferencesRef.current = nextPrefs;
+    setPreferences(nextPrefs);
+
+    const baselineMode =
+      savedBaselineRef.current.preferences.startupPromptMode ??
+      'first_web_page';
+    commitDirtyPrefFields((prev) => {
+      const next = new Set(prev);
+      if (nextMode === baselineMode) {
+        next.delete('startupPromptMode');
+      } else {
+        next.add('startupPromptMode');
+      }
+      return next;
+    });
+    setSaveNotice(null);
+    setSaveError(null);
+  };
+
+  const handleToggleEnableWrapUp = () => {
+    const nextVal = !preferencesRef.current.enableWrapUp;
+    const nextPrefs: UserPreferences = {
+      ...preferencesRef.current,
+      enableWrapUp: nextVal,
+    };
+    preferencesRef.current = nextPrefs;
+    setPreferences(nextPrefs);
+
+    commitDirtyPrefFields((prev) => {
+      const next = new Set(prev);
+      if (nextVal === savedBaselineRef.current.preferences.enableWrapUp) {
+        next.delete('enableWrapUp');
+      } else {
+        next.add('enableWrapUp');
+      }
+      return next;
+    });
+    setSaveNotice(null);
+    setSaveError(null);
   };
 
   const handleTestConnection = async () => {
@@ -333,59 +714,165 @@ export function App() {
   const handleSaveAll = useCallback(
     async (event?: FormEvent) => {
       event?.preventDefault();
-      if (saving) return;
-      setSaving(true);
+      if (saving || !loaded) return;
 
-      const normalizedPrefs: UserPreferences = {
-        gracePeriodSec: clampPositiveSeconds(
-          preferences.gracePeriodSec,
-          DEFAULT_PREFERENCES.gracePeriodSec,
-        ),
-        feedRecheckSec: clampPositiveSeconds(
-          preferences.feedRecheckSec,
-          DEFAULT_PREFERENCES.feedRecheckSec,
-        ),
-        softNudgeSec: clampPositiveSeconds(
-          preferences.softNudgeSec,
-          DEFAULT_PREFERENCES.softNudgeSec,
-        ),
-        snoozeSec: clampPositiveSeconds(
-          preferences.snoozeSec,
-          DEFAULT_PREFERENCES.snoozeSec,
-        ),
-        enableWrapUp: preferences.enableWrapUp,
-        pillCorner: preferences.pillCorner ?? 'bottom-right',
-        startupPromptMode:
-          preferences.startupPromptMode ??
-          DEFAULT_PREFERENCES.startupPromptMode,
+      // QA-16：按钮点击与 ⌘S / Ctrl+S 共享同一前置数值范围校验
+      const validation = validatePreferenceSecondsDrafts(prefDraftsRef.current);
+      if (!validation.valid) {
+        setPrefErrors(validation.errors);
+        setSaveNotice(null);
+        setSaveError(validation.firstError);
+        return;
+      }
+
+      setPrefErrors({});
+      setSaveError(null);
+
+      // QA-10：仅提取当前用户修改过的脏字段构造局部增量 patch，绝不全量覆盖未修改字段
+      const dirtyApiSnapshot = new Set(dirtyApiFieldsRef.current);
+      const dirtyPrefSnapshot = new Set(dirtyPrefFieldsRef.current);
+      const submittedApiSnapshot: ApiConfig = { ...apiFormRef.current };
+      const submittedPrefsSnapshot: UserPreferences = {
+        ...preferencesRef.current,
+        ...validation.values,
       };
 
-      const nextSettings = await updateUserSettings({
-        api: {
-          mode: 'byok',
-          baseUrl: apiForm.baseUrl.trim(),
-          apiKey: apiForm.apiKey.trim(),
-          model: apiForm.model.trim(),
-        },
-        highRiskDomains,
-        customPrivacyRules,
-        preferences: normalizedPrefs,
-      });
+      const apiPatch: Partial<ApiConfig> = {};
+      if (dirtyApiSnapshot.has('baseUrl')) {
+        apiPatch.baseUrl = submittedApiSnapshot.baseUrl.trim();
+      }
+      if (dirtyApiSnapshot.has('apiKey')) {
+        apiPatch.apiKey = submittedApiSnapshot.apiKey.trim();
+      }
+      if (dirtyApiSnapshot.has('model')) {
+        apiPatch.model = submittedApiSnapshot.model.trim();
+      }
 
-      setApiForm(nextSettings.api);
-      setPreferences(nextSettings.preferences);
-      setSavedBaseline({
-        api: nextSettings.api,
-        preferences: nextSettings.preferences,
-      });
-      setPresetNotice(null);
-      setSaving(false);
-      flashSaveNotice('全部配置已保存');
+      const prefPatch: Partial<UserPreferences> = {};
+      for (const key of NUMERIC_PREFERENCE_KEYS) {
+        if (dirtyPrefSnapshot.has(key)) {
+          prefPatch[key] = validation.values[key];
+        }
+      }
+      if (dirtyPrefSnapshot.has('enableWrapUp')) {
+        prefPatch.enableWrapUp = submittedPrefsSnapshot.enableWrapUp;
+      }
+      if (dirtyPrefSnapshot.has('startupPromptMode')) {
+        prefPatch.startupPromptMode =
+          submittedPrefsSnapshot.startupPromptMode ??
+          DEFAULT_PREFERENCES.startupPromptMode;
+      }
+
+      const patch: UserSettingsPatch = {
+        ...(Object.keys(apiPatch).length > 0 ? { api: apiPatch } : {}),
+        ...(Object.keys(prefPatch).length > 0 ? { preferences: prefPatch } : {}),
+      };
+
+      setSaving(true);
+      try {
+        if (Object.keys(patch).length > 0) {
+          const nextSettings = await updateUserSettings(patch);
+          savedBaselineRef.current = {
+            api: nextSettings.api,
+            preferences: nextSettings.preferences,
+          };
+
+          // 清除本次成功提交的脏标记（若保存等待期间用户又继续修改了某字段，则保留新草稿）
+          const remainingDirtyApi = new Set(dirtyApiFieldsRef.current);
+          const mergedApi: ApiConfig = { ...apiFormRef.current };
+          for (const field of ['baseUrl', 'apiKey', 'model'] as const) {
+            if (
+              dirtyApiSnapshot.has(field) &&
+              apiFormRef.current[field] === submittedApiSnapshot[field]
+            ) {
+              remainingDirtyApi.delete(field);
+            }
+            if (!remainingDirtyApi.has(field)) {
+              mergedApi[field] = nextSettings.api[field];
+            }
+          }
+          dirtyApiFieldsRef.current = remainingDirtyApi;
+          setDirtyApiFields(remainingDirtyApi);
+          apiFormRef.current = mergedApi;
+          setApiForm(mergedApi);
+          if (!remainingDirtyApi.has('baseUrl')) {
+            setPresetId(detectPresetId(mergedApi.baseUrl));
+          }
+
+          const remainingDirtyPref = new Set(dirtyPrefFieldsRef.current);
+          const mergedPrefs: UserPreferences = {
+            ...preferencesRef.current,
+            pillCorner: nextSettings.preferences.pillCorner ?? 'bottom-right',
+          };
+          const mergedDrafts: NumericPreferenceDrafts = {
+            ...prefDraftsRef.current,
+          };
+
+          for (const key of NUMERIC_PREFERENCE_KEYS) {
+            if (
+              dirtyPrefSnapshot.has(key) &&
+              prefDraftsRef.current[key].trim() ===
+                String(validation.values[key])
+            ) {
+              remainingDirtyPref.delete(key);
+            }
+            if (!remainingDirtyPref.has(key)) {
+              mergedPrefs[key] = nextSettings.preferences[key];
+              mergedDrafts[key] = String(nextSettings.preferences[key]);
+            }
+          }
+
+          if (
+            dirtyPrefSnapshot.has('enableWrapUp') &&
+            preferencesRef.current.enableWrapUp ===
+              submittedPrefsSnapshot.enableWrapUp
+          ) {
+            remainingDirtyPref.delete('enableWrapUp');
+          }
+          if (!remainingDirtyPref.has('enableWrapUp')) {
+            mergedPrefs.enableWrapUp = nextSettings.preferences.enableWrapUp;
+          }
+
+          if (
+            dirtyPrefSnapshot.has('startupPromptMode') &&
+            (preferencesRef.current.startupPromptMode ?? 'first_web_page') ===
+              (submittedPrefsSnapshot.startupPromptMode ?? 'first_web_page')
+          ) {
+            remainingDirtyPref.delete('startupPromptMode');
+          }
+          if (!remainingDirtyPref.has('startupPromptMode')) {
+            mergedPrefs.startupPromptMode =
+              nextSettings.preferences.startupPromptMode ?? 'first_web_page';
+          }
+
+          dirtyPrefFieldsRef.current = remainingDirtyPref;
+          setDirtyPrefFields(remainingDirtyPref);
+          preferencesRef.current = mergedPrefs;
+          prefDraftsRef.current = mergedDrafts;
+          setPreferences(mergedPrefs);
+          setPrefDrafts(mergedDrafts);
+        }
+
+        setPresetNotice(null);
+        setSaveError(null);
+        flashSaveNotice('全部配置已保存');
+      } catch (err) {
+        const reason =
+          err instanceof Error && err.message
+            ? err.message
+            : '浏览器本地存储写入失败';
+        setSaveNotice(null);
+        setSaveError(
+          `保存配置失败：${reason}。当前输入草稿已保留，可立即重试。`,
+        );
+      } finally {
+        setSaving(false);
+      }
     },
-    [apiForm, customPrivacyRules, highRiskDomains, preferences, saving],
+    [loaded, saving],
   );
 
-  // 支持 Cmd+S / Ctrl+S 快捷保存配置
+  // 支持 Cmd+S / Ctrl+S 快捷保存配置（与顶部按钮共享同一校验与增量保存）
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (
@@ -424,17 +911,23 @@ export function App() {
       { domain: cleaned, feedPaths, homePolicy: newHomePolicy },
     ];
 
-    setDomainError(null);
-    setNewDomainInput('');
-    setNewFeedPathsInput('/');
-    setNewHomePolicy('searchable_portal');
-    setHighRiskDomains(nextList);
-    await updateUserSettings({ highRiskDomains: nextList });
-    flashSaveNotice(
-      `已新增高危站点 ${cleaned}（${
-        newHomePolicy === 'immersive_feed' ? '纯刷屏强拦截' : '可搜索门户'
-      }）`,
-    );
+    try {
+      await updateUserSettings({ highRiskDomains: nextList });
+      setDomainError(null);
+      setSaveError(null);
+      setNewDomainInput('');
+      setNewFeedPathsInput('/');
+      setNewHomePolicy('searchable_portal');
+      setHighRiskDomains(nextList);
+      flashSaveNotice(
+        `已新增高危站点 ${cleaned}（${
+          newHomePolicy === 'immersive_feed' ? '纯刷屏强拦截' : '可搜索门户'
+        }）`,
+      );
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : '存储写入失败';
+      setSaveError(`新增高危站点失败：${reason}`);
+    }
   };
 
   const handleChangeDomainPolicy = async (
@@ -454,21 +947,27 @@ export function App() {
         ? { ...rule, homePolicy: nextPolicy }
         : rule,
     );
-    setHighRiskDomains(nextList);
-    await updateUserSettings({ highRiskDomains: nextList });
-    flashSaveNotice(
-      `已将 ${targetDomain} 首页策略切换为「${
-        nextPolicy === 'immersive_feed' ? '纯刷屏强拦截' : '可搜索门户'
-      }」`,
-    );
+    try {
+      await updateUserSettings({ highRiskDomains: nextList });
+      setSaveError(null);
+      setHighRiskDomains(nextList);
+      flashSaveNotice(
+        `已将 ${targetDomain} 首页策略切换为「${
+          nextPolicy === 'immersive_feed' ? '纯刷屏强拦截' : '可搜索门户'
+        }」`,
+      );
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : '存储写入失败';
+      setSaveError(`切换站点策略失败：${reason}`);
+    }
   };
 
   const handlePreviewStartupPrompt = async () => {
     const url =
       typeof chrome !== 'undefined' &&
       typeof chrome.runtime?.getURL === 'function'
-        ? chrome.runtime.getURL('startup-prompt.html')
-        : '/startup-prompt.html';
+        ? chrome.runtime.getURL('startup-prompt.html?preview=1')
+        : '/startup-prompt.html?preview=1';
 
     if (
       typeof chrome !== 'undefined' &&
@@ -488,9 +987,15 @@ export function App() {
     const nextList = highRiskDomains.filter(
       (rule) => rule.domain !== domainToRemove,
     );
-    setHighRiskDomains(nextList);
-    await updateUserSettings({ highRiskDomains: nextList });
-    flashSaveNotice(`已移除高危站点 ${domainToRemove}`);
+    try {
+      await updateUserSettings({ highRiskDomains: nextList });
+      setSaveError(null);
+      setHighRiskDomains(nextList);
+      flashSaveNotice(`已移除高危站点 ${domainToRemove}`);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : '存储写入失败';
+      setSaveError(`移除高危站点失败：${reason}`);
+    }
   };
 
   const handleRestoreDefaultDomains = async () => {
@@ -499,10 +1004,16 @@ export function App() {
       feedPaths: [...item.feedPaths],
       homePolicy: item.homePolicy ?? 'searchable_portal',
     }));
-    setHighRiskDomains(restored);
-    setDomainError(null);
-    await updateUserSettings({ highRiskDomains: restored });
-    flashSaveNotice('高危站点列表已恢复默认');
+    try {
+      await updateUserSettings({ highRiskDomains: restored });
+      setHighRiskDomains(restored);
+      setDomainError(null);
+      setSaveError(null);
+      flashSaveNotice('高危站点列表已恢复默认');
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : '存储写入失败';
+      setSaveError(`恢复默认高危站点失败：${reason}`);
+    }
   };
 
   const handleAddPrivacyRule = async () => {
@@ -516,18 +1027,30 @@ export function App() {
       return;
     }
     const nextRules = [...customPrivacyRules, trimmed];
-    setPrivacyError(null);
-    setNewPrivacyInput('');
-    setCustomPrivacyRules(nextRules);
-    await updateUserSettings({ customPrivacyRules: nextRules });
-    flashSaveNotice(`已新增隐私直通规则 ${trimmed}`);
+    try {
+      await updateUserSettings({ customPrivacyRules: nextRules });
+      setPrivacyError(null);
+      setSaveError(null);
+      setNewPrivacyInput('');
+      setCustomPrivacyRules(nextRules);
+      flashSaveNotice(`已新增隐私直通规则 ${trimmed}`);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : '存储写入失败';
+      setSaveError(`新增隐私规则失败：${reason}`);
+    }
   };
 
   const handleRemovePrivacyRule = async (ruleToRemove: string) => {
     const nextRules = customPrivacyRules.filter((r) => r !== ruleToRemove);
-    setCustomPrivacyRules(nextRules);
-    await updateUserSettings({ customPrivacyRules: nextRules });
-    flashSaveNotice(`已删除隐私直通规则 ${ruleToRemove}`);
+    try {
+      await updateUserSettings({ customPrivacyRules: nextRules });
+      setSaveError(null);
+      setCustomPrivacyRules(nextRules);
+      flashSaveNotice(`已删除隐私直通规则 ${ruleToRemove}`);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : '存储写入失败';
+      setSaveError(`删除隐私规则失败：${reason}`);
+    }
   };
 
   if (!loaded) {
@@ -541,55 +1064,68 @@ export function App() {
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <header className="sticky top-0 z-20 border-b border-white/10 bg-slate-950/90 backdrop-blur-xl">
-        <div className="mx-auto flex max-w-3xl items-center justify-between gap-4 px-6 py-4">
-          <div className="flex items-center gap-2.5">
-            <img
-              src="/icon/32.png"
-              alt=""
-              width={24}
-              height={24}
-              className="h-6 w-6 shrink-0 rounded-md"
-            />
-            <span className="text-lg font-semibold tracking-tight text-slate-50">
-              lock-in-pls
-            </span>
-            <span className="text-sm text-slate-400">扩展设置</span>
-          </div>
-
-          <div className="flex items-center gap-3">
-            {isDirty ? (
-              <span
-                role="status"
-                className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-500/10 px-3 py-1 text-xs font-medium text-amber-300"
-              >
-                <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" />
-                <span>有未保存更改</span>
-                <span className="text-amber-300/80">· {saveShortcutHint}</span>
+        <div className="mx-auto max-w-3xl px-6 py-4">
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5">
+              <img
+                src="/icon/32.png"
+                alt=""
+                width={24}
+                height={24}
+                className="h-6 w-6 shrink-0 rounded-md"
+              />
+              <span className="text-lg font-semibold tracking-tight text-slate-50">
+                lock-in-pls
               </span>
-            ) : (
-              saveNotice && (
+              <span className="text-sm text-slate-400">扩展设置</span>
+            </div>
+
+            <div className="flex items-center gap-3">
+              {isDirty ? (
                 <span
                   role="status"
-                  className="text-xs font-medium text-emerald-400 tabular-nums sm:text-sm"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-500/10 px-3 py-1 text-xs font-medium text-amber-300"
                 >
-                  {saveNotice}
+                  <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" />
+                  <span>有未保存更改</span>
+                  <span className="text-amber-300/80">
+                    · {saveShortcutHint}
+                  </span>
                 </span>
-              )
-            )}
+              ) : (
+                saveNotice && (
+                  <span
+                    role="status"
+                    className="text-xs font-medium text-emerald-400 tabular-nums sm:text-sm"
+                  >
+                    {saveNotice}
+                  </span>
+                )
+              )}
 
-            <button
-              type="button"
-              onClick={() => void handleSaveAll()}
-              disabled={saving}
-              className={`cursor-pointer rounded-xl px-4 py-2 text-sm transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-60 ${
-                isDirty
-                  ? 'bg-emerald-500 font-semibold text-slate-950 shadow-[0_0_22px_-4px_rgba(16,185,129,0.65)] ring-2 ring-emerald-400/45 hover:bg-emerald-400'
-                  : 'border border-white/12 bg-slate-900 font-medium text-slate-200 hover:border-white/20 hover:bg-slate-800 hover:text-slate-50'
-              }`}
-            >
-              {saving ? '保存中...' : '保存配置'}
-            </button>
+              <button
+                type="button"
+                onClick={() => void handleSaveAll()}
+                disabled={saving}
+                className={`cursor-pointer rounded-xl px-4 py-2 text-sm transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-60 ${
+                  isDirty
+                    ? 'bg-emerald-500 font-semibold text-slate-950 shadow-[0_0_22px_-4px_rgba(16,185,129,0.65)] ring-2 ring-emerald-400/45 hover:bg-emerald-400'
+                    : 'border border-white/12 bg-slate-900 font-medium text-slate-200 hover:border-white/20 hover:bg-slate-800 hover:text-slate-50'
+                }`}
+              >
+                {saving ? '保存中...' : '保存配置'}
+              </button>
+            </div>
           </div>
+
+          {saveError && (
+            <div
+              role="alert"
+              className="mt-3 rounded-xl border border-rose-500/40 bg-rose-500/12 px-3.5 py-2.5 text-xs font-medium leading-relaxed text-rose-300"
+            >
+              {saveError}
+            </div>
+          )}
         </div>
       </header>
 
@@ -604,6 +1140,7 @@ export function App() {
           </p>
 
           <form
+            noValidate
             onSubmit={(e) => void handleSaveAll(e)}
             className="mt-6 space-y-5"
           >
@@ -642,11 +1179,7 @@ export function App() {
                   id="api-model"
                   type="text"
                   value={apiForm.model}
-                  onChange={(e) => {
-                    setApiForm((prev) => ({ ...prev, model: e.target.value }));
-                    setTestResult(null);
-                    setSaveNotice(null);
-                  }}
+                  onChange={(e) => handleModelChange(e.target.value)}
                   placeholder="例如 gpt-4o-mini / gemini-2.5-flash / deepseek-chat"
                   className="mt-1.5 w-full rounded-xl border border-white/12 bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 transition-colors duration-150 focus:border-emerald-500 focus:outline-none"
                 />
@@ -691,11 +1224,7 @@ export function App() {
                   id="api-key"
                   type={showApiKey ? 'text' : 'password'}
                   value={apiForm.apiKey}
-                  onChange={(e) => {
-                    setApiForm((prev) => ({ ...prev, apiKey: e.target.value }));
-                    setTestResult(null);
-                    setSaveNotice(null);
-                  }}
+                  onChange={(e) => handleApiKeyChange(e.target.value)}
                   placeholder="sk-..."
                   autoComplete="off"
                   spellCheck={false}
@@ -1037,13 +1566,7 @@ export function App() {
                     type="button"
                     role="radio"
                     aria-checked={selected}
-                    onClick={() => {
-                      setPreferences((prev) => ({
-                        ...prev,
-                        startupPromptMode: option.mode,
-                      }));
-                      setSaveNotice(null);
-                    }}
+                    onClick={() => handleStartupPromptModeChange(option.mode)}
                     className={`flex cursor-pointer flex-col items-start rounded-xl border p-3 text-left transition-colors duration-150 ${
                       selected
                         ? 'border-emerald-500/60 bg-emerald-500/12 text-slate-50'
@@ -1072,23 +1595,29 @@ export function App() {
                 htmlFor="pref-grace"
                 className="block text-sm font-medium text-slate-200"
               >
-                首页 / 搜索过渡宽限期（秒）
+                {PREFERENCE_SECONDS_BOUNDS.gracePeriodSec.label}（秒）
               </label>
               <input
                 id="pref-grace"
                 type="number"
-                min={5}
-                max={600}
-                value={preferences.gracePeriodSec}
-                onChange={(e) => {
-                  setPreferences((prev) => ({
-                    ...prev,
-                    gracePeriodSec: Number(e.target.value),
-                  }));
-                  setSaveNotice(null);
-                }}
-                className="mt-1.5 w-full rounded-xl border border-white/12 bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 tabular-nums transition-colors duration-150 focus:border-emerald-500 focus:outline-none"
+                min={PREFERENCE_SECONDS_BOUNDS.gracePeriodSec.min}
+                max={PREFERENCE_SECONDS_BOUNDS.gracePeriodSec.max}
+                aria-invalid={Boolean(prefErrors.gracePeriodSec)}
+                value={prefDrafts.gracePeriodSec}
+                onChange={(e) =>
+                  handleNumericPrefChange('gracePeriodSec', e.target.value)
+                }
+                className={`mt-1.5 w-full rounded-xl border bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 tabular-nums transition-colors duration-150 focus:outline-none ${
+                  prefErrors.gracePeriodSec
+                    ? 'border-rose-500/70 focus:border-rose-400'
+                    : 'border-white/12 focus:border-emerald-500'
+                }`}
               />
+              {prefErrors.gracePeriodSec && (
+                <p className="mt-1.5 text-xs text-rose-400">
+                  {prefErrors.gracePeriodSec}
+                </p>
+              )}
             </div>
 
             <div>
@@ -1096,23 +1625,29 @@ export function App() {
                 htmlFor="pref-recheck"
                 className="block text-sm font-medium text-slate-200"
               >
-                信息流滚动重检周期（秒）
+                {PREFERENCE_SECONDS_BOUNDS.feedRecheckSec.label}（秒）
               </label>
               <input
                 id="pref-recheck"
                 type="number"
-                min={10}
-                max={600}
-                value={preferences.feedRecheckSec}
-                onChange={(e) => {
-                  setPreferences((prev) => ({
-                    ...prev,
-                    feedRecheckSec: Number(e.target.value),
-                  }));
-                  setSaveNotice(null);
-                }}
-                className="mt-1.5 w-full rounded-xl border border-white/12 bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 tabular-nums transition-colors duration-150 focus:border-emerald-500 focus:outline-none"
+                min={PREFERENCE_SECONDS_BOUNDS.feedRecheckSec.min}
+                max={PREFERENCE_SECONDS_BOUNDS.feedRecheckSec.max}
+                aria-invalid={Boolean(prefErrors.feedRecheckSec)}
+                value={prefDrafts.feedRecheckSec}
+                onChange={(e) =>
+                  handleNumericPrefChange('feedRecheckSec', e.target.value)
+                }
+                className={`mt-1.5 w-full rounded-xl border bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 tabular-nums transition-colors duration-150 focus:outline-none ${
+                  prefErrors.feedRecheckSec
+                    ? 'border-rose-500/70 focus:border-rose-400'
+                    : 'border-white/12 focus:border-emerald-500'
+                }`}
               />
+              {prefErrors.feedRecheckSec && (
+                <p className="mt-1.5 text-xs text-rose-400">
+                  {prefErrors.feedRecheckSec}
+                </p>
+              )}
             </div>
 
             <div>
@@ -1120,23 +1655,29 @@ export function App() {
                 htmlFor="pref-nudge"
                 className="block text-sm font-medium text-slate-200"
               >
-                软提醒缓冲倒计时（秒）
+                {PREFERENCE_SECONDS_BOUNDS.softNudgeSec.label}（秒）
               </label>
               <input
                 id="pref-nudge"
                 type="number"
-                min={5}
-                max={300}
-                value={preferences.softNudgeSec}
-                onChange={(e) => {
-                  setPreferences((prev) => ({
-                    ...prev,
-                    softNudgeSec: Number(e.target.value),
-                  }));
-                  setSaveNotice(null);
-                }}
-                className="mt-1.5 w-full rounded-xl border border-white/12 bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 tabular-nums transition-colors duration-150 focus:border-emerald-500 focus:outline-none"
+                min={PREFERENCE_SECONDS_BOUNDS.softNudgeSec.min}
+                max={PREFERENCE_SECONDS_BOUNDS.softNudgeSec.max}
+                aria-invalid={Boolean(prefErrors.softNudgeSec)}
+                value={prefDrafts.softNudgeSec}
+                onChange={(e) =>
+                  handleNumericPrefChange('softNudgeSec', e.target.value)
+                }
+                className={`mt-1.5 w-full rounded-xl border bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 tabular-nums transition-colors duration-150 focus:outline-none ${
+                  prefErrors.softNudgeSec
+                    ? 'border-rose-500/70 focus:border-rose-400'
+                    : 'border-white/12 focus:border-emerald-500'
+                }`}
               />
+              {prefErrors.softNudgeSec && (
+                <p className="mt-1.5 text-xs text-rose-400">
+                  {prefErrors.softNudgeSec}
+                </p>
+              )}
             </div>
 
             <div>
@@ -1144,23 +1685,29 @@ export function App() {
                 htmlFor="pref-snooze"
                 className="block text-sm font-medium text-slate-200"
               >
-                「再看一会儿」暂停提醒时长（秒）
+                {PREFERENCE_SECONDS_BOUNDS.snoozeSec.label}（秒）
               </label>
               <input
                 id="pref-snooze"
                 type="number"
-                min={30}
-                max={1800}
-                value={preferences.snoozeSec}
-                onChange={(e) => {
-                  setPreferences((prev) => ({
-                    ...prev,
-                    snoozeSec: Number(e.target.value),
-                  }));
-                  setSaveNotice(null);
-                }}
-                className="mt-1.5 w-full rounded-xl border border-white/12 bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 tabular-nums transition-colors duration-150 focus:border-emerald-500 focus:outline-none"
+                min={PREFERENCE_SECONDS_BOUNDS.snoozeSec.min}
+                max={PREFERENCE_SECONDS_BOUNDS.snoozeSec.max}
+                aria-invalid={Boolean(prefErrors.snoozeSec)}
+                value={prefDrafts.snoozeSec}
+                onChange={(e) =>
+                  handleNumericPrefChange('snoozeSec', e.target.value)
+                }
+                className={`mt-1.5 w-full rounded-xl border bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 tabular-nums transition-colors duration-150 focus:outline-none ${
+                  prefErrors.snoozeSec
+                    ? 'border-rose-500/70 focus:border-rose-400'
+                    : 'border-white/12 focus:border-emerald-500'
+                }`}
               />
+              {prefErrors.snoozeSec && (
+                <p className="mt-1.5 text-xs text-rose-400">
+                  {prefErrors.snoozeSec}
+                </p>
+              )}
             </div>
           </div>
 
@@ -1177,13 +1724,7 @@ export function App() {
               type="button"
               role="switch"
               aria-checked={preferences.enableWrapUp}
-              onClick={() => {
-                setPreferences((prev) => ({
-                  ...prev,
-                  enableWrapUp: !prev.enableWrapUp,
-                }));
-                setSaveNotice(null);
-              }}
+              onClick={handleToggleEnableWrapUp}
               className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors duration-150 ${
                 preferences.enableWrapUp ? 'bg-emerald-500' : 'bg-slate-700'
               }`}

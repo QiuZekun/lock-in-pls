@@ -316,8 +316,15 @@ export default defineContentScript({
     let wrapUpSession: SessionState | null = null;
     let localSavedWrapUpId: string | null = null;
 
-    let shadowUi: ShadowRootContentScriptUi<Root> | null = null;
+    interface MountedShadowPayload {
+      root: Root;
+      cleanupListeners: () => void;
+    }
+
+    let shadowUi: ShadowRootContentScriptUi<MountedShadowPayload> | null = null;
+    let isShadowUiMounted = false;
     let reactRoot: Root | null = null;
+    let mountGeneration = 0;
     let mountQueue: Promise<void> = Promise.resolve();
 
     // ======================== 页面检测与定时器运行态 ========================
@@ -334,6 +341,7 @@ export default defineContentScript({
     );
 
     let checkSequence = 0;
+    const checkedRouteKeys = new Set<string>();
     let pendingRouteKey: string | null = null;
     let inFlightRouteKey: string | null = null;
     let activeGraceRouteKey: string | null = null;
@@ -514,14 +522,42 @@ export default defineContentScript({
         return;
       }
 
-      const seq = ++checkSequence;
+      const previousPillOverride = pillOverride;
+      const activeSession = runtimeState.session;
+      const requestSessionId = activeSession.id;
+      const requestIntent = activeSession.intent;
+      const requestNormalizedUrl = normalizedUrl;
+
       inFlightRouteKey = routeKey;
       pendingRouteKey = null;
 
+      // QA-07：信息流 60s 周期重检仅使用当前视口可见文本；
+      // 若视口无文本，严禁回退 extractPageSnippet 抓取屏幕外旧文章，直接恢复状态等待下一周期。
+      let snippet: string;
+      if (options.isFeedRecheck) {
+        snippet = extractViewportSnippet(document, window);
+        if (!snippet.trim()) {
+          if (inFlightRouteKey === routeKey) {
+            inFlightRouteKey = null;
+          }
+          pillOverride = previousPillOverride;
+          scheduleUiSync();
+          startFeedRecheckLoopIfNeeded();
+          return;
+        }
+      } else {
+        snippet = options.useViewport
+          ? extractViewportSnippet(document, window)
+          : extractPageSnippet(document, targetUrl);
+
+        if (!snippet && options.useViewport) {
+          snippet = extractPageSnippet(document, targetUrl);
+        }
+      }
+
+      const seq = ++checkSequence;
       const classification = classifyPage(targetUrl, settings.highRiskDomains);
       currentClassification = classification;
-
-      const activeSession = runtimeState.session;
       lastStableTitle = document.title || lastStableTitle;
 
       // 1. 请求前将 StatusPill 切为蓝色脉冲「语义检测中」
@@ -531,15 +567,6 @@ export default defineContentScript({
         '正在分析当前页面语义...',
       );
       scheduleUiSync();
-
-      // 2. 提取最小必要正文片段（常规内容抽取 vs 视口可见文本抽取）
-      let snippet = options.useViewport
-        ? extractViewportSnippet(document, window)
-        : extractPageSnippet(document, targetUrl);
-
-      if (!snippet && options.useViewport) {
-        snippet = extractPageSnippet(document, targetUrl);
-      }
 
       let resolvedTitle = document.title || '';
       if (isYoutubeShortsUrl(targetUrl)) {
@@ -572,12 +599,15 @@ export default defineContentScript({
         inFlightRouteKey = null;
       }
 
-      // 若等待期间会话已结束、已切到新页面或已有更新序号的检测，丢弃过期结果
+      // QA-08：消费响应前同时校验检测序号、会话 ID、专注意图与当前归一化 URL，任一不匹配立即丢弃过期结果
       if (
         ctx.isInvalid ||
         seq !== checkSequence ||
         runtimeState.mode !== 'focusing' ||
-        !runtimeState.session
+        !runtimeState.session ||
+        runtimeState.session.id !== requestSessionId ||
+        runtimeState.session.intent !== requestIntent ||
+        normalizeUrlForCache(window.location.href) !== requestNormalizedUrl
       ) {
         return;
       }
@@ -586,6 +616,8 @@ export default defineContentScript({
         enterPrivacyPassThrough();
         return;
       }
+
+      checkedRouteKeys.add(routeKey);
 
       if (!res.ok) {
         activeIntervention = { kind: 'none' };
@@ -660,6 +692,9 @@ export default defineContentScript({
               ? { canReloadPortal: res.data.canReloadPortal }
               : {}),
           };
+        } else if (document.visibilityState !== 'visible') {
+          // QA-09：页面已切到后台不可见时不挂载软提醒，待下次切回由 tab_activated 重新判定
+          activeIntervention = { kind: 'none' };
         } else if (
           activeIntervention.kind === 'soft_nudge' &&
           activeIntervention.normalizedUrl === normalizedUrl
@@ -714,6 +749,9 @@ export default defineContentScript({
         return;
       }
 
+      // QA-08：进入新宽限期时统一递增 checkSequence 并清空飞行键，作废旧页面飞行中请求
+      checkSequence += 1;
+      inFlightRouteKey = null;
       clearPendingSettle();
       clearFeedRecheck();
 
@@ -996,6 +1034,7 @@ export default defineContentScript({
       if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
         isCurrentPagePrivacy = false;
         activeIntervention = { kind: 'none' };
+        checkedRouteKeys.clear();
         stopAllDetection();
         scheduleUiSync();
         return;
@@ -1042,7 +1081,7 @@ export default defineContentScript({
       }
 
       // tab_activated：
-      // - 普通内容页：直接送检（命中后台 Layer 2 缓存极速返回并更新最近正事 Tab，或对 degraded/off_track 重检）
+      // - 普通内容页：首次前台激活尚未采样时遵守 700ms DOM 稳定防抖（QA-19）；已采样过的页面保留快速路径
       // - 信息流页：已完成首检且非 degraded 时交由 60s 可见停留重检接管，避免切 Tab 频繁消耗 Token
       if (options.trigger === 'tab_activated') {
         if (
@@ -1055,10 +1094,20 @@ export default defineContentScript({
         if (
           currentClassification.isFeed &&
           pillOverride !== null &&
-          pillOverride.indicator !== 'degraded'
+          pillOverride.indicator !== 'degraded' &&
+          pillOverride.indicator !== 'off_track'
         ) {
           startFeedRecheckLoopIfNeeded();
           scheduleUiSync();
+          return;
+        }
+        if (!currentClassification.isFeed && !checkedRouteKeys.has(routeKey)) {
+          scheduleUiSync();
+          scheduleSettledContentCheck(routeKey, {
+            isSpaTransition: false,
+            previousTitle: options.previousTitle,
+            previousShortsTitle: options.previousShortsTitle,
+          });
           return;
         }
         clearGracePeriod();
@@ -1109,7 +1158,8 @@ export default defineContentScript({
         return;
       }
 
-      // 真实 SPA 路由切换：清理旧页面软提醒/全屏遮罩与挂起状态，启动新路由判定
+      // 真实 SPA 路由切换：递增 checkSequence 作废旧页面飞行请求，清理旧软提醒/全屏遮罩与挂起状态，启动新路由判定
+      checkSequence += 1;
       activeIntervention = { kind: 'none' };
       pillOverride = null;
       clearPendingSettle();
@@ -1360,6 +1410,8 @@ export default defineContentScript({
         return;
       }
 
+      const expiredSessionId = runtimeState.session.id;
+      const expiredIntent = runtimeState.session.intent;
       const expiredUrl = window.location.href;
       const expiredNormalizedUrl = normalizeUrlForCache(expiredUrl);
       const currentReason =
@@ -1376,6 +1428,8 @@ export default defineContentScript({
         ctx.isInvalid ||
         runtimeState.mode !== 'focusing' ||
         !runtimeState.session ||
+        runtimeState.session.id !== expiredSessionId ||
+        runtimeState.session.intent !== expiredIntent ||
         isCurrentPagePrivacy ||
         normalizeUrlForCache(window.location.href) !== expiredNormalizedUrl
       ) {
@@ -1533,6 +1587,12 @@ export default defineContentScript({
                 onBackToWork={handleBackToWork}
                 onWhitelist={handleWhitelistCurrentPage}
                 onExpired={handleSoftNudgeExpired}
+                onVisibilityHidden={() => {
+                  if (activeIntervention.kind === 'soft_nudge') {
+                    activeIntervention = { kind: 'none' };
+                    scheduleUiSync();
+                  }
+                }}
               />
             )}
           {showFocusingUi &&
@@ -1586,8 +1646,8 @@ export default defineContentScript({
       );
     };
 
-    const syncUiMount = async () => {
-      if (ctx.isInvalid) return;
+    const computeShouldMount = (): boolean => {
+      if (ctx.isInvalid) return false;
 
       const showFocusingUi =
         runtimeState.mode === 'focusing' &&
@@ -1595,22 +1655,28 @@ export default defineContentScript({
         !isCurrentPagePrivacy &&
         wrapUpSession === null;
 
-      const shouldMount =
+      return (
         showFocusingUi ||
         intentCard.open ||
-        (wrapUpSession !== null && !isCurrentPagePrivacy);
+        (wrapUpSession !== null && !isCurrentPagePrivacy)
+      );
+    };
 
-      if (!shouldMount) {
-        if (shadowUi) {
+    const syncUiMount = async (gen: number) => {
+      if (ctx.isInvalid || gen !== mountGeneration) return;
+
+      if (!computeShouldMount()) {
+        // QA-18：无需展示 UI 时仅卸载 React 树并脱离 DOM，保留 shadowUi 实例供后续复用
+        if (shadowUi && isShadowUiMounted) {
           shadowUi.remove();
-          shadowUi = null;
+          isShadowUiMounted = false;
           reactRoot = null;
         }
         return;
       }
 
       if (!shadowUi) {
-        shadowUi = await createShadowRootUi(ctx, {
+        const createdUi = await createShadowRootUi(ctx, {
           name: 'lock-in-pls-ui',
           position: 'inline',
           anchor: 'html',
@@ -1635,25 +1701,65 @@ export default defineContentScript({
 
             const root = ReactDOM.createRoot(mountEl);
             reactRoot = root;
-            return root;
+            return {
+              root,
+              cleanupListeners: () => {
+                shadowContainer.removeEventListener(
+                  'keydown',
+                  stopKeyboardPropagation,
+                );
+                shadowContainer.removeEventListener(
+                  'keyup',
+                  stopKeyboardPropagation,
+                );
+                shadowContainer.removeEventListener(
+                  'keypress',
+                  stopKeyboardPropagation,
+                );
+              },
+            };
           },
-          onRemove: (root) => {
-            root?.unmount();
-            if (reactRoot === root) {
+          onRemove: (mounted) => {
+            mounted?.cleanupListeners();
+            mounted?.root.unmount();
+            if (mounted && reactRoot === mounted.root) {
               reactRoot = null;
             }
           },
         });
+
+        // QA-14：异步创建返回后立刻二次检查上下文与挂载条件，若已失效立即销毁放弃挂载，杜绝残留 UI 与定时器
+        if (ctx.isInvalid) {
+          createdUi.remove();
+          isShadowUiMounted = false;
+          reactRoot = null;
+          return;
+        }
+
+        // QA-18：同一文档仅创建一次 shadowUi 实例并缓存复用，避免往 ctx.signal 重复累积 abort 监听器
+        shadowUi = createdUi;
+
+        if (gen !== mountGeneration || !computeShouldMount()) {
+          createdUi.remove();
+          isShadowUiMounted = false;
+          reactRoot = null;
+          return;
+        }
+      }
+
+      if (!isShadowUiMounted) {
         shadowUi.mount();
+        isShadowUiMounted = true;
       }
 
       renderReactTree();
     };
 
     function scheduleUiSync() {
+      const gen = ++mountGeneration;
       mountQueue = mountQueue
         .catch(() => undefined)
-        .then(() => syncUiMount());
+        .then(() => syncUiMount(gen));
     }
 
     function applyIncomingRuntimeState(nextState: RuntimeState) {
@@ -1702,6 +1808,7 @@ export default defineContentScript({
         pillOverride = null;
         activeIntervention = { kind: 'none' };
         isCurrentPagePrivacy = false;
+        checkedRouteKeys.clear();
         stopAllDetection();
         scheduleUiSync();
         return;
@@ -1715,6 +1822,7 @@ export default defineContentScript({
       if (sessionChanged) {
         pillOverride = null;
         activeIntervention = { kind: 'none' };
+        checkedRouteKeys.clear();
         stopAllDetection();
         // 仅当前台可见标签页或当前交互页立即启动检测；后台非活跃 Tab 留待 onActivated 按需检测
         if (document.visibilityState === 'visible') {
@@ -1800,6 +1908,11 @@ export default defineContentScript({
     const handleVisibilityChange = () => {
       lastFeedTickAt = Date.now();
       if (document.visibilityState !== 'visible') {
+        // QA-09（PRD §3.3）：切走 Tab（页面不可见）时自动撤回软提醒与倒计时；全屏遮罩保持不撤回
+        if (activeIntervention.kind === 'soft_nudge') {
+          activeIntervention = { kind: 'none' };
+          scheduleUiSync();
+        }
         return;
       }
       if (runtimeState.mode === 'focusing' && runtimeState.session) {
@@ -1951,7 +2064,10 @@ export default defineContentScript({
             'off_track',
             message.payload.reason,
           );
-          if (activeIntervention.kind !== 'fullscreen_shield') {
+          if (
+            activeIntervention.kind !== 'fullscreen_shield' &&
+            document.visibilityState === 'visible'
+          ) {
             activeIntervention = {
               kind: 'soft_nudge',
               url: window.location.href,
@@ -2055,6 +2171,8 @@ export default defineContentScript({
     chrome.runtime.onMessage.addListener(handleRuntimeMessage);
 
     ctx.onInvalidated(() => {
+      mountGeneration += 1;
+      checkedRouteKeys.clear();
       stopAllDetection();
       window.removeEventListener('keydown', handleShortcutCaptureKeyDown, true);
       window.removeEventListener('popstate', handleUrlChangeDetected);
@@ -2075,6 +2193,7 @@ export default defineContentScript({
       if (shadowUi) {
         shadowUi.remove();
         shadowUi = null;
+        isShadowUiMounted = false;
         reactRoot = null;
       }
     });

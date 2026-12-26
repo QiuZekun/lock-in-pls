@@ -11,6 +11,8 @@ export interface SoftNudgeToastProps {
   onBackToWork: () => Promise<void>;
   onWhitelist: () => Promise<void>;
   onExpired: () => Promise<void> | void;
+  /** 标签页切走不可见时立即取消倒计时并通知外层撤回提醒条（PRD §3.3） */
+  onVisibilityHidden?: () => void;
 }
 
 const TICK_STEP_MS = 100;
@@ -25,6 +27,7 @@ export function SoftNudgeToast({
   onBackToWork,
   onWhitelist,
   onExpired,
+  onVisibilityHidden,
 }: SoftNudgeToastProps) {
   const safeDurationSec =
     Number.isFinite(countdownSec) && countdownSec > 0
@@ -42,8 +45,10 @@ export function SoftNudgeToast({
   const expiredNotifiedRef = useRef(false);
   const busyRef = useRef(false);
   const onExpiredRef = useRef(onExpired);
+  const onVisibilityHiddenRef = useRef(onVisibilityHidden);
 
   onExpiredRef.current = onExpired;
+  onVisibilityHiddenRef.current = onVisibilityHidden;
   busyRef.current = busyAction !== null;
 
   useEffect(() => {
@@ -57,14 +62,24 @@ export function SoftNudgeToast({
     lastTickAtRef.current = Date.now();
     expiredNotifiedRef.current = false;
 
+    let timer = 0;
+
     const handleVisibilityChange = () => {
-      // 切走/切回 Tab 时重置采样基准时间戳，确保后台隐藏期间零递减
       lastTickAtRef.current = Date.now();
+      if (document.visibilityState !== 'visible') {
+        // PRD §3.3：切走 Tab 时立即取消倒计时并触发提醒条撤回
+        expiredNotifiedRef.current = true;
+        if (timer) {
+          window.clearInterval(timer);
+          timer = 0;
+        }
+        onVisibilityHiddenRef.current?.();
+      }
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    const timer = window.setInterval(() => {
+    timer = window.setInterval(() => {
       const now = Date.now();
       const rawDelta = Math.max(0, now - lastTickAtRef.current);
       lastTickAtRef.current = now;
@@ -90,7 +105,9 @@ export function SoftNudgeToast({
     }, TICK_STEP_MS);
 
     return () => {
-      window.clearInterval(timer);
+      if (timer) {
+        window.clearInterval(timer);
+      }
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [nudgeKey, countdownSec]);
@@ -144,7 +161,7 @@ export function SoftNudgeToast({
             </span>
           </div>
           <span
-            title="仅在当前标签页可见时倒计时，归零后将展开全屏提醒"
+            title="切走标签页将自动撤回提醒，停留倒计时归零后将展开全屏提醒"
             className="rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-0.5 text-xs font-semibold text-amber-300 tabular-nums"
           >
             {secondsLeft}s

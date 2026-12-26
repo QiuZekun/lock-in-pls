@@ -258,7 +258,7 @@ lock-in-pls/
   - **QA-06 [P1]**：新增 `SessionState.tabLastOnTrackAt` 记录各正事 Tab 最近访问时间；`backToWork()` 情形 B 当最近正事 Tab 已关闭时，按最近访问顺序自动切回其他仍存活正事 Tab，全失效才进情形 C。
   - **QA-11 [P1]（存储锁队列部分）**：修复 `storage.ts` 中 `withKeyLock` 异常拒绝传递与引用清理。
   - **QA-12 / QA-13 / QA-15 [P1/P2]**：开机询问页全窗口去重与聚焦、冷启动窗口未就绪时的有界重试恢复，以及切为 `startupPromptMode: 'off'` 时清除旧 `pendingStartupPrompt`。
-- [ ] **7.0-B Milestone 1 前台交互、生命周期与设置页缺陷修复**：
+- [x] **7.0-B Milestone 1 前台交互、生命周期与设置页缺陷修复**：
   - **QA-03 [P1]**：设置页「预览询问页」采用 `?preview=1` 纯沙盒模式，操作仅演示不改动真实专注/休闲状态。
   - **QA-04 [P1]**：修复网页版 `WrapUpModal` 捕获阶段 `stopPropagation` 导致输入框按 `Enter` 无法保存的问题。
   - **QA-07 [P1]**：信息流周期重检（`isFeedRecheck`）视口无文本时禁止回退整页正文抽取，避免误采屏幕外旧文章。

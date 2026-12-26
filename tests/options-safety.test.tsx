@@ -1,0 +1,343 @@
+// @vitest-environment happy-dom
+import React, { act } from 'react';
+import ReactDOM, { type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  App as OptionsApp,
+  PREFERENCE_SECONDS_BOUNDS,
+} from '../entrypoints/options/App';
+import {
+  DEFAULT_USER_SETTINGS,
+  STORAGE_KEYS,
+} from '../src/constants/defaults';
+import { getUserSettings } from '../src/core/storage';
+
+(
+  globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+
+type StorageChangeListener = (
+  changes: Record<string, chrome.storage.StorageChange>,
+  areaName: string,
+) => void;
+
+function installSharedChromeStorage() {
+  const store: Record<string, unknown> = {
+    [STORAGE_KEYS.USER_SETTINGS]: structuredClone(DEFAULT_USER_SETTINGS),
+  };
+  const listeners = new Set<StorageChangeListener>();
+  let nextWriteError: Error | null = null;
+
+  const local = {
+    get: vi.fn(async (keys?: string | string[] | null) => {
+      if (!keys) return structuredClone(store);
+      if (typeof keys === 'string') {
+        return keys in store ? { [keys]: structuredClone(store[keys]) } : {};
+      }
+      const picked: Record<string, unknown> = {};
+      for (const k of keys) {
+        if (k in store) picked[k] = structuredClone(store[k]);
+      }
+      return picked;
+    }),
+    set: vi.fn(async (items: Record<string, unknown>) => {
+      if (nextWriteError) {
+        const err = nextWriteError;
+        nextWriteError = null;
+        throw err;
+      }
+      const changes: Record<string, chrome.storage.StorageChange> = {};
+      for (const [k, v] of Object.entries(items)) {
+        changes[k] = {
+          oldValue: k in store ? structuredClone(store[k]) : undefined,
+          newValue: structuredClone(v),
+        };
+        store[k] = structuredClone(v);
+      }
+      for (const listener of listeners) {
+        listener(changes, 'local');
+      }
+    }),
+  };
+
+  vi.stubGlobal('chrome', {
+    storage: {
+      local,
+      onChanged: {
+        addListener: vi.fn((fn: StorageChangeListener) => {
+          listeners.add(fn);
+        }),
+        removeListener: vi.fn((fn: StorageChangeListener) => {
+          listeners.delete(fn);
+        }),
+      },
+    },
+    runtime: {
+      id: 'test-ext-id',
+      getURL: vi.fn((path: string) => `chrome-extension://test-ext-id/${path}`),
+      sendMessage: vi.fn(async () => ({
+        ok: true,
+        data: { connected: true, latencyMs: 120, model: 'gpt-4o-mini' },
+      })),
+    },
+    tabs: {
+      create: vi.fn(async () => ({ id: 88 })),
+    },
+  });
+
+  return {
+    local,
+    failNextSet(error: Error) {
+      nextWriteError = error;
+    },
+  };
+}
+
+function setInputValue(input: HTMLInputElement, nextValue: string) {
+  const nativeSetter = Object.getOwnPropertyDescriptor(
+    window.HTMLInputElement.prototype,
+    'value',
+  )?.set;
+  if (nativeSetter) {
+    nativeSetter.call(input, nextValue);
+  } else {
+    input.value = nextValue;
+  }
+  input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+}
+
+function findSaveButton(container: HTMLElement): HTMLButtonElement {
+  const btn = Array.from(container.querySelectorAll('button')).find((b) =>
+    b.textContent?.includes('保存'),
+  );
+  if (!btn) {
+    throw new Error('Save button not found');
+  }
+  return btn;
+}
+
+describe('Phase 7.0-B Options Incremental Save, Write Failure Recovery & Range Validation (QA-10 / QA-11 / QA-16)', () => {
+  const mountedInstances: Array<{ root: Root; container: HTMLElement }> = [];
+
+  beforeEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  afterEach(async () => {
+    while (mountedInstances.length > 0) {
+      const inst = mountedInstances.pop()!;
+      await act(async () => {
+        inst.root.unmount();
+      });
+      inst.container.remove();
+    }
+    vi.unstubAllGlobals();
+  });
+
+  async function renderOptionsTab() {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = ReactDOM.createRoot(container);
+    mountedInstances.push({ root, container });
+    await act(async () => {
+      root.render(<OptionsApp />);
+    });
+    return { container, root };
+  }
+
+  it('[QA-10] prevents dual-open Options pages from overwriting each other via field-granular dirty patches and live non-dirty syncing', async () => {
+    installSharedChromeStorage();
+
+    // Open two independent Options instances simultaneously (Tab A and Tab B)
+    const tabA = await renderOptionsTab();
+    const tabB = await renderOptionsTab();
+
+    const apiKeyInputA = tabA.container.querySelector(
+      '#api-key',
+    ) as HTMLInputElement;
+    const modelInputA = tabA.container.querySelector(
+      '#api-model',
+    ) as HTMLInputElement;
+    const recheckInputA = tabA.container.querySelector(
+      '#pref-recheck',
+    ) as HTMLInputElement;
+
+    const modelInputB = tabB.container.querySelector(
+      '#api-model',
+    ) as HTMLInputElement;
+    const recheckInputB = tabB.container.querySelector(
+      '#pref-recheck',
+    ) as HTMLInputElement;
+
+    // 1. Tab A edits ONLY apiKey (does NOT save yet)
+    await act(async () => {
+      setInputValue(apiKeyInputA, 'sk-live-from-tab-A');
+    });
+
+    // 2. Tab B edits model and feedRecheckSec, then saves
+    await act(async () => {
+      setInputValue(modelInputB, 'deepseek-chat');
+      setInputValue(recheckInputB, '120');
+    });
+    await act(async () => {
+      findSaveButton(tabB.container).click();
+    });
+
+    // 3. Tab A automatically syncs non-dirty fields (model & feedRecheckSec) while preserving its dirty apiKey draft!
+    expect(modelInputA.value).toBe('deepseek-chat');
+    expect(recheckInputA.value).toBe('120');
+    expect(apiKeyInputA.value).toBe('sk-live-from-tab-A');
+
+    // 4. Now Tab A saves — MUST only patch api.apiKey and NEVER roll back Tab B's model or feedRecheckSec!
+    await act(async () => {
+      findSaveButton(tabA.container).click();
+    });
+
+    const finalSettings = await getUserSettings();
+    expect(finalSettings.api.apiKey).toBe('sk-live-from-tab-A');
+    expect(finalSettings.api.model).toBe('deepseek-chat');
+    expect(finalSettings.preferences.feedRecheckSec).toBe(120);
+    expect(finalSettings.preferences.gracePeriodSec).toBe(45);
+  });
+
+  it('[QA-11] unlocks the Save button via try/catch/finally on QUOTA_BYTES failure, preserves user drafts, displays red alert, and succeeds on immediate retry', async () => {
+    const storageEnv = installSharedChromeStorage();
+    const { container } = await renderOptionsTab();
+
+    const apiKeyInput = container.querySelector('#api-key') as HTMLInputElement;
+    const graceInput = container.querySelector(
+      '#pref-grace',
+    ) as HTMLInputElement;
+
+    await act(async () => {
+      setInputValue(apiKeyInput, 'sk-draft-survives-quota-error');
+      setInputValue(graceInput, '90');
+    });
+
+    // Simulate QUOTA_BYTES write failure on first save attempt
+    storageEnv.failNextSet(new Error('QUOTA_BYTES quota exceeded'));
+
+    const saveBtn = findSaveButton(container);
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    // 1. Button MUST NOT remain stuck in disabled "保存中..." state
+    expect(saveBtn.disabled).toBe(false);
+    expect(saveBtn.textContent).toBe('保存配置');
+
+    // 2. User drafts remain intact and top red alert clearly reports the failure
+    expect(apiKeyInput.value).toBe('sk-draft-survives-quota-error');
+    expect(graceInput.value).toBe('90');
+    const alertBox = container.querySelector('[role="alert"]');
+    expect(alertBox).not.toBeNull();
+    expect(alertBox?.textContent).toContain('QUOTA_BYTES');
+
+    // 3. Immediate retry succeeds and clears the red error alert
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain('全部配置已保存');
+
+    const persisted = await getUserSettings();
+    expect(persisted.api.apiKey).toBe('sk-draft-survives-quota-error');
+    expect(persisted.preferences.gracePeriodSec).toBe(90);
+  });
+
+  it('[QA-16] shares unified min/max bounds across inputs, Save button, and Cmd/Ctrl+S shortcut, rejecting out-of-range values with clear Chinese error prompts', async () => {
+    const storageEnv = installSharedChromeStorage();
+    const { container } = await renderOptionsTab();
+
+    const graceInput = container.querySelector(
+      '#pref-grace',
+    ) as HTMLInputElement;
+    const recheckInput = container.querySelector(
+      '#pref-recheck',
+    ) as HTMLInputElement;
+    const nudgeInput = container.querySelector(
+      '#pref-nudge',
+    ) as HTMLInputElement;
+    const snoozeInput = container.querySelector(
+      '#pref-snooze',
+    ) as HTMLInputElement;
+
+    // 1. Input min/max attributes match unified PREFERENCE_SECONDS_BOUNDS constants
+    expect(Number(graceInput.min)).toBe(
+      PREFERENCE_SECONDS_BOUNDS.gracePeriodSec.min,
+    );
+    expect(Number(graceInput.max)).toBe(
+      PREFERENCE_SECONDS_BOUNDS.gracePeriodSec.max,
+    );
+    expect(Number(recheckInput.min)).toBe(
+      PREFERENCE_SECONDS_BOUNDS.feedRecheckSec.min,
+    );
+    expect(Number(recheckInput.max)).toBe(
+      PREFERENCE_SECONDS_BOUNDS.feedRecheckSec.max,
+    );
+    expect(Number(nudgeInput.min)).toBe(
+      PREFERENCE_SECONDS_BOUNDS.softNudgeSec.min,
+    );
+    expect(Number(nudgeInput.max)).toBe(
+      PREFERENCE_SECONDS_BOUNDS.softNudgeSec.max,
+    );
+    expect(Number(snoozeInput.min)).toBe(
+      PREFERENCE_SECONDS_BOUNDS.snoozeSec.min,
+    );
+    expect(Number(snoozeInput.max)).toBe(
+      PREFERENCE_SECONDS_BOUNDS.snoozeSec.max,
+    );
+
+    storageEnv.local.set.mockClear();
+
+    // 2. Enter out-of-range feedRecheckSec = 6 (< 10) and click Save button -> rejected!
+    await act(async () => {
+      setInputValue(recheckInput, '6');
+    });
+    await act(async () => {
+      findSaveButton(container).click();
+    });
+
+    expect(storageEnv.local.set).not.toHaveBeenCalled();
+    const alertAfterClick = container.querySelector('[role="alert"]');
+    expect(alertAfterClick?.textContent).toContain('信息流滚动重检周期');
+    expect(alertAfterClick?.textContent).toContain('10–600');
+
+    // 3. Pressing Cmd+S / Ctrl+S with out-of-range value ALSO hits the exact same validation and refuses to save!
+    await act(async () => {
+      window.dispatchEvent(
+        new window.KeyboardEvent('keydown', {
+          key: 's',
+          metaKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(storageEnv.local.set).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      '10–600',
+    );
+
+    // 4. Correcting feedRecheckSec to 45 and pressing Cmd+S saves cleanly
+    await act(async () => {
+      setInputValue(recheckInput, '45');
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new window.KeyboardEvent('keydown', {
+          key: 's',
+          metaKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+
+    expect(storageEnv.local.set).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect((await getUserSettings()).preferences.feedRecheckSec).toBe(45);
+  });
+});
