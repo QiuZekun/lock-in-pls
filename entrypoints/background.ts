@@ -4,10 +4,12 @@ import {
   cancelFocus,
   checkIdleHighRisk,
   completeFocus,
+  dismissStartupPrompt,
   dispatchExpiredFocusWrapUp,
   endLeisure,
   evaluatePageCheck,
   getStateSnapshot,
+  handleBrowserStartup,
   handleSessionAlarm,
   handleSoftNudgeExpired,
   handleTabRemoved,
@@ -145,10 +147,17 @@ async function dispatchBackgroundRequest(
       return { runtimeState };
     }
 
+    case 'DISMISS_STARTUP_PROMPT': {
+      const runtimeState = await dismissStartupPrompt();
+      void broadcastRuntimeState(runtimeState);
+      return { runtimeState };
+    }
+
     case 'CHECK_IDLE_HIGH_RISK': {
       const {
         shouldPromptIntent,
         matchedDomain,
+        shouldPromptStartup,
         expired,
         runtimeState,
         expiredFocusSession,
@@ -159,6 +168,7 @@ async function dispatchBackgroundRequest(
       return {
         shouldPromptIntent,
         ...(matchedDomain ? { matchedDomain } : {}),
+        ...(shouldPromptStartup ? { shouldPromptStartup: true } : {}),
       };
     }
 
@@ -167,11 +177,12 @@ async function dispatchBackgroundRequest(
     }
 
     case 'SOFT_NUDGE_EXPIRED': {
-      const { shouldShowShield } = await handleSoftNudgeExpired(
-        sender.tab?.id,
-        message.payload,
-      );
-      return { shouldShowShield };
+      const { shouldShowShield, canReloadPortal } =
+        await handleSoftNudgeExpired(sender.tab?.id, message.payload);
+      return {
+        shouldShowShield,
+        ...(canReloadPortal !== undefined ? { canReloadPortal } : {}),
+      };
     }
 
     case 'BACK_TO_WORK': {
@@ -229,7 +240,15 @@ export default defineBackground(() => {
   });
 
   chrome.runtime.onStartup.addListener(() => {
-    void initializeServiceWorkerState();
+    void (async () => {
+      const { runtimeState, expired, expiredFocusSession } =
+        await handleBrowserStartup();
+      if (expired) {
+        await broadcastExpiredStateAndWrapUp(runtimeState, expiredFocusSession);
+      } else if (runtimeState.pendingStartupPrompt) {
+        await broadcastRuntimeState(runtimeState);
+      }
+    })();
   });
 
   chrome.alarms.onAlarm.addListener((alarm) => {

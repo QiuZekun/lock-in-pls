@@ -27,42 +27,52 @@ export const DEFAULT_HIGH_RISK_DOMAINS: HighRiskSiteRule[] = [
   {
     domain: 'bilibili.com',
     feedPaths: ['/', '/v/popular'],
+    homePolicy: 'searchable_portal',
   },
   {
     domain: 'youtube.com',
     feedPaths: ['/', '/feed/trending', '/feed/subscriptions', '/shorts'],
+    homePolicy: 'searchable_portal',
   },
   {
     domain: 'x.com',
     feedPaths: ['/', '/home', '/explore'],
+    homePolicy: 'searchable_portal',
   },
   {
     domain: 'twitter.com',
     feedPaths: ['/', '/home', '/explore'],
+    homePolicy: 'searchable_portal',
   },
   {
     domain: 'xiaohongshu.com',
     feedPaths: ['/', '/explore'],
+    homePolicy: 'searchable_portal',
   },
   {
     domain: 'taobao.com',
     feedPaths: ['/'],
+    homePolicy: 'searchable_portal',
   },
   {
     domain: 'jd.com',
     feedPaths: ['/'],
+    homePolicy: 'searchable_portal',
   },
   {
     domain: 'zhihu.com',
     feedPaths: ['/', '/hot', '/follow'],
+    homePolicy: 'searchable_portal',
   },
   {
     domain: 'weibo.com',
     feedPaths: ['/', '/hot'],
+    homePolicy: 'searchable_portal',
   },
   {
     domain: 'douyin.com',
     feedPaths: ['/', '/discover', '/hot'],
+    homePolicy: 'immersive_feed',
   },
 ];
 
@@ -149,7 +159,7 @@ export const DEFAULT_PRIVACY_RULES: BuiltinPrivacyRules = {
   ],
 };
 
-/** 默认行为偏好（45s 宽限 / 60s 信息流重检 / 30s 软提醒 / 120s 再看2分钟 / 开启收尾 / 右下角状态条） */
+/** 默认行为偏好（45s 宽限 / 60s 信息流重检 / 30s 软提醒 / 120s 再看2分钟 / 开启收尾 / 右下角状态条 / 首次访问网页询问开机意图） */
 export const DEFAULT_PREFERENCES: UserPreferences = {
   gracePeriodSec: 45,
   feedRecheckSec: 60,
@@ -157,6 +167,7 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
   snoozeSec: 120,
   enableWrapUp: true,
   pillCorner: 'bottom-right',
+  startupPromptMode: 'first_web_page',
 };
 
 /** 默认预设高频意图（PRD 3.1） */

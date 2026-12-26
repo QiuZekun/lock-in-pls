@@ -41,8 +41,12 @@ export type ShieldTriggerReason =
   | 'consecutive_off_track'
   | 'snooze_expired';
 
-/** 智能回退命中策略（对应 PRD 3.3 情形 A / B / C） */
+/** 意图声明卡片唤起入口来源 */
+export type IntentCardSource = 'shortcut' | 'high_risk_idle' | 'startup';
+
+/** 智能回退命中策略（对应 PRD 3.3 门户原地刷新重搜 + 情形 A / B / C） */
 export type SmartFallbackStrategy =
+  | 'reload_portal_home'
   | 'same_tab_previous_url'
   | 'switch_to_on_track_tab'
   | 'history_go_back'
@@ -78,6 +82,8 @@ export interface CheckPageResponsePayload {
   intervention: InterventionAction;
   softNudgeSec?: number;
   shieldTrigger?: ShieldTriggerReason;
+  /** 当前页面是否支持门户首页首次「刷新首页去搜正事」豁免 */
+  canReloadPortal?: boolean;
 }
 
 export type TestConnectionResult =
@@ -137,11 +143,19 @@ export interface BackgroundRequestMap {
     request: undefined;
     response: { runtimeState: RuntimeState };
   };
+  DISMISS_STARTUP_PROMPT: {
+    request: undefined;
+    response: { runtimeState: RuntimeState };
+  };
 
   /** 3. 页面检测请求与软提醒超时上报 */
   CHECK_IDLE_HIGH_RISK: {
     request: { url: string };
-    response: { shouldPromptIntent: boolean; matchedDomain?: string };
+    response: {
+      shouldPromptIntent: boolean;
+      matchedDomain?: string;
+      shouldPromptStartup?: boolean;
+    };
   };
   CHECK_PAGE: {
     request: CheckPageRequestPayload;
@@ -149,7 +163,7 @@ export interface BackgroundRequestMap {
   };
   SOFT_NUDGE_EXPIRED: {
     request: { url: string };
-    response: { shouldShowShield: boolean };
+    response: { shouldShowShield: boolean; canReloadPortal?: boolean };
   };
 
   /** 4. 智能回退（「回到正事」） */
@@ -212,7 +226,7 @@ export type ContentUiCommandMessage =
     }
   | {
       type: 'UI_OPEN_INTENT_CARD';
-      payload: { source: 'shortcut' | 'high_risk_idle'; matchedDomain?: string };
+      payload: { source: IntentCardSource; matchedDomain?: string };
     }
   | {
       type: 'UI_UPDATE_STATUS_PILL';
@@ -237,6 +251,7 @@ export type ContentUiCommandMessage =
         reason: string;
         startedAt: number;
         trigger: ShieldTriggerReason;
+        canReloadPortal?: boolean;
       };
     }
   | {

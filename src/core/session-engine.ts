@@ -20,6 +20,7 @@ import type {
   SessionLogRef,
   SessionState,
   SnoozedTabMeta,
+  StartupPromptMode,
   VerdictRecord,
 } from '../types/state';
 import { createAiJudgeProvider } from './llm';
@@ -404,6 +405,7 @@ export async function switchIntent(
       lastShieldCountedUrl: _dropCounted,
       offTrackReasons: _dropReasons,
       snoozedTabMeta: _dropSnoozeMeta,
+      portalRefreshCountByUrl: _dropPortalRefresh,
       ...restSession
     } = prev.session;
     return {
@@ -610,6 +612,213 @@ export async function endLeisure(
   const runtimeState = await setRuntimeState({ mode: 'idle' });
   await syncExtensionBadge(runtimeState, now);
   return runtimeState;
+}
+
+/**
+ * 判断当前页面在本次专注会话中是否支持「刷新首页去搜正事」豁免：
+ * 仅当命中 searchable_portal 可搜索门户首页（isPortalHome === true）且已刷新次数 < 1 时为 true
+ */
+export function canReloadPortalPage(
+  url: string,
+  session: Pick<SessionState, 'portalRefreshCountByUrl'>,
+  highRiskDomains: readonly HighRiskSiteRule[],
+): boolean {
+  const normalizedUrl = normalizeUrlForCache(url);
+  if (!normalizedUrl) {
+    return false;
+  }
+  const classification = classifyPage(url, highRiskDomains);
+  if (
+    !classification.isPortalHome ||
+    classification.homePolicy !== 'searchable_portal'
+  ) {
+    return false;
+  }
+  const usedCount = session.portalRefreshCountByUrl?.[normalizedUrl] ?? 0;
+  return usedCount < 1;
+}
+
+/**
+ * 清零浏览器冷启动待询问意图标记（用户点击「这次先跳过」或按 Esc 时调用）
+ */
+export async function dismissStartupPrompt(
+  now: number = Date.now(),
+): Promise<RuntimeState> {
+  await reconcileExpiredState(now);
+  return updateRuntimeState((prev) => {
+    if (!prev.pendingStartupPrompt) {
+      return prev;
+    }
+    const { pendingStartupPrompt: _drop, ...rest } = prev;
+    return rest;
+  });
+}
+
+export interface HandleBrowserStartupResult {
+  runtimeState: RuntimeState;
+  expired: boolean;
+  expiredFocusSession?: SessionState;
+  startupMode: StartupPromptMode;
+  openedStartupPage?: boolean;
+  promptedTabId?: number;
+}
+
+/**
+ * 浏览器冷启动主动询问调度（chrome.runtime.onStartup）：
+ * 1. 先执行 reconcileExpiredState() 归位已过期的专注/休闲态；
+ * 2. 若仍处于 idle 且 startupPromptMode !== 'off'，持久化标记 pendingStartupPrompt: true；
+ * 3. startup_page 模式：去重检查并打开一次内置 startup-prompt.html（不劫持 Cmd+T 新标签页）；
+ * 4. first_web_page 模式：若当前活跃 Tab 已是普通非隐私 http/https 网页则立刻下发 UI_OPEN_INTENT_CARD({ source: 'startup' })，
+ *    否则保留 pendingStartupPrompt: true 等待首个普通非隐私网页加载时弹出。
+ */
+export async function handleBrowserStartup(
+  now: number = Date.now(),
+): Promise<HandleBrowserStartupResult> {
+  const [{ runtimeState: reconciledState, expired, expiredFocusSession }, settings] =
+    await Promise.all([reconcileExpiredState(now), getUserSettings()]);
+
+  await syncExtensionBadge(reconciledState, now);
+
+  const startupMode: StartupPromptMode =
+    settings.preferences.startupPromptMode ?? 'first_web_page';
+
+  if (reconciledState.mode !== 'idle' || startupMode === 'off') {
+    return {
+      runtimeState: reconciledState,
+      expired,
+      ...(expiredFocusSession ? { expiredFocusSession } : {}),
+      startupMode,
+    };
+  }
+
+  const runtimeState = await updateRuntimeState((prev) =>
+    prev.mode === 'idle' ? { ...prev, pendingStartupPrompt: true } : prev,
+  );
+
+  if (runtimeState.mode !== 'idle' || !runtimeState.pendingStartupPrompt) {
+    return {
+      runtimeState,
+      expired,
+      ...(expiredFocusSession ? { expiredFocusSession } : {}),
+      startupMode,
+    };
+  }
+
+  if (startupMode === 'startup_page') {
+    const startupPageUrl =
+      typeof chrome !== 'undefined' &&
+      typeof chrome.runtime?.getURL === 'function'
+        ? chrome.runtime.getURL('startup-prompt.html')
+        : 'chrome-extension://local/startup-prompt.html';
+
+    let openedStartupPage = false;
+
+    if (typeof chrome !== 'undefined' && chrome.tabs) {
+      let existingTab: chrome.tabs.Tab | undefined;
+      if (typeof chrome.tabs.query === 'function') {
+        try {
+          let tabsInWin = await chrome.tabs.query({ currentWindow: true });
+          if (tabsInWin.length === 0) {
+            tabsInWin = await chrome.tabs.query({});
+          }
+          existingTab = tabsInWin.find((tab) => {
+            const candidate =
+              tab.url ||
+              (tab as chrome.tabs.Tab & { pendingUrl?: string }).pendingUrl ||
+              '';
+            return candidate.startsWith(startupPageUrl);
+          });
+        } catch {
+          // Ignore early startup tab query errors
+        }
+      }
+
+      if (!existingTab && typeof chrome.tabs.create === 'function') {
+        try {
+          await chrome.tabs.create({ url: startupPageUrl, active: true });
+          openedStartupPage = true;
+        } catch {
+          // Window may not be ready yet; pendingStartupPrompt remains persisted
+        }
+      } else if (
+        existingTab &&
+        typeof existingTab.id === 'number' &&
+        !existingTab.active &&
+        typeof chrome.tabs.update === 'function'
+      ) {
+        try {
+          await chrome.tabs.update(existingTab.id, { active: true });
+        } catch {
+          // Ignore activation error
+        }
+      }
+    }
+
+    return {
+      runtimeState,
+      expired,
+      ...(expiredFocusSession ? { expiredFocusSession } : {}),
+      startupMode,
+      openedStartupPage,
+    };
+  }
+
+  // startupMode === 'first_web_page'
+  let promptedTabId: number | undefined;
+  if (
+    typeof chrome !== 'undefined' &&
+    typeof chrome.tabs?.query === 'function' &&
+    typeof chrome.tabs?.sendMessage === 'function'
+  ) {
+    try {
+      let activeTabs = await chrome.tabs.query({
+        active: true,
+        currentWindow: true,
+      });
+      if (activeTabs.length === 0) {
+        activeTabs = await chrome.tabs.query({
+          active: true,
+          lastFocusedWindow: true,
+        });
+      }
+
+      const targetTab = activeTabs.find(
+        (tab): tab is chrome.tabs.Tab & { id: number; url: string } =>
+          typeof tab.id === 'number' &&
+          isHttpUrl(tab.url) &&
+          !isPrivacyUrl(tab.url, settings.customPrivacyRules),
+      );
+
+      if (targetTab) {
+        const matchedDomain = matchHighRiskDomain(
+          targetTab.url,
+          settings.highRiskDomains,
+        );
+        const command: Extract<
+          ContentUiCommandMessage,
+          { type: 'UI_OPEN_INTENT_CARD' }
+        > = {
+          type: 'UI_OPEN_INTENT_CARD',
+          payload: {
+            source: 'startup',
+            ...(matchedDomain ? { matchedDomain } : {}),
+          },
+        };
+        promptedTabId = targetTab.id;
+        await chrome.tabs.sendMessage(targetTab.id, command);
+      }
+    } catch {
+      // Restored tab content script may not be mounted yet; CHECK_IDLE_HIGH_RISK will catch pendingStartupPrompt
+    }
+  }
+
+  return {
+    runtimeState,
+    expired,
+    ...(expiredFocusSession ? { expiredFocusSession } : {}),
+    startupMode,
+    ...(promptedTabId !== undefined ? { promptedTabId } : {}),
+  };
 }
 
 export interface HandleSessionAlarmResult {
@@ -881,12 +1090,19 @@ async function handleSnoozeExpiredAlarm(
       prev.session.offTrackReasons?.[currentNormalizedUrl] ||
       '暂时放行时间已到，请回到当前专注意图';
 
+    const canReloadPortal = canReloadPortalPage(
+      tab.url!,
+      prev.session,
+      settings.highRiskDomains,
+    );
+
     shieldPayload = {
       url: tab.url!,
       intent: prev.session.intent,
       reason,
       startedAt: prev.session.startedAt,
       trigger: 'snooze_expired',
+      canReloadPortal,
     };
 
     return {
@@ -1060,7 +1276,11 @@ export async function handleSoftNudgeExpired(
   tabId: number | undefined,
   payload: { url: string },
   now: number = Date.now(),
-): Promise<{ shouldShowShield: boolean; runtimeState: RuntimeState }> {
+): Promise<{
+  shouldShowShield: boolean;
+  canReloadPortal?: boolean;
+  runtimeState: RuntimeState;
+}> {
   const [{ runtimeState: current }, settings] = await Promise.all([
     reconcileExpiredState(now),
     getUserSettings(),
@@ -1125,7 +1345,20 @@ export async function handleSoftNudgeExpired(
     };
   });
 
-  return { shouldShowShield, runtimeState };
+  const canReloadPortal =
+    shouldShowShield && runtimeState.session
+      ? canReloadPortalPage(
+          payload.url,
+          runtimeState.session,
+          settings.highRiskDomains,
+        )
+      : undefined;
+
+  return {
+    shouldShowShield,
+    ...(canReloadPortal !== undefined ? { canReloadPortal } : {}),
+    runtimeState,
+  };
 }
 
 export interface BackToWorkResult {
@@ -1148,7 +1381,10 @@ export async function backToWork(
   payload?: { currentUrl?: string },
   now: number = Date.now(),
 ): Promise<BackToWorkResult> {
-  const { runtimeState: current } = await reconcileExpiredState(now);
+  const [{ runtimeState: current }, settings] = await Promise.all([
+    reconcileExpiredState(now),
+    getUserSettings(),
+  ]);
 
   let currentTabSnapshot: chrome.tabs.Tab | undefined;
   let effectiveCurrentUrl = payload?.currentUrl?.trim() ?? '';
@@ -1169,6 +1405,98 @@ export async function backToWork(
   const currentNormalizedUrl = effectiveCurrentUrl
     ? normalizeUrlForCache(effectiveCurrentUrl)
     : '';
+
+  // 0. 特例分流｜可搜索门户首页（searchable_portal）首次拦截：原地刷新重搜（最多豁免 1 次）
+  if (
+    current.mode === 'focusing' &&
+    current.session &&
+    effectiveCurrentUrl &&
+    currentNormalizedUrl &&
+    canReloadPortalPage(
+      effectiveCurrentUrl,
+      current.session,
+      settings.highRiskDomains,
+    )
+  ) {
+    if (
+      currentTabId !== undefined &&
+      typeof chrome !== 'undefined' &&
+      chrome.alarms?.clear
+    ) {
+      try {
+        await chrome.alarms.clear(buildSnoozeAlarmName(currentTabId));
+      } catch {
+        // Ignore alarm clear failure
+      }
+    }
+
+    const runtimeState = await updateRuntimeState((prev) => {
+      if (prev.mode !== 'focusing' || !prev.session) {
+        return prev;
+      }
+
+      const shouldCountPullBack =
+        !prev.session.lastShieldCountedUrl &&
+        (prev.session.consecutiveOffTrackCount > 0 ||
+           Boolean(prev.session.lastOffTrackNormalizedUrl));
+
+      const nextSnoozedTabs =
+        currentTabId !== undefined
+          ? omitNumericRecordKey(prev.session.snoozedTabs, currentTabId)
+          : prev.session.snoozedTabs;
+      const nextSnoozedMeta =
+        currentTabId !== undefined
+          ? omitNumericRecordKey(prev.session.snoozedTabMeta, currentTabId)
+          : prev.session.snoozedTabMeta;
+
+      const prevRefreshCount =
+        prev.session.portalRefreshCountByUrl?.[currentNormalizedUrl] ?? 0;
+
+      const {
+        lastOffTrackNormalizedUrl: _dropOffTrack,
+        lastShieldCountedUrl: _dropCounted,
+        snoozedTabMeta: _dropMeta,
+        ...restSession
+      } = prev.session;
+
+      return {
+        mode: 'focusing',
+        session: {
+          ...restSession,
+          consecutiveOffTrackCount: 0,
+          nudgeCount: shouldCountPullBack
+            ? prev.session.nudgeCount + 1
+            : prev.session.nudgeCount,
+          portalRefreshCountByUrl: {
+            ...(prev.session.portalRefreshCountByUrl ?? {}),
+            [currentNormalizedUrl]: Math.max(1, prevRefreshCount + 1),
+          },
+          snoozedTabs: nextSnoozedTabs,
+          ...(nextSnoozedMeta && Object.keys(nextSnoozedMeta).length > 0
+            ? { snoozedTabMeta: nextSnoozedMeta }
+            : {}),
+        },
+      };
+    });
+
+    if (
+      currentTabId !== undefined &&
+      typeof chrome !== 'undefined' &&
+      typeof chrome.tabs?.reload === 'function'
+    ) {
+      try {
+        await chrome.tabs.reload(currentTabId);
+      } catch {
+        // Ignore reload error if tab was closed concurrently
+      }
+    }
+
+    return {
+      strategy: 'reload_portal_home',
+      ...(currentTabId !== undefined ? { targetTabId: currentTabId } : {}),
+      runtimeState,
+    };
+  }
 
   const resetOffTrackAfterFallback = async (options?: {
     closedOffTrackTabId?: number;
@@ -1613,7 +1941,7 @@ export async function snoozeCurrentPage(
 }
 
 /**
- * 仅在 idle 态下检查 URL 是否命中高危站点列表
+ * 仅在 idle 态下检查 URL 是否需要弹出高危站点意图卡或冷启动首个网页询问卡
  */
 export async function checkIdleHighRisk(
   url: string,
@@ -1621,6 +1949,7 @@ export async function checkIdleHighRisk(
 ): Promise<{
   shouldPromptIntent: boolean;
   matchedDomain?: string;
+  shouldPromptStartup: boolean;
   expired: boolean;
   runtimeState: RuntimeState;
   expiredFocusSession?: SessionState;
@@ -1630,17 +1959,35 @@ export async function checkIdleHighRisk(
   if (runtimeState.mode !== 'idle') {
     return {
       shouldPromptIntent: false,
+      shouldPromptStartup: false,
       expired,
       runtimeState,
     };
   }
 
   const settings = await getUserSettings();
+
+  if (!isHttpUrl(url) || isPrivacyUrl(url, settings.customPrivacyRules)) {
+    return {
+      shouldPromptIntent: false,
+      shouldPromptStartup: false,
+      expired,
+      runtimeState,
+      ...(expiredFocusSession ? { expiredFocusSession } : {}),
+    };
+  }
+
   const matchedDomain = matchHighRiskDomain(url, settings.highRiskDomains);
+  const shouldPromptStartup = Boolean(
+    runtimeState.pendingStartupPrompt &&
+      (settings.preferences.startupPromptMode ?? 'first_web_page') ===
+        'first_web_page',
+  );
 
   return {
     shouldPromptIntent: Boolean(matchedDomain),
     ...(matchedDomain ? { matchedDomain } : {}),
+    shouldPromptStartup,
     expired,
     runtimeState,
     ...(expiredFocusSession ? { expiredFocusSession } : {}),
@@ -1830,6 +2177,9 @@ export async function evaluatePageCheck(
     title: payload.title,
     pageType: effectivePageType,
     snippet: payload.snippet,
+    ...(classification.homePolicy
+      ? { homePolicy: classification.homePolicy }
+      : {}),
   });
 
   let sessionStillMatches = false;
@@ -1971,12 +2321,18 @@ export async function evaluatePageCheck(
   const intervention: InterventionAction = isShield
     ? 'fullscreen_shield'
     : 'soft_nudge';
+  const canReloadPortal = canReloadPortalPage(
+    payload.url,
+    activeSession,
+    settings.highRiskDomains,
+  );
 
   return {
     layer: 'llm',
     verdict,
     pill: buildStatusPillPayload(activeSession, 'off_track', verdict.reason),
     intervention,
+    canReloadPortal,
     ...(isShield
       ? { shieldTrigger: 'consecutive_off_track' }
       : { softNudgeSec: settings.preferences.softNudgeSec }),

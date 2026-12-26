@@ -95,10 +95,11 @@ describe('Layer 2 URL normalization, LLM sanitization & page classifier', () => 
         expect(res.pageType, url).toBe('search');
         expect(res.isGraceEligible, url).toBe(true);
         expect(res.isFeed, url).toBe(false);
+        expect(res.isPortalHome, url).toBe(false);
       }
     });
 
-    it('classifies homepages (including Bilibili /zh-Hans locale redirect) and feedPaths as both isFeed and isGraceEligible', () => {
+    it('distinguishes searchable_portal homepages (grace-eligible + isPortalHome) from secondary portal feeds', () => {
       const biliRoot = classifyPage(
         'https://www.bilibili.com/',
         DEFAULT_HIGH_RISK_DOMAINS,
@@ -109,6 +110,8 @@ describe('Layer 2 URL normalization, LLM sanitization & page classifier', () => 
         matchedDomain: 'bilibili.com',
         isFeed: true,
         isGraceEligible: true,
+        homePolicy: 'searchable_portal',
+        isPortalHome: true,
       });
 
       const biliOverseas = classifyPage(
@@ -121,29 +124,118 @@ describe('Layer 2 URL normalization, LLM sanitization & page classifier', () => 
         matchedDomain: 'bilibili.com',
         isFeed: true,
         isGraceEligible: true,
+        homePolicy: 'searchable_portal',
+        isPortalHome: true,
       });
 
-      const feedUrls = [
-        'https://www.bilibili.com/v/popular',
-        'https://www.bilibili.com/v/popular/weekly',
-        'https://www.youtube.com/feed/trending',
-        'https://www.youtube.com/shorts',
+      const portalHomeUrls = [
+        'https://www.youtube.com/',
+        'https://x.com/',
         'https://x.com/home',
-        'https://x.com/explore',
+        'https://twitter.com/home',
+        'https://www.xiaohongshu.com/',
         'https://www.xiaohongshu.com/explore',
+        'https://www.taobao.com/',
+        'https://www.jd.com/',
+        'https://www.zhihu.com/',
+        'https://weibo.com/',
+      ];
+
+      for (const url of portalHomeUrls) {
+        const res = classifyPage(url, DEFAULT_HIGH_RISK_DOMAINS);
+        expect(res.isHighRisk, url).toBe(true);
+        expect(res.isFeed, url).toBe(true);
+        expect(res.homePolicy, url).toBe('searchable_portal');
+        expect(res.isGraceEligible, url).toBe(true);
+        expect(res.isPortalHome, url).toBe(true);
+      }
+
+      const secondaryPortalFeedUrls = [
+        'https://www.youtube.com/feed/trending',
+        'https://www.youtube.com/feed/subscriptions',
+        'https://x.com/explore',
         'https://www.zhihu.com/hot',
         'https://www.zhihu.com/follow',
         'https://weibo.com/hot',
-        'https://www.douyin.com/discover',
       ];
 
-      for (const url of feedUrls) {
+      for (const url of secondaryPortalFeedUrls) {
         const res = classifyPage(url, DEFAULT_HIGH_RISK_DOMAINS);
         expect(res.isHighRisk, url).toBe(true);
         expect(res.pageType, url).toBe('feed');
         expect(res.isFeed, url).toBe(true);
+        expect(res.homePolicy, url).toBe('searchable_portal');
         expect(res.isGraceEligible, url).toBe(true);
+        expect(res.isPortalHome, url).toBe(false);
       }
+    });
+
+    it('classifies douyin.com and explicit immersive feed paths (youtube.com/shorts, tiktok.com, bilibili.com/v/popular) with isGraceEligible: false and isPortalHome: false', () => {
+      const douyinRoot = classifyPage(
+        'https://www.douyin.com/',
+        DEFAULT_HIGH_RISK_DOMAINS,
+      );
+      expect(douyinRoot).toEqual({
+        pageType: 'homepage',
+        isHighRisk: true,
+        matchedDomain: 'douyin.com',
+        isFeed: true,
+        isGraceEligible: false,
+        homePolicy: 'immersive_feed',
+        isPortalHome: false,
+      });
+
+      const immersiveHighRiskFeedUrls = [
+        'https://www.douyin.com/discover',
+        'https://www.douyin.com/hot',
+        'https://www.youtube.com/shorts',
+        'https://www.youtube.com/shorts/dQw4w9WgXcQ',
+        'https://www.bilibili.com/v/popular',
+        'https://www.bilibili.com/v/popular/weekly',
+      ];
+
+      for (const url of immersiveHighRiskFeedUrls) {
+        const res = classifyPage(url, DEFAULT_HIGH_RISK_DOMAINS);
+        expect(res.isHighRisk, url).toBe(true);
+        expect(res.pageType, url).toBe('feed');
+        expect(res.isFeed, url).toBe(true);
+        expect(res.homePolicy, url).toBe('immersive_feed');
+        expect(res.isGraceEligible, url).toBe(false);
+        expect(res.isPortalHome, url).toBe(false);
+      }
+
+      // tiktok.com is explicitly classified as immersive_feed even when not listed in highRiskDomains
+      const tiktokRes = classifyPage(
+        'https://www.tiktok.com/',
+        DEFAULT_HIGH_RISK_DOMAINS,
+      );
+      expect(tiktokRes.homePolicy).toBe('immersive_feed');
+      expect(tiktokRes.isFeed).toBe(true);
+      expect(tiktokRes.isGraceEligible).toBe(false);
+      expect(tiktokRes.isPortalHome).toBe(false);
+
+      // User per-site homePolicy customization works bidirectionally
+      const customRules = [
+        {
+          domain: 'bilibili.com',
+          feedPaths: ['/'],
+          homePolicy: 'immersive_feed' as const,
+        },
+        {
+          domain: 'douyin.com',
+          feedPaths: ['/'],
+          homePolicy: 'searchable_portal' as const,
+        },
+      ];
+      const strictBili = classifyPage('https://www.bilibili.com/', customRules);
+      expect(strictBili.homePolicy).toBe('immersive_feed');
+      expect(strictBili.isGraceEligible).toBe(false);
+      expect(strictBili.isPortalHome).toBe(false);
+
+      const portalDouyin = classifyPage('https://www.douyin.com/', customRules);
+      expect(portalDouyin.homePolicy).toBe('searchable_portal');
+      expect(portalDouyin.isGraceEligible).toBe(true);
+      expect(portalDouyin.isPortalHome).toBe(true);
     });
 
     it('classifies specific detail/video/post/note pages as content (not feed, not grace-eligible)', () => {
@@ -164,6 +256,7 @@ describe('Layer 2 URL normalization, LLM sanitization & page classifier', () => 
         expect(res.pageType, url).toBe('content');
         expect(res.isFeed, url).toBe(false);
         expect(res.isGraceEligible, url).toBe(false);
+        expect(res.isPortalHome, url).toBe(false);
       }
     });
 
@@ -178,6 +271,7 @@ describe('Layer 2 URL normalization, LLM sanitization & page classifier', () => 
         isHighRisk: false,
         isFeed: false,
         isGraceEligible: false,
+        isPortalHome: false,
       });
 
       expect(
@@ -190,6 +284,7 @@ describe('Layer 2 URL normalization, LLM sanitization & page classifier', () => 
         isHighRisk: false,
         isFeed: false,
         isGraceEligible: false,
+        isPortalHome: false,
       });
     });
   });

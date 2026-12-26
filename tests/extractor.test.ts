@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   extractPageSnippet,
   extractViewportSnippet,
+  extractYoutubeShortsActiveTitle,
 } from '../src/core/extractor';
 
 interface MockRect {
@@ -83,11 +84,26 @@ class MockElement {
   }
 
   hasAttribute(name: string): boolean {
+    if (name === 'class') {
+      return this.classSet.size > 0 || this.attrs.has('class');
+    }
     return this.attrs.has(name);
   }
 
   getAttribute(name: string): string | null {
+    if (name === 'class' && !this.attrs.has('class') && this.classSet.size > 0) {
+      return Array.from(this.classSet).join(' ');
+    }
     return this.attrs.get(name) ?? null;
+  }
+
+  querySelectorAll(selector: string): MockElement[] {
+    const tokens = selector.trim().split(/\s+/).filter(Boolean);
+    return queryDescendantChain(this, tokens);
+  }
+
+  querySelector(selector: string): MockElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
   }
 
   getBoundingClientRect(): DOMRect {
@@ -121,14 +137,15 @@ function matchesSimpleToken(node: MockElement, token: string): boolean {
   if (token.startsWith('.')) {
     return node.classList.contains(token.slice(1));
   }
-  const attrMatch = /^([a-z0-9_-]+)?\[([a-z0-9_-]+)(?:="([^"]*)")?\]$/i.exec(
-    token,
-  );
+  const attrMatch =
+    /^([a-z0-9_-]+)?\[([a-z0-9_-]+)(?:(\*=|=)"([^"]*)")?\]$/i.exec(token);
   if (attrMatch) {
-    const [, tagPart, attrName, attrVal] = attrMatch;
+    const [, tagPart, attrName, attrOp, attrVal] = attrMatch;
     if (tagPart && node.tagName !== tagPart.toUpperCase()) return false;
     if (!attrName || !node.hasAttribute(attrName)) return false;
-    return attrVal === undefined || node.getAttribute(attrName) === attrVal;
+    if (attrOp === undefined || attrVal === undefined) return true;
+    const actual = node.getAttribute(attrName) ?? '';
+    return attrOp === '*=' ? actual.includes(attrVal) : actual === attrVal;
   }
   const tagClass = /^([a-z0-9_-]+)\.([a-z0-9_-]+)$/i.exec(token);
   if (tagClass) {
@@ -422,5 +439,126 @@ describe('DOM page & viewport snippet extractors (src/core/extractor.ts)', () =>
     const lowerIdx = viewportText.indexOf('视口下半部分帖子');
     expect(upperIdx).toBeGreaterThanOrEqual(0);
     expect(lowerIdx).toBeGreaterThan(upperIdx);
+  });
+
+  it('extracts active YouTube Shorts title/author/desc while strictly excluding left-sidebar subscription channels (<ytd-guide-renderer>) and inactive reels', () => {
+    const shortsBody = el({
+      tag: 'BODY',
+      children: [
+        // Top masthead shell
+        el({
+          tag: 'YTD-MASTHEAD',
+          id: 'masthead-container',
+          children: [txt('YouTube 搜索 通知')],
+        }),
+        // Left navigation & subscriptions drawer with study-related channel names
+        el({
+          tag: 'TP-YT-APP-DRAWER',
+          children: [
+            el({
+              tag: 'YTD-GUIDE-RENDERER',
+              id: 'guide',
+              children: [
+                el({
+                  tag: 'DIV',
+                  id: 'guide-content',
+                  children: [
+                    txt('订阅内容 微机分 IELTS 极客湾 MIT OpenCourseWare'),
+                  ],
+                }),
+              ],
+            }),
+          ],
+        }),
+        el({
+          tag: 'YTD-MINI-GUIDE-RENDERER',
+          children: [txt('首页 Shorts 订阅内容')],
+        }),
+        // Shorts vertical feed container with previous, active, and next reels
+        el({
+          tag: 'YTD-SHORTS',
+          children: [
+            el({
+              tag: 'YTD-REEL-VIDEO-RENDERER',
+              rect: { top: -820, bottom: -20 },
+              children: [
+                el({
+                  tag: 'H2',
+                  children: [txt('Previous Short: Linux Kernel Tips')],
+                }),
+              ],
+            }),
+            el({
+              tag: 'YTD-REEL-VIDEO-RENDERER',
+              attrs: { 'is-active': '' },
+              rect: { top: 56, bottom: 780 },
+              children: [
+                el({
+                  tag: 'DIV',
+                  id: 'overlay',
+                  children: [
+                    el({
+                      tag: 'YT-SHORTS-VIDEO-TITLE-VIEW-MODEL',
+                      children: [
+                        el({
+                          tag: 'H2',
+                          children: [txt('Ranking smoothest moments')],
+                        }),
+                      ],
+                    }),
+                    el({
+                      tag: 'YTD-CHANNEL-NAME',
+                      id: 'channel-name',
+                      children: [txt('@DailyViralClips')],
+                    }),
+                  ],
+                }),
+                el({
+                  tag: 'DIV',
+                  id: 'description',
+                  children: [txt('Wait for number 1! #shorts #viral #funny')],
+                }),
+              ],
+            }),
+            el({
+              tag: 'YTD-REEL-VIDEO-RENDERER',
+              rect: { top: 820, bottom: 1580 },
+              children: [
+                el({
+                  tag: 'H2',
+                  children: [txt('Next Short: Funny Golden Retriever')],
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    });
+
+    const { doc, win } = createMockDocAndWin(shortsBody, 800);
+    const snippet = extractPageSnippet(
+      doc,
+      'https://www.youtube.com/shorts/abc123smooth',
+    );
+    const activeTitle = extractYoutubeShortsActiveTitle(doc, win);
+
+    expect(activeTitle).toBe('Ranking smoothest moments');
+    expect(snippet).toContain('Ranking smoothest moments');
+    expect(snippet).toContain('@DailyViralClips');
+    expect(snippet).toContain('Wait for number 1!');
+
+    // Must NEVER include left-sidebar subscribed study channels or non-active adjacent Shorts
+    expect(snippet).not.toContain('微机分');
+    expect(snippet).not.toContain('IELTS');
+    expect(snippet).not.toContain('极客湾');
+    expect(snippet).not.toContain('MIT OpenCourseWare');
+    expect(snippet).not.toContain('Previous Short');
+    expect(snippet).not.toContain('Next Short');
+
+    // Viewport extractor on YouTube homepage / general YouTube pages also excludes left guide subscriptions
+    const viewportText = extractViewportSnippet(doc, win, 480);
+    expect(viewportText).not.toContain('微机分');
+    expect(viewportText).not.toContain('IELTS');
+    expect(viewportText).not.toContain('极客湾');
   });
 });

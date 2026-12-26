@@ -1,5 +1,10 @@
 import type { DetectedPageType } from '../types/messages';
-import type { ApiConfig, VerdictRecord, VerdictStatus } from '../types/state';
+import type {
+  ApiConfig,
+  HighRiskSitePolicy,
+  VerdictRecord,
+  VerdictStatus,
+} from '../types/state';
 import { truncateSnippet } from './extractor';
 import { sanitizeUrlForLlm } from './url';
 
@@ -21,6 +26,7 @@ export interface JudgeInput {
   title: string;
   pageType: DetectedPageType;
   snippet: string;
+  homePolicy?: HighRiskSitePolicy;
 }
 
 /**
@@ -39,10 +45,15 @@ export interface ByokProviderOptions {
 
 export const JUDGE_SYSTEM_PROMPT = `你是专注浏览器扩展 lock-in-pls 的网页语义判定器。请结合用户声明的「当前专注意图」与「当前页面摘要」，判断用户当前浏览的内容是否跑偏。
 
-判定口径（严格遵循「宁漏勿杀」原则）：
+常规判定口径（普通网页与可搜索门户严格遵循「宁漏勿杀」原则）：
 1. "on_track"：直接服务于当前意图，或属于合理的上下游支撑——包括跨站查资料、概念科普、报错排查、查阅 API/技术文档、工具下载页，以及在视频站/社区（如 B 站、YouTube、X、小红书、知乎）观看对应的课程教程或专业讨论。
 2. "off_track"：明显与当前意图无关的纯粹娱乐消遣、八卦资讯、搞笑段子、游戏影视娱乐、随机推荐娱乐视频/帖子、无关网购逛街。
-3. "uncertain"：页面摘要信息不足、刚加载空白、内容中性，或存在任何合理关联可能。只要拿不准，必须输出 "uncertain"！
+3. "uncertain"：普通网页或可搜索门户在页面摘要信息不足、刚加载空白、内容中性，或存在任何合理关联可能时，只要拿不准，必须输出 "uncertain"！
+
+高危短视频流专项口径（当用户信息标注有「高危属性：纯沉浸短视频刷屏流（immersive_feed）」，如 YouTube Shorts、抖音、TikTok 等）：
+- 短视频刷屏页面本身文字极少且娱乐成瘾性极高，绝不能仅因文本简短就默认输出 "uncertain" 放行！
+- 只有当视频标题或摘要明确与「当前专注意图」直接相关（如明确匹配的专业学习/工作内容）时才判 "on_track"；
+- 若为搞笑、猎奇、泛娱乐、颜值才艺、影视切片，或无明确学习/工作关联的内容，应果断输出 "off_track"！
 
 输出格式要求：
 必须且仅能输出一行合法 JSON 对象，不要输出 Markdown 代码块或任何额外解释：
@@ -57,6 +68,9 @@ export function buildJudgeUserPrompt(input: JudgeInput): string {
   return [
     `当前专注意图：${safeIntent}`,
     `页面类型：${input.pageType}`,
+    ...(input.homePolicy === 'immersive_feed'
+      ? ['高危属性：纯沉浸短视频刷屏流（immersive_feed）']
+      : []),
     `页面标题：${safeTitle}`,
     `页面URL：${safeUrl}`,
     `页面文本摘要：${safeSnippet}`,

@@ -14,7 +14,9 @@ import {
 import type { TestConnectionResult } from '../../src/types/messages';
 import type {
   ApiConfig,
+  HighRiskSitePolicy,
   HighRiskSiteRule,
+  StartupPromptMode,
   UserPreferences,
 } from '../../src/types/state';
 
@@ -67,6 +69,28 @@ const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     label: '自定义（OpenAI 兼容接口）',
     baseUrl: '',
     defaultModel: '',
+  },
+];
+
+const STARTUP_PROMPT_MODE_OPTIONS: ReadonlyArray<{
+  mode: StartupPromptMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    mode: 'first_web_page',
+    label: '首次访问网页弹出（默认）',
+    description: '不打扰新标签页，冷启动后打开首个普通非隐私网页时弹出询问卡',
+  },
+  {
+    mode: 'startup_page',
+    label: '启动时打开一次询问页',
+    description: '浏览器刚启动时打开一次独立毛玻璃询问页，绝不劫持平时 Cmd+T',
+  },
+  {
+    mode: 'off',
+    label: '关闭',
+    description: '浏览器启动时不主动询问，仅按快捷键、工具栏或访问高危站触发',
   },
 ];
 
@@ -131,6 +155,8 @@ export function App() {
   );
   const [newDomainInput, setNewDomainInput] = useState('');
   const [newFeedPathsInput, setNewFeedPathsInput] = useState('/');
+  const [newHomePolicy, setNewHomePolicy] =
+    useState<HighRiskSitePolicy>('searchable_portal');
   const [domainError, setDomainError] = useState<string | null>(null);
 
   // 3. 隐私直通管理状态
@@ -215,7 +241,9 @@ export function App() {
       preferences.feedRecheckSec !== savedBaseline.preferences.feedRecheckSec ||
       preferences.softNudgeSec !== savedBaseline.preferences.softNudgeSec ||
       preferences.snoozeSec !== savedBaseline.preferences.snoozeSec ||
-      preferences.enableWrapUp !== savedBaseline.preferences.enableWrapUp
+      preferences.enableWrapUp !== savedBaseline.preferences.enableWrapUp ||
+      (preferences.startupPromptMode ?? 'first_web_page') !==
+        (savedBaseline.preferences.startupPromptMode ?? 'first_web_page')
     );
   }, [loaded, preferences, savedBaseline.preferences]);
 
@@ -327,6 +355,9 @@ export function App() {
         ),
         enableWrapUp: preferences.enableWrapUp,
         pillCorner: preferences.pillCorner ?? 'bottom-right',
+        startupPromptMode:
+          preferences.startupPromptMode ??
+          DEFAULT_PREFERENCES.startupPromptMode,
       };
 
       const nextSettings = await updateUserSettings({
@@ -390,15 +421,67 @@ export function App() {
     const feedPaths = parseFeedPathsInput(newFeedPathsInput);
     const nextList: HighRiskSiteRule[] = [
       ...highRiskDomains,
-      { domain: cleaned, feedPaths },
+      { domain: cleaned, feedPaths, homePolicy: newHomePolicy },
     ];
 
     setDomainError(null);
     setNewDomainInput('');
     setNewFeedPathsInput('/');
+    setNewHomePolicy('searchable_portal');
     setHighRiskDomains(nextList);
     await updateUserSettings({ highRiskDomains: nextList });
-    flashSaveNotice(`已新增高危站点 ${cleaned}`);
+    flashSaveNotice(
+      `已新增高危站点 ${cleaned}（${
+        newHomePolicy === 'immersive_feed' ? '纯刷屏强拦截' : '可搜索门户'
+      }）`,
+    );
+  };
+
+  const handleChangeDomainPolicy = async (
+    targetDomain: string,
+    nextPolicy: HighRiskSitePolicy,
+  ) => {
+    const currentRule = highRiskDomains.find(
+      (rule) => rule.domain === targetDomain,
+    );
+    const currentPolicy = currentRule?.homePolicy ?? 'searchable_portal';
+    if (currentPolicy === nextPolicy) {
+      return;
+    }
+
+    const nextList = highRiskDomains.map((rule) =>
+      rule.domain === targetDomain
+        ? { ...rule, homePolicy: nextPolicy }
+        : rule,
+    );
+    setHighRiskDomains(nextList);
+    await updateUserSettings({ highRiskDomains: nextList });
+    flashSaveNotice(
+      `已将 ${targetDomain} 首页策略切换为「${
+        nextPolicy === 'immersive_feed' ? '纯刷屏强拦截' : '可搜索门户'
+      }」`,
+    );
+  };
+
+  const handlePreviewStartupPrompt = async () => {
+    const url =
+      typeof chrome !== 'undefined' &&
+      typeof chrome.runtime?.getURL === 'function'
+        ? chrome.runtime.getURL('startup-prompt.html')
+        : '/startup-prompt.html';
+
+    if (
+      typeof chrome !== 'undefined' &&
+      typeof chrome.tabs?.create === 'function'
+    ) {
+      try {
+        await chrome.tabs.create({ url, active: true });
+        return;
+      } catch {
+        // Fallback to window.open below
+      }
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
   };
 
   const handleRemoveHighRiskDomain = async (domainToRemove: string) => {
@@ -414,6 +497,7 @@ export function App() {
     const restored = DEFAULT_HIGH_RISK_DOMAINS.map((item) => ({
       domain: item.domain,
       feedPaths: [...item.feedPaths],
+      homePolicy: item.homePolicy ?? 'searchable_portal',
     }));
     setHighRiskDomains(restored);
     setDomainError(null);
@@ -670,7 +754,7 @@ export function App() {
                 高危站点管理
               </h2>
               <p className="mt-1.5 max-w-[65ch] text-sm leading-relaxed text-slate-400">
-                空闲状态下打开以下域名（含子域名）时自动弹出意图声明卡片；右侧路径标记为无限滚动信息流。
+                空闲态打开以下域名时弹出意图卡片；专注态按站点首页策略分流：「可搜索门户」享搜索宽限与首次原地刷新重搜，「纯刷屏强拦截」零宽限直接撤离。
               </p>
             </div>
             <button
@@ -682,7 +766,7 @@ export function App() {
             </button>
           </div>
 
-          <div className="mt-6 grid gap-3 sm:grid-cols-[1fr_1fr_auto]">
+          <div className="mt-6 grid gap-3 sm:grid-cols-[1fr_1fr_auto_auto]">
             <input
               type="text"
               value={newDomainInput}
@@ -714,6 +798,17 @@ export function App() {
               aria-label="信息流路径"
               className="rounded-xl border border-white/12 bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 transition-colors duration-150 focus:border-emerald-500 focus:outline-none"
             />
+            <select
+              value={newHomePolicy}
+              onChange={(e) =>
+                setNewHomePolicy(e.target.value as HighRiskSitePolicy)
+              }
+              aria-label="初始首页策略"
+              className="rounded-xl border border-white/12 bg-slate-900 px-3 py-2.5 text-sm text-slate-100 transition-colors duration-150 focus:border-emerald-500 focus:outline-none"
+            >
+              <option value="searchable_portal">可搜索门户</option>
+              <option value="immersive_feed">纯刷屏强拦截</option>
+            </select>
             <button
               type="button"
               onClick={() => void handleAddHighRiskDomain()}
@@ -733,28 +828,82 @@ export function App() {
                 暂无高危站点配置，可新增自定义域名或点击右上角「恢复默认」。
               </li>
             ) : (
-              highRiskDomains.map((rule) => (
-                <li
-                  key={rule.domain}
-                  className="flex items-center justify-between gap-4 px-4 py-3"
-                >
-                  <div className="min-w-0 flex-1">
-                    <span className="text-sm font-medium text-slate-100">
-                      {rule.domain}
-                    </span>
-                    <span className="ml-3 text-xs text-slate-400 sm:text-sm">
-                      信息流路径：{rule.feedPaths.join(' , ') || '/'}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleRemoveHighRiskDomain(rule.domain)}
-                    className="cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium text-slate-400 transition-colors duration-150 hover:bg-rose-500/15 hover:text-rose-300"
+              highRiskDomains.map((rule) => {
+                const activePolicy: HighRiskSitePolicy =
+                  rule.homePolicy ?? 'searchable_portal';
+                const isImmersive = activePolicy === 'immersive_feed';
+
+                return (
+                  <li
+                    key={rule.domain}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
                   >
-                    移除
-                  </button>
-                </li>
-              ))
+                    <div className="min-w-0 flex-1">
+                      <span className="text-sm font-medium text-slate-100">
+                        {rule.domain}
+                      </span>
+                      <span className="ml-3 text-xs text-slate-400 sm:text-sm">
+                        信息流路径：{rule.feedPaths.join(' , ') || '/'}
+                      </span>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2">
+                      <div
+                        role="group"
+                        aria-label={`${rule.domain} 首页分流策略`}
+                        className="inline-flex rounded-xl border border-white/10 bg-slate-950/80 p-0.5"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={!isImmersive}
+                          title="享 45 秒搜索宽限期，首次首页拦截支持原地刷新重搜 1 次"
+                          onClick={() =>
+                            void handleChangeDomainPolicy(
+                              rule.domain,
+                              'searchable_portal',
+                            )
+                          }
+                          className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium transition-colors duration-150 ${
+                            !isImmersive
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          可搜索门户
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={isImmersive}
+                          title="零首页搜索宽限期、零刷新豁免，偏离即严格撤离"
+                          onClick={() =>
+                            void handleChangeDomainPolicy(
+                              rule.domain,
+                              'immersive_feed',
+                            )
+                          }
+                          className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium transition-colors duration-150 ${
+                            isImmersive
+                              ? 'bg-amber-500/15 text-amber-300'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          纯刷屏强拦截
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleRemoveHighRiskDomain(rule.domain)
+                        }
+                        className="cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium text-slate-400 transition-colors duration-150 hover:bg-rose-500/15 hover:text-rose-300"
+                      >
+                        移除
+                      </button>
+                    </div>
+                  </li>
+                );
+              })
             )}
           </ul>
         </section>
@@ -850,8 +999,72 @@ export function App() {
             检测与提醒偏好
           </h2>
           <p className="mt-1.5 max-w-[65ch] text-sm leading-relaxed text-slate-400">
-            调节宽限期、信息流重检与提醒节奏，修改后点击保存配置即可生效。
+            调节开机引导、宽限期、信息流重检与提醒节奏，修改后点击保存配置即可生效。
           </p>
+
+          {/* 浏览器启动时主动询问意图（三选一 + 预览询问页） */}
+          <div className="mt-6 rounded-2xl border border-white/10 bg-slate-900/50 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-medium text-slate-100">
+                  浏览器启动时询问意图
+                </p>
+                <p className="mt-0.5 text-xs leading-relaxed text-slate-400">
+                  防止刚打开浏览器顺手闲逛忘记开启专注，表态或点「这次先跳过」后本次启动不再重复打扰。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handlePreviewStartupPrompt()}
+                className="shrink-0 cursor-pointer rounded-xl border border-white/12 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors duration-150 hover:border-emerald-500/40 hover:bg-slate-800 hover:text-emerald-300"
+              >
+                预览询问页 ↗
+              </button>
+            </div>
+
+            <div
+              role="radiogroup"
+              aria-label="浏览器启动时询问意图"
+              className="mt-3.5 grid gap-2.5 sm:grid-cols-3"
+            >
+              {STARTUP_PROMPT_MODE_OPTIONS.map((option) => {
+                const selected =
+                  (preferences.startupPromptMode ?? 'first_web_page') ===
+                  option.mode;
+                return (
+                  <button
+                    key={option.mode}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => {
+                      setPreferences((prev) => ({
+                        ...prev,
+                        startupPromptMode: option.mode,
+                      }));
+                      setSaveNotice(null);
+                    }}
+                    className={`flex cursor-pointer flex-col items-start rounded-xl border p-3 text-left transition-colors duration-150 ${
+                      selected
+                        ? 'border-emerald-500/60 bg-emerald-500/12 text-slate-50'
+                        : 'border-white/10 bg-slate-950/65 text-slate-300 hover:border-white/20 hover:text-slate-100'
+                    }`}
+                  >
+                    <span
+                      className={`text-xs font-semibold ${
+                        selected ? 'text-emerald-300' : 'text-slate-200'
+                      }`}
+                    >
+                      {option.label}
+                    </span>
+                    <span className="mt-1 text-xs leading-relaxed text-slate-400">
+                      {option.description}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
 
           <div className="mt-6 grid gap-5 sm:grid-cols-2">
             <div>

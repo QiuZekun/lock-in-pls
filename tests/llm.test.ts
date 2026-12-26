@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  buildJudgeUserPrompt,
   ByokOpenAiProvider,
   createAiJudgeProvider,
   JUDGE_SYSTEM_PROMPT,
@@ -254,6 +255,87 @@ describe('Layer 3 BYOK LLM semantic judge client', () => {
         reason: '模型返回格式异常，已放行',
         judgedAt: 3_000,
         degraded: true,
+      });
+    });
+
+    it('annotates immersive_feed (YouTube Shorts / Douyin / TikTok) in user prompt and enforces strict anti-entertainment rules in system prompt', async () => {
+      expect(JUDGE_SYSTEM_PROMPT).toContain(
+        '高危属性：纯沉浸短视频刷屏流（immersive_feed）',
+      );
+      expect(JUDGE_SYSTEM_PROMPT).toContain('off_track');
+      expect(JUDGE_SYSTEM_PROMPT).toContain('宁漏勿杀');
+
+      const immersiveUserPrompt = buildJudgeUserPrompt({
+        intent: '看微机原理与雅思听力教程',
+        url: 'https://www.youtube.com/shorts/abc123smooth',
+        title: 'Ranking smoothest moments - YouTube Shorts',
+        pageType: 'feed',
+        snippet: 'Ranking smoothest moments | @DailyViralClips | #shorts #funny',
+        homePolicy: 'immersive_feed',
+      });
+      expect(immersiveUserPrompt).toContain(
+        '高危属性：纯沉浸短视频刷屏流（immersive_feed）',
+      );
+      expect(immersiveUserPrompt).toContain('Ranking smoothest moments');
+
+      // Normal searchable_portal or regular pages must NOT carry the immersive_feed high-risk tag
+      const portalUserPrompt = buildJudgeUserPrompt({
+        intent: '看微机原理与雅思听力教程',
+        url: 'https://www.youtube.com/watch?v=lecture123',
+        title: 'Microprocessor Architecture Lecture 1',
+        pageType: 'content',
+        snippet: '8086 bus interface unit and execution unit overview',
+        homePolicy: 'searchable_portal',
+      });
+      expect(portalUserPrompt).not.toContain('immersive_feed');
+
+      const fetchMock = vi.fn(
+        async (_input: RequestInfo | URL, init?: RequestInit) => {
+          const parsedBody = JSON.parse(String(init?.body)) as {
+            messages: Array<{ role: string; content: string }>;
+          };
+          expect(parsedBody.messages[0]?.content).toContain(
+            '纯沉浸短视频刷屏流（immersive_feed）',
+          );
+          expect(parsedBody.messages[1]?.content).toContain(
+            '高危属性：纯沉浸短视频刷屏流（immersive_feed）',
+          );
+
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content:
+                      '{"status":"off_track","reason":"泛娱乐短视频合集与学习意图无关"}',
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        },
+      );
+
+      const provider = createAiJudgeProvider(VALID_API, {
+        now: () => 5_000,
+        fetchImpl: fetchMock,
+      });
+      const verdict = await provider.judge({
+        intent: '看微机原理与雅思听力教程',
+        url: 'https://www.youtube.com/shorts/abc123smooth',
+        title: 'Ranking smoothest moments - YouTube Shorts',
+        pageType: 'feed',
+        snippet: 'Ranking smoothest moments',
+        homePolicy: 'immersive_feed',
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(verdict).toEqual({
+        status: 'off_track',
+        reason: '泛娱乐短视频合集与学习意图无关',
+        judgedAt: 5_000,
       });
     });
   });

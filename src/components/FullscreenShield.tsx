@@ -14,6 +14,8 @@ export interface FullscreenShieldProps {
   endAt?: number;
   trigger: ShieldTriggerReason;
   snoozeSec: number;
+  /** 当前页面是否支持可搜索门户首页首次「刷新首页去搜正事」豁免 */
+  canReloadPortal?: boolean;
   onTrackRefs?: readonly OnTrackRef[];
   onBackToWork: () => Promise<void>;
   onWhitelist: () => Promise<void>;
@@ -63,6 +65,7 @@ export function FullscreenShield({
   endAt,
   trigger,
   snoozeSec,
+  canReloadPortal = false,
   onTrackRefs = [],
   onBackToWork,
   onWhitelist,
@@ -615,7 +618,13 @@ export function FullscreenShield({
               className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-slate-950 transition-colors duration-150 hover:bg-emerald-400 focus:ring-2 focus:ring-emerald-300 focus:ring-offset-2 focus:ring-offset-slate-950 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
             >
               <span>
-                {busyAction === 'back' ? '正在回到正事...' : '回到正事'}
+                {busyAction === 'back'
+                  ? canReloadPortal
+                    ? '正在刷新首页...'
+                    : '正在回到正事...'
+                  : canReloadPortal
+                    ? '刷新首页去搜正事'
+                    : '回到正事'}
               </span>
               {busyAction === null && (
                 <kbd className="rounded border border-slate-950/25 bg-slate-950/15 px-1.5 py-0.5 font-sans text-xs font-medium text-slate-900">
@@ -623,6 +632,12 @@ export function FullscreenShield({
                 </kbd>
               )}
             </button>
+
+            {canReloadPortal && (
+              <p className="text-center text-xs text-slate-400">
+                刷新主页回到搜索起点，本次首页仅重置 1 次
+              </p>
+            )}
 
             <div className="grid grid-cols-2 gap-2.5">
               <button

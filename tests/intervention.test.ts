@@ -211,6 +211,11 @@ function installPhase3MockChromeEnv() {
       const current = tabs.get(tabId)!;
       tabs.set(tabId, { ...current, url: prevUrl });
     }),
+    reload: vi.fn(async (tabId?: number) => {
+      if (tabId !== undefined && !tabs.has(tabId)) {
+        throw new Error(`No tab with id: ${String(tabId)}`);
+      }
+    }),
     sendMessage: vi.fn(async (tabId: number, message: unknown) => {
       sentTabMessages.push({ tabId, message });
     }),
@@ -543,15 +548,15 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
       env.tabs.delete(3);
       env.seedTab(4, 'https://google.com/', 1, false);
 
-      // User opens brand-new tab 9 (no back history) and goes off_track
-      env.seedTab(9, 'https://www.jd.com/', 1, true, []);
-      stubLlmVerdict('off_track', '电商首页闲逛');
+      // User opens brand-new tab 9 (no back history) to a specific JD item page and goes off_track
+      env.seedTab(9, 'https://item.jd.com/1000123456.html', 1, true, []);
+      stubLlmVerdict('off_track', '电商单品闲逛');
       await evaluatePageCheck(
         9,
         {
-          url: 'https://www.jd.com/',
-          title: '京东商城',
-          pageType: 'homepage',
+          url: 'https://item.jd.com/1000123456.html',
+          title: '京东数码单品',
+          pageType: 'content',
           snippet: '百亿补贴数码家电',
         },
         t0 + 60_000,
@@ -559,7 +564,7 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
 
       const res = await backToWork(
         9,
-        { currentUrl: 'https://www.jd.com/' },
+        { currentUrl: 'https://item.jd.com/1000123456.html' },
         t0 + 65_000,
       );
 
@@ -575,14 +580,14 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
       expect(res.runtimeState.session?.consecutiveOffTrackCount).toBe(0);
     });
 
-    it('Case C.1 (history_go_back): prefers chrome.tabs.goBack(currentTabId) when tab has back history (including scrolled feed on same URL)', async () => {
+    it('Case C.1 (history_go_back): prefers chrome.tabs.goBack(currentTabId) when tab has back history on non-portal or already-refreshed feed pages', async () => {
       const t0 = 1_700_000_000_000;
       await startFocus('调研 WebGPU 渲染管线', undefined, t0);
 
-      // Tab 4 navigated from Google search to Xiaohongshu explore before any on_track verdict was recorded
+      // Tab 4 navigated from Google search to Zhihu hot list (non-portal feed) before any on_track verdict was recorded
       env.seedTab(
         4,
-        'https://www.xiaohongshu.com/explore',
+        'https://www.zhihu.com/hot',
         1,
         true,
         ['https://www.google.com/search?q=webgpu+pipeline'],
@@ -590,7 +595,7 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
 
       const goBackRes = await backToWork(
         4,
-        { currentUrl: 'https://www.xiaohongshu.com/explore' },
+        { currentUrl: 'https://www.zhihu.com/hot' },
         t0 + 50_000,
       );
 
@@ -602,10 +607,10 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
         'https://www.google.com/search?q=webgpu+pipeline',
       );
 
-      // Same-URL feed edge case: x.com/home passed initially, then scrolled off-track on the exact same normalized URL -> uses goBack instead of looping to x.com/home
+      // Same-URL feed edge case on x.com/explore: passed initially, then scrolled off-track on the exact same normalized URL -> uses goBack instead of looping to x.com/explore
       env.seedTab(
         6,
-        'https://x.com/home',
+        'https://x.com/explore',
         1,
         true,
         ['https://gpuweb.github.io/gpuweb/'],
@@ -614,8 +619,8 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
       await evaluatePageCheck(
         6,
         {
-          url: 'https://x.com/home',
-          title: 'Home / X',
+          url: 'https://x.com/explore',
+          title: 'Explore / X',
           pageType: 'feed',
           snippet: 'WebGPU compute shader benchmarks',
         },
@@ -626,8 +631,8 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
       await evaluatePageCheck(
         6,
         {
-          url: 'https://x.com/home?utm_source=timeline',
-          title: 'Home / X',
+          url: 'https://x.com/explore?utm_source=timeline',
+          title: 'Explore / X',
           pageType: 'feed',
           snippet: '明星绯闻热搜',
           isFeedRecheck: true,
@@ -637,7 +642,7 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
 
       const feedFallback = await backToWork(
         6,
-        { currentUrl: 'https://x.com/home?utm_source=timeline' },
+        { currentUrl: 'https://x.com/explore?utm_source=timeline' },
         t0 + 170_000,
       );
       expect(feedFallback.strategy).toBe('history_go_back');
@@ -852,6 +857,7 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
             reason: '游戏直播回放与写单测无关',
             startedAt: t0,
             trigger: 'snooze_expired',
+            canReloadPortal: false,
           },
         },
       });
@@ -1006,6 +1012,181 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
       expect(pausePlaying).toHaveBeenCalledTimes(1);
       expect(pauseAlreadyPaused).not.toHaveBeenCalled();
       expect(pauseThrowing).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Phase 6 homepage portal reload-once vs immersive feed strict evacuation', () => {
+    it('Bilibili homepage (searchable_portal): 1st interception reloads portal home in-place and records count = 1; 2nd interception revokes exemption and strictly evacuates', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('查 LTspice 电路仿真教程', undefined, t0);
+
+      // Existing on_track reference tab 2 (GitHub docs)
+      const githubUrl = 'https://github.com/wxt-dev/wxt';
+      env.seedTab(2, githubUrl, 1, false);
+      stubLlmVerdict('on_track', '开源技术文档');
+      await evaluatePageCheck(
+        2,
+        {
+          url: githubUrl,
+          title: 'wxt-dev/wxt',
+          pageType: 'content',
+          snippet: 'Next-gen web extension framework',
+        },
+        t0 + 5_000,
+      );
+
+      // User opens Bilibili homepage on tab 10 and gets distracted scrolling recommended feed
+      const biliHomeUrl = 'https://www.bilibili.com/?spm_id_from=333.1007';
+      env.seedTab(10, biliHomeUrl, 1, true, []);
+      stubLlmVerdict('off_track', '停留在首页刷娱乐推荐瀑布流');
+
+      const firstCheck = await evaluatePageCheck(
+        10,
+        {
+          url: biliHomeUrl,
+          title: '哔哩哔哩 (゜-゜)つロ 干杯~-bilibili',
+          pageType: 'homepage',
+          snippet: '搞笑整活 热门综艺 动漫番剧推荐',
+        },
+        t0 + 55_000,
+      );
+      expect(firstCheck.intervention).toBe('soft_nudge');
+      expect(firstCheck.canReloadPortal).toBe(true);
+
+      // Soft nudge 30s expires -> escalates to shield with canReloadPortal: true
+      const firstShield = await handleSoftNudgeExpired(
+        10,
+        { url: biliHomeUrl },
+        t0 + 86_000,
+      );
+      expect(firstShield.shouldShowShield).toBe(true);
+      expect(firstShield.canReloadPortal).toBe(true);
+
+      // 1st click on primary button ("刷新首页去搜正事") -> reloads tab 10 in-place without closing or switching away
+      const firstFallback = await backToWork(
+        10,
+        { currentUrl: biliHomeUrl },
+        t0 + 88_000,
+      );
+      expect(firstFallback.strategy).toBe('reload_portal_home');
+      expect(firstFallback.targetTabId).toBe(10);
+      expect(env.tabsApi.reload).toHaveBeenCalledTimes(1);
+      expect(env.tabsApi.reload).toHaveBeenCalledWith(10);
+      expect(env.tabsApi.remove).not.toHaveBeenCalled();
+      expect(env.tabs.has(10)).toBe(true);
+      expect(
+        firstFallback.runtimeState.session?.portalRefreshCountByUrl,
+      ).toEqual({
+        'https://www.bilibili.com/': 1,
+      });
+      expect(
+        firstFallback.runtimeState.session?.consecutiveOffTrackCount,
+      ).toBe(0);
+      expect(
+        firstFallback.runtimeState.session?.lastOffTrackNormalizedUrl,
+      ).toBeUndefined();
+
+      // User STILL scrolls Bilibili homepage waterfall and gets intercepted a 2nd time (even with different tracking params)
+      const secondCheck = await evaluatePageCheck(
+        10,
+        {
+          url: 'https://www.bilibili.com/?vd_source=xyz999',
+          title: '哔哩哔哩 (゜-゜)つロ 干杯~-bilibili',
+          pageType: 'homepage',
+          snippet: '继续刷搞笑生活区推荐视频',
+        },
+        t0 + 150_000,
+      );
+      expect(secondCheck.canReloadPortal).toBe(false);
+
+      const secondShield = await handleSoftNudgeExpired(
+        10,
+        { url: 'https://www.bilibili.com/' },
+        t0 + 181_000,
+      );
+      expect(secondShield.shouldShowShield).toBe(true);
+      expect(secondShield.canReloadPortal).toBe(false);
+
+      // 2nd click on primary button ("回到正事") -> reload exemption is revoked, strictly evacuates via Case B (switches to GitHub tab 2 and closes tab 10)
+      const secondFallback = await backToWork(
+        10,
+        { currentUrl: 'https://www.bilibili.com/' },
+        t0 + 183_000,
+      );
+      expect(secondFallback.strategy).toBe('switch_to_on_track_tab');
+      expect(secondFallback.targetTabId).toBe(2);
+      expect(env.tabsApi.reload).toHaveBeenCalledTimes(1);
+      expect(env.tabsApi.remove).toHaveBeenCalledWith(10);
+      expect(env.tabs.has(10)).toBe(false);
+    });
+
+    it('Douyin homepage & YouTube Shorts (immersive_feed): zero portal reload exemption on 1st interception, strictly evacuating immediately', async () => {
+      const t0 = 1_700_000_000_000;
+      await startFocus('编写编译器前端', undefined, t0);
+
+      // Seed surviving on_track tab 1
+      env.seedTab(1, 'https://www.typescriptlang.org/docs/', 1, false);
+      stubLlmVerdict('on_track', 'TypeScript 官方文档');
+      await evaluatePageCheck(
+        1,
+        {
+          url: 'https://www.typescriptlang.org/docs/',
+          title: 'TypeScript Docs',
+          pageType: 'content',
+          snippet: 'Compiler API reference',
+        },
+        t0 + 2_000,
+      );
+
+      // 1. Douyin web homepage on tab 20 -> canReloadPortal: false on 1st interception -> strict Case B evacuation
+      env.seedTab(20, 'https://www.douyin.com/', 1, true, []);
+      stubLlmVerdict('off_track', '全屏娱乐短视频流');
+      const douyinCheck = await evaluatePageCheck(
+        20,
+        {
+          url: 'https://www.douyin.com/',
+          title: '抖音-记录美好生活',
+          pageType: 'homepage',
+          snippet: '热门搞笑舞蹈短视频',
+        },
+        t0 + 6_000,
+      );
+      expect(douyinCheck.canReloadPortal).toBe(false);
+
+      const douyinFallback = await backToWork(
+        20,
+        { currentUrl: 'https://www.douyin.com/' },
+        t0 + 8_000,
+      );
+      expect(douyinFallback.strategy).toBe('switch_to_on_track_tab');
+      expect(douyinFallback.targetTabId).toBe(1);
+      expect(env.tabsApi.reload).not.toHaveBeenCalled();
+      expect(env.tabsApi.remove).toHaveBeenCalledWith(20);
+
+      // 2. YouTube Shorts on tab 21 -> even though youtube.com root is searchable_portal, /shorts has zero reload exemption
+      env.seedTab(21, 'https://www.youtube.com/shorts/abc123', 1, true, []);
+      stubLlmVerdict('off_track', 'YouTube Shorts 娱乐短视频');
+      const shortsCheck = await evaluatePageCheck(
+        21,
+        {
+          url: 'https://www.youtube.com/shorts/abc123',
+          title: 'Funny Cat Short - YouTube',
+          pageType: 'feed',
+          snippet: 'Viral cat short clip',
+        },
+        t0 + 15_000,
+      );
+      expect(shortsCheck.canReloadPortal).toBe(false);
+
+      const shortsFallback = await backToWork(
+        21,
+        { currentUrl: 'https://www.youtube.com/shorts/abc123' },
+        t0 + 16_000,
+      );
+      expect(shortsFallback.strategy).toBe('switch_to_on_track_tab');
+      expect(shortsFallback.targetTabId).toBe(1);
+      expect(env.tabsApi.reload).not.toHaveBeenCalled();
+      expect(env.tabsApi.remove).toHaveBeenCalledWith(21);
     });
   });
 });

@@ -6,6 +6,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import type { IntentCardSource } from '../types/messages';
 import { isToggleFocusShortcut, parseBoundedMinutes } from '../utils/time';
 
 export interface StartLeisureRequest {
@@ -14,9 +15,11 @@ export interface StartLeisureRequest {
 }
 
 export interface IntentCardProps {
-  source: 'shortcut' | 'high_risk_idle';
+  source: IntentCardSource;
   /** start: 开启新专注会话；switch: 专注中按 ⌥⇧L 快捷切换意图（保留当前计时） */
   mode?: 'start' | 'switch';
+  /** 是否运行在独立内置开机询问页（startup-prompt.html）全屏布局中 */
+  standalone?: boolean;
   matchedDomain?: string;
   initialIntent?: string;
   suggestions: string[];
@@ -48,6 +51,7 @@ const MAX_CUSTOM_LEISURE_MIN = 720;
 export function IntentCard({
   source,
   mode = 'start',
+  standalone = false,
   matchedDomain,
   initialIntent = '',
   suggestions,
@@ -77,8 +81,10 @@ export function IntentCard({
   const hintTimerRef = useRef<number | null>(null);
 
   const isSwitchMode = mode === 'switch' && source === 'shortcut';
-  // high_risk_idle 为强制表态门禁（必须选开启专注或纯休闲，不可点空白/×/Esc 绕过）；shortcut 保持可随时关闭
-  const isDismissible = source === 'shortcut';
+  const isStartupMode = source === 'startup';
+  // high_risk_idle 为强制表态门禁（必须选开启专注或纯休闲，不可点空白/×/Esc 绕过）；shortcut 与 startup 均支持关闭/跳过
+  const isDismissible = source === 'shortcut' || isStartupMode;
+  const showLeisureExit = source === 'high_risk_idle' || isStartupMode;
 
   const parsedCustomFocusMin = useMemo(
     () =>
@@ -255,6 +261,10 @@ export function IntentCard({
   };
 
   const handleBackdropClick = () => {
+    if (standalone) {
+      inputRef.current?.focus();
+      return;
+    }
     if (isDismissible) {
       onDismiss();
     } else {
@@ -340,16 +350,20 @@ export function IntentCard({
   const heading =
     source === 'high_risk_idle'
       ? `准备在 ${matchedDomain ?? '当前站点'} 做什么？`
-      : isSwitchMode
-        ? '切换当前专注意图'
-        : '声明本次专注意图';
+      : isStartupMode
+        ? '刚打开浏览器，现在准备做什么？'
+        : isSwitchMode
+          ? '切换当前专注意图'
+          : '声明本次专注意图';
 
   const subtitle =
     source === 'high_risk_idle'
       ? '写下本次想做的事开启专注，或给自己一段纯粹的休息时间。'
-      : isSwitchMode
-        ? '更新目标后将保留当前专注计时，并自动刷新页面语义缓存。'
-        : '写下此刻想推进的一件事，偏离目标时温和提醒你回到正事。';
+      : isStartupMode
+        ? '花几秒定下本次目标，偏离时温和提醒你；也可以开启纯休闲或先跳过。'
+        : isSwitchMode
+          ? '更新目标后将保留当前专注计时，并自动刷新页面语义缓存。'
+          : '写下此刻想推进的一件事，偏离目标时温和提醒你回到正事。';
 
   const isSubmitDisabled =
     !intent.trim() ||
@@ -358,63 +372,67 @@ export function IntentCard({
       durationChoice === 'custom' &&
       parsedCustomFocusMin === null);
 
-  return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={heading}
-      onClick={handleBackdropClick}
-      className="lip-backdrop-in pointer-events-auto fixed inset-0 z-[2147483646] flex items-center justify-center bg-slate-950/68 p-4 backdrop-blur-sm select-none"
-    >
-      <div className="lip-modal-in w-full max-w-[444px]">
-        <div
-          onClick={(e) => e.stopPropagation()}
-          onKeyDown={(e) => e.stopPropagation()}
-          onKeyUp={(e) => e.stopPropagation()}
-          className={`lip-surface-card rounded-2xl p-5 text-slate-100 ${
-            shaking ? 'lip-shake' : ''
-          }`}
-        >
-          {/* 标题与（仅快捷键模式显示的）关闭按钮 */}
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              {isSwitchMode && (
-                <span className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
-                  <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                  当前专注计时保留中
-                </span>
-              )}
-              <h2 className="text-lg font-semibold tracking-tight text-slate-50">
-                {heading}
-              </h2>
-              <p className="mt-1 text-sm leading-relaxed text-slate-400">
-                {subtitle}
-              </p>
-            </div>
-            {isDismissible && (
-              <button
-                type="button"
-                onClick={onDismiss}
-                aria-label="关闭窗口"
-                title="关闭 (Esc / ⌥⇧L)"
-                className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition-colors duration-150 hover:bg-slate-800 hover:text-slate-200"
-              >
-                <svg
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  className="h-4 w-4"
-                  aria-hidden="true"
-                >
-                  <path
-                    d="M4.5 4.5l7 7M11.5 4.5l-7 7"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                  />
-                </svg>
-              </button>
+  const cardElement = (
+    <div className="lip-modal-in w-full max-w-[444px]">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.stopPropagation()}
+        onKeyUp={(e) => e.stopPropagation()}
+        className={`lip-surface-card rounded-2xl p-5 text-slate-100 ${
+          shaking ? 'lip-shake' : ''
+        }`}
+      >
+        {/* 标题与（快捷键/开机询问模式显示的）关闭/跳过按钮 */}
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            {isSwitchMode && (
+              <span className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
+                <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                当前专注计时保留中
+              </span>
             )}
+            {isStartupMode && (
+              <span className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
+                <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                开机主动专注引导
+              </span>
+            )}
+            <h2 className="text-lg font-semibold tracking-tight text-slate-50">
+              {heading}
+            </h2>
+            <p className="mt-1 text-sm leading-relaxed text-slate-400">
+              {subtitle}
+            </p>
           </div>
+          {isDismissible && (
+            <button
+              type="button"
+              onClick={onDismiss}
+              disabled={busy}
+              aria-label={isStartupMode ? '这次先跳过' : '关闭窗口'}
+              title={
+                isStartupMode
+                  ? '这次先跳过 (Esc)'
+                  : '关闭 (Esc / ⌥⇧L)'
+              }
+              className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition-colors duration-150 hover:bg-slate-800 hover:text-slate-200 disabled:opacity-50"
+            >
+              <svg
+                viewBox="0 0 16 16"
+                fill="none"
+                className="h-4 w-4"
+                aria-hidden="true"
+              >
+                <path
+                  d="M4.5 4.5l7 7M11.5 4.5l-7 7"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+          )}
+        </div>
 
           {errorMsg && (
             <p className="mt-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
@@ -646,8 +664,8 @@ export function IntentCard({
             </p>
           )}
 
-          {/* 仅在 idle 态访问高危站弹窗时显示底部纯休闲出口（15m / 30m / 今日结束前 / 自定义） */}
-          {source === 'high_risk_idle' && (
+          {/* 高危站空闲态与浏览器开机询问态均显示底部纯休闲出口（15m / 30m / 今日结束前 / 自定义） */}
+          {showLeisureExit && (
             <div className="mt-3.5 border-t border-white/10 pt-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs text-slate-400">
@@ -736,7 +754,11 @@ export function IntentCard({
                           e.preventDefault();
                           e.stopPropagation();
                           if (!e.nativeEvent.repeat) {
-                            triggerGateShake();
+                            if (isDismissible) {
+                              (onShortcutToggle ?? onDismiss)();
+                            } else {
+                              triggerGateShake();
+                            }
                           }
                           return;
                         }
@@ -772,8 +794,50 @@ export function IntentCard({
               )}
             </div>
           )}
-        </div>
+
+          {/* 开机主动询问专属弱化第 3 出口：「这次先跳过」（本次启动不再重复弹出） */}
+          {isStartupMode && (
+            <div className="mt-3 flex justify-center border-t border-white/8 pt-2.5">
+              <button
+                type="button"
+                onClick={onDismiss}
+                disabled={busy}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium text-slate-500 transition-colors duration-150 hover:bg-slate-900/90 hover:text-slate-300 disabled:opacity-50"
+              >
+                <span>这次先跳过</span>
+                <kbd className="rounded border border-white/10 bg-slate-900 px-1.5 py-0.5 font-sans text-[11px] text-slate-500">
+                  Esc
+                </kbd>
+              </button>
+            </div>
+          )}
       </div>
+    </div>
+  );
+
+  if (standalone) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="false"
+        aria-label={heading}
+        onClick={handleBackdropClick}
+        className="flex w-full justify-center select-none"
+      >
+        {cardElement}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={heading}
+      onClick={handleBackdropClick}
+      className="lip-backdrop-in pointer-events-auto fixed inset-0 z-[2147483646] flex items-center justify-center bg-slate-950/68 p-4 backdrop-blur-sm select-none"
+    >
+      {cardElement}
     </div>
   );
 }

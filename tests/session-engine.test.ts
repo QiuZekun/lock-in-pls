@@ -5,9 +5,11 @@ import {
   checkIdleHighRisk,
   completeFocus,
   computeEndOfLocalDayMs,
+  dismissStartupPrompt,
   endLeisure,
   evaluatePageCheck,
   getStateSnapshot,
+  handleBrowserStartup,
   handleSessionAlarm,
   reconcileExpiredState,
   startFocus,
@@ -154,8 +156,48 @@ function installMockChromeEnv() {
 
   let activeTabs: chrome.tabs.Tab[] = [];
   const tabsApi = {
-    query: vi.fn(async () => activeTabs),
+    query: vi.fn(async (queryInfo?: { active?: boolean }) => {
+      if (typeof queryInfo?.active === 'boolean') {
+        return activeTabs.filter((t) => t.active === queryInfo.active);
+      }
+      return [...activeTabs];
+    }),
     sendMessage: vi.fn(async () => undefined),
+    create: vi.fn(async ({ url, active }: { url?: string; active?: boolean }) => {
+      const created = {
+        id: 500 + activeTabs.length,
+        url: url ?? '',
+        active: active ?? true,
+        index: activeTabs.length,
+        pinned: false,
+        highlighted: Boolean(active ?? true),
+        windowId: 1,
+        incognito: false,
+        selected: Boolean(active ?? true),
+        discarded: false,
+        autoDiscardable: true,
+        frozen: false,
+        lastAccessed: Date.now(),
+        groupId: -1,
+      } as chrome.tabs.Tab;
+      activeTabs = [...activeTabs, created];
+      return created;
+    }),
+    update: vi.fn(
+      async (tabId: number, updateInfo: { active?: boolean; url?: string }) => {
+        activeTabs = activeTabs.map((tab) =>
+          tab.id === tabId ? { ...tab, ...updateInfo } : tab,
+        );
+        return activeTabs.find((tab) => tab.id === tabId);
+      },
+    ),
+  };
+
+  const runtimeApi = {
+    getURL: vi.fn(
+      (path: string) =>
+        `chrome-extension://test-ext-id/${path.replace(/^\/+/, '')}`,
+    ),
   };
 
   vi.stubGlobal('chrome', {
@@ -163,6 +205,7 @@ function installMockChromeEnv() {
     alarms: alarmsApi,
     action: actionApi,
     tabs: tabsApi,
+    runtime: runtimeApi,
   });
 
   return {
@@ -1000,6 +1043,48 @@ describe('Phase 1 session-engine & BYOK connection probe', () => {
       );
       expect(backOnTrack.intervention).toBe('none');
       expect((await getRuntimeState()).session?.consecutiveOffTrackCount).toBe(0);
+
+      // Visiting YouTube Shorts forwards homePolicy: 'immersive_feed' marker into LLM user prompt and never caches
+      let capturedShortsUserPrompt = '';
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body)) as {
+            messages: Array<{ role: string; content: string }>;
+          };
+          capturedShortsUserPrompt = body.messages[1]?.content ?? '';
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content:
+                      '{"status":"off_track","reason":"短视频刷屏与后端接口开发无关"}',
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }),
+      );
+
+      const shortsRes = await evaluatePageCheck(
+        13,
+        {
+          url: 'https://www.youtube.com/shorts/smooth123',
+          title: 'Ranking smoothest moments - YouTube Shorts',
+          pageType: 'feed',
+          snippet: 'Ranking smoothest moments',
+        },
+        t0 + 35_000,
+      );
+      expect(capturedShortsUserPrompt).toContain(
+        '高危属性：纯沉浸短视频刷屏流（immersive_feed）',
+      );
+      expect(shortsRes.verdict?.status).toBe('off_track');
+      expect(shortsRes.canReloadPortal).toBe(false);
     });
   });
 
@@ -1203,6 +1288,151 @@ describe('Phase 1 session-engine & BYOK connection probe', () => {
       expect(alarmRes.runtimeState).toEqual({ mode: 'idle' });
       expect(alarmRes.wrapUpCommand).toBeUndefined();
       expect(env.tabsApi.sendMessage).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Phase 6 browser cold-startup prompt modes (first_web_page / startup_page / off)', () => {
+    function makeMockTab(
+      id: number,
+      url: string,
+      active = true,
+    ): chrome.tabs.Tab {
+      return {
+        id,
+        url,
+        active,
+        index: 0,
+        pinned: false,
+        highlighted: active,
+        windowId: 1,
+        incognito: false,
+        selected: active,
+        discarded: false,
+        autoDiscardable: true,
+        frozen: false,
+        lastAccessed: 1_700_000_000_000,
+        groupId: -1,
+      };
+    }
+
+    it('first_web_page mode (default): sets pendingStartupPrompt on newtab startup, skips privacy pages, prompts on first web page, and clears on dismiss/focus/leisure', async () => {
+      const t0 = 1_700_000_000_000;
+      // Cold boot on chrome://newtab
+      env.setActiveTabs([makeMockTab(1, 'chrome://newtab/', true)]);
+
+      const bootRes = await handleBrowserStartup(t0);
+      expect(bootRes.startupMode).toBe('first_web_page');
+      expect(bootRes.runtimeState).toEqual({
+        mode: 'idle',
+        pendingStartupPrompt: true,
+      });
+      expect(bootRes.promptedTabId).toBeUndefined();
+      expect(env.tabsApi.create).not.toHaveBeenCalled();
+      expect(env.tabsApi.sendMessage).not.toHaveBeenCalled();
+
+      // Visiting Layer 1 privacy URL (localhost / login) must NOT trigger startup prompt and keeps pendingStartupPrompt
+      const localDevCheck = await checkIdleHighRisk(
+        'http://localhost:5173/',
+        t0 + 2_000,
+      );
+      expect(localDevCheck.shouldPromptStartup).toBe(false);
+      expect(localDevCheck.shouldPromptIntent).toBe(false);
+      expect((await getRuntimeState()).pendingStartupPrompt).toBe(true);
+
+      // Visiting first ordinary non-privacy web page triggers shouldPromptStartup: true
+      const firstWebCheck = await checkIdleHighRisk(
+        'https://developer.mozilla.org/en-US/docs/Web',
+        t0 + 5_000,
+      );
+      expect(firstWebCheck.shouldPromptStartup).toBe(true);
+      expect(firstWebCheck.shouldPromptIntent).toBe(false);
+
+      // User clicks "这次先跳过" -> dismissStartupPrompt clears pendingStartupPrompt
+      const afterSkip = await dismissStartupPrompt(t0 + 6_000);
+      expect(afterSkip).toEqual({ mode: 'idle' });
+      expect(afterSkip.pendingStartupPrompt).toBeUndefined();
+
+      const secondWebCheck = await checkIdleHighRisk(
+        'https://github.com/wxt-dev/wxt',
+        t0 + 10_000,
+      );
+      expect(secondWebCheck.shouldPromptStartup).toBe(false);
+
+      // Cold boot with session-restored active web tab immediately dispatches UI_OPEN_INTENT_CARD({ source: 'startup' })
+      env.setActiveTabs([
+        makeMockTab(12, 'https://github.com/wxt-dev/wxt', true),
+      ]);
+      const restoredBoot = await handleBrowserStartup(t0 + 60_000);
+      expect(restoredBoot.promptedTabId).toBe(12);
+      expect(env.tabsApi.sendMessage).toHaveBeenCalledWith(12, {
+        type: 'UI_OPEN_INTENT_CARD',
+        payload: { source: 'startup' },
+      });
+
+      // Choosing startFocus or startLeisure also immediately clears pendingStartupPrompt
+      const focused = await startFocus('阅读 WXT 源码', 25, t0 + 62_000);
+      expect(focused.pendingStartupPrompt).toBeUndefined();
+      await cancelFocus(t0 + 65_000);
+
+      await handleBrowserStartup(t0 + 70_000);
+      expect((await getRuntimeState()).pendingStartupPrompt).toBe(true);
+      const leisured = await startLeisure({ durationMin: 15 }, t0 + 71_000);
+      expect(leisured.pendingStartupPrompt).toBeUndefined();
+    });
+
+    it('startup_page mode: opens startup-prompt.html once on cold startup without duplicating existing startup-prompt tab', async () => {
+      const t0 = 1_700_000_000_000;
+      await updateUserSettings({
+        preferences: { startupPromptMode: 'startup_page' },
+      });
+      env.setActiveTabs([makeMockTab(1, 'chrome://newtab/', true)]);
+
+      const firstBoot = await handleBrowserStartup(t0);
+      expect(firstBoot.startupMode).toBe('startup_page');
+      expect(firstBoot.openedStartupPage).toBe(true);
+      expect(firstBoot.runtimeState.pendingStartupPrompt).toBe(true);
+      expect(env.tabsApi.create).toHaveBeenCalledTimes(1);
+      expect(env.tabsApi.create).toHaveBeenCalledWith({
+        url: 'chrome-extension://test-ext-id/startup-prompt.html',
+        active: true,
+      });
+
+      // Calling handleBrowserStartup again while startup-prompt.html is already open does NOT create a duplicate tab
+      const duplicateBoot = await handleBrowserStartup(t0 + 1_000);
+      expect(duplicateBoot.openedStartupPage).toBe(false);
+      expect(env.tabsApi.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('off mode or active unexpired session: does not set pendingStartupPrompt or open startup prompt', async () => {
+      const t0 = 1_700_000_000_000;
+      await updateUserSettings({
+        preferences: { startupPromptMode: 'off' },
+      });
+      env.setActiveTabs([makeMockTab(1, 'https://example.com/', true)]);
+
+      const offBoot = await handleBrowserStartup(t0);
+      expect(offBoot.startupMode).toBe('off');
+      expect(offBoot.runtimeState).toEqual({ mode: 'idle' });
+      expect(env.tabsApi.create).not.toHaveBeenCalled();
+      expect(env.tabsApi.sendMessage).not.toHaveBeenCalled();
+
+      // Switch back to first_web_page, but start a 30m leisure session: cold boot at +10m stays in leisure without prompting
+      await updateUserSettings({
+        preferences: { startupPromptMode: 'first_web_page' },
+      });
+      await startLeisure(30, t0);
+      const midLeisureBoot = await handleBrowserStartup(t0 + 10 * 60_000);
+      expect(midLeisureBoot.runtimeState.mode).toBe('leisure');
+      expect(midLeisureBoot.runtimeState.pendingStartupPrompt).toBeUndefined();
+
+      // Cold boot at +35m after leisure expired reconciles back to idle and triggers startup prompt
+      const postExpiryBoot = await handleBrowserStartup(t0 + 35 * 60_000);
+      expect(postExpiryBoot.expired).toBe(true);
+      expect(postExpiryBoot.runtimeState).toEqual({
+        mode: 'idle',
+        pendingStartupPrompt: true,
+      });
+      expect(postExpiryBoot.promptedTabId).toBe(1);
     });
   });
 });
