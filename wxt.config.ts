@@ -6,7 +6,7 @@ export default defineConfig({
   manifestVersion: 3,
   manifest: {
     name: 'lock-in-pls',
-    version: '0.1.0',
+    version: '1.0.0',
     description:
       '基于意图与页面语义的 AI 专注浏览器扩展，温和防跑偏，顺手沉淀结论',
     icons: {

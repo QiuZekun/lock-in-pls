@@ -1,0 +1,55 @@
+name: Release Chrome Extension
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Run unit tests
+        run: pnpm test
+
+      - name: Build Chrome extension zip
+        run: pnpm zip
+
+      - name: Publish or update GitHub Release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          ZIP_FILE=$(ls .output/*-chrome.zip | head -n 1)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "No chrome zip artifact found in .output/"
+            exit 1
+          fi
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$ZIP_FILE" --clobber
+          else
+            gh release create "$TAG_NAME" "$ZIP_FILE" \
+              --title "lock-in-pls $TAG_NAME" \
+              --generate-notes
+          fi

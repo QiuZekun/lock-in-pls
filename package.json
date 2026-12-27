@@ -1,12 +1,13 @@
 {
   "name": "lock-in-pls",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "AI intent-based focus Chrome extension — 基于意图与页面语义的 AI 专注浏览器扩展",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "wxt",
     "build": "wxt build",
+    "zip": "wxt zip",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "postinstall": "wxt prepare"
