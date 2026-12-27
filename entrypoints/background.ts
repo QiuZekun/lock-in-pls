@@ -3,6 +3,7 @@ import {
   backToWork,
   cancelFocus,
   checkIdleHighRisk,
+  clearDeliveredWrapUpTab,
   completeFocus,
   dismissStartupPrompt,
   dispatchExpiredFocusWrapUp,
@@ -28,6 +29,7 @@ import {
   getSessionLogs,
   getUserSettings,
   onUserSettingsChanged,
+  updateUserSettings,
 } from '../src/core/storage';
 import type {
   BackgroundRequestMessage,
@@ -84,8 +86,10 @@ async function syncExpiredStateAndPendingWrapUp(
     await broadcastRuntimeState(runtimeState);
   }
   const pendingWrapUp =
-    runtimeState.pendingWrapUpSession ??
-    (expired ? expiredFocusSession : undefined);
+    runtimeState.mode === 'idle'
+      ? (runtimeState.pendingWrapUpSession ??
+        (expired ? expiredFocusSession : undefined))
+      : undefined;
   if (pendingWrapUp) {
     await dispatchExpiredFocusWrapUp(pendingWrapUp, preferredTabId);
   }
@@ -102,7 +106,7 @@ async function initializeServiceWorkerState(): Promise<void> {
   );
 }
 
-async function dispatchBackgroundRequest(
+export async function dispatchBackgroundRequest(
   message: BackgroundRequestMessage,
   sender: chrome.runtime.MessageSender,
 ): Promise<unknown> {
@@ -241,6 +245,11 @@ async function dispatchBackgroundRequest(
 
     case 'TEST_API_CONNECTION': {
       return testApiConnection(message.payload.api);
+    }
+
+    case 'UPDATE_USER_SETTINGS': {
+      const settings = await updateUserSettings(message.payload.patch);
+      return { settings };
     }
 
     default: {
@@ -427,9 +436,30 @@ export default defineBackground(() => {
     });
   }
 
+  // N-05：同 Tab 刷新或跨文档导航提交时释放待收尾卡片投递去重记录，新文档加载后可恢复未完成收尾弹窗
+  if (chrome.tabs?.onUpdated) {
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+      if (changeInfo.status === 'loading') {
+        recentHistoryNotify.delete(tabId);
+        clearDeliveredWrapUpTab(tabId);
+      }
+    });
+  }
+
+  if (chrome.webNavigation?.onCommitted) {
+    chrome.webNavigation.onCommitted.addListener((details) => {
+      if (details.frameId !== 0) {
+        return;
+      }
+      recentHistoryNotify.delete(details.tabId);
+      clearDeliveredWrapUpTab(details.tabId);
+    });
+  }
+
   if (chrome.tabs?.onRemoved) {
     chrome.tabs.onRemoved.addListener((tabId) => {
       recentHistoryNotify.delete(tabId);
+      clearDeliveredWrapUpTab(tabId);
       void handleTabRemoved(tabId);
     });
   }

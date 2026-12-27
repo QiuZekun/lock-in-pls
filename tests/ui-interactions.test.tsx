@@ -792,4 +792,205 @@ describe('Phase 7.0-B UI Interactions & Preview Sandbox Regression (QA-03 / QA-0
       expect(clearTimeoutSpy).toHaveBeenCalled();
     });
   });
+
+  describe('[N-01] Formal startup-prompt.html prioritizes pendingWrapUpSession before rendering startup IntentCard', () => {
+    it('renders WrapUpModal first when pendingWrapUpSession exists, transitions smoothly to startup IntentCard after save+close or skip, and never silently discards previous session', async () => {
+      const pendingSession = createSessionFixture({
+        id: 'sess-startup-wrapup-prev',
+        intent: '昨晚未收尾的电路仿真排查',
+      });
+
+      // Case A: Save takeaway -> Stage B Markdown export -> Close -> Smoothly shows startup IntentCard -> Start new focus
+      const envSave = installMockChromeEnv({
+        initialRuntimeState: {
+          mode: 'idle',
+          pendingStartupPrompt: true,
+          pendingWrapUpSession: pendingSession,
+        },
+      });
+      envSave.sendMessage.mockImplementation(
+        async (msg: BackgroundRequestMessage) => {
+          envSave.sentMessages.push(msg);
+          if (msg.type === 'GET_STATE') {
+            return {
+              ok: true,
+              data: {
+                runtimeState: {
+                  mode: 'idle' as const,
+                  pendingStartupPrompt: true,
+                  pendingWrapUpSession: pendingSession,
+                },
+                settings: structuredClone(DEFAULT_USER_SETTINGS),
+              },
+            };
+          }
+          if (msg.type === 'COMPLETE_FOCUS') {
+            const nextState: RuntimeState = {
+              mode: 'idle',
+              pendingStartupPrompt: true,
+            };
+            envSave.emitRuntimeStateChange(nextState);
+            return {
+              ok: true,
+              data: {
+                runtimeState: nextState,
+                log: {
+                  id: pendingSession.id,
+                  intent: pendingSession.intent,
+                  startedAt: pendingSession.startedAt,
+                  endedAt: pendingSession.startedAt + 1_500_000,
+                  durationMin: 25,
+                  takeaway: msg.payload.takeaway ?? '',
+                  refs: msg.payload.refs ?? [],
+                  nudgeCount: pendingSession.nudgeCount,
+                },
+              },
+            };
+          }
+          if (msg.type === 'START_FOCUS') {
+            const nextState: RuntimeState = {
+              mode: 'focusing',
+              session: createSessionFixture({
+                id: 'sess-today-new',
+                intent: msg.payload.intent,
+              }),
+            };
+            return { ok: true, data: { runtimeState: nextState } };
+          }
+          return { ok: true, data: { runtimeState: { mode: 'idle' as const } } };
+        },
+      );
+
+      // Formal non-preview startup-prompt.html URL (no ?preview=1)
+      window.location.href =
+        'chrome-extension://test-ext-id/startup-prompt.html';
+
+      const { container, root } = mountInDom(<StartupPromptApp />);
+      await act(async () => {
+        root.render(<StartupPromptApp />);
+      });
+
+      // 1. WrapUpModal MUST render first; startup IntentCard input MUST NOT render yet
+      expect(container.textContent).toContain('收尾沉淀');
+      expect(container.textContent).toContain('昨晚未收尾的电路仿真排查');
+      expect(
+        container.querySelector('input[name="lock-in-pls-intent-query"]'),
+      ).toBeNull();
+
+      // 2. Fill takeaway and click Save -> enters Stage B export view without closing tab
+      const takeawayInput = container.querySelector(
+        '#lock-in-pls-wrapup-input',
+      ) as HTMLInputElement;
+      expect(takeawayInput).not.toBeNull();
+      await act(async () => {
+        setInputValue(takeawayInput, '补齐参考地后仿真收敛');
+      });
+
+      const saveWrapBtn = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('保存并生成笔记'),
+      );
+      expect(saveWrapBtn).toBeDefined();
+      await act(async () => {
+        saveWrapBtn!.click();
+      });
+
+      expect(container.textContent).toContain('笔记已保存至最近记录');
+      expect(container.textContent).toContain('补齐参考地后仿真收敛');
+      expect(envSave.tabsRemove).not.toHaveBeenCalled();
+
+      // 3. Click "完成关闭" -> stays on startup-prompt.html and smoothly reveals startup IntentCard!
+      const closeExportBtn = Array.from(
+        container.querySelectorAll('button'),
+      ).find((b) => b.textContent?.includes('完成关闭'));
+      expect(closeExportBtn).toBeDefined();
+      await act(async () => {
+        closeExportBtn!.click();
+      });
+
+      expect(envSave.tabsRemove).not.toHaveBeenCalled();
+      const startupIntentInput = container.querySelector(
+        'input[name="lock-in-pls-intent-query"]',
+      ) as HTMLInputElement;
+      expect(startupIntentInput).not.toBeNull();
+
+      // 4. Now user enters today's new intent and starts focus -> closes startup-prompt tab
+      await act(async () => {
+        setInputValue(startupIntentInput, '今天编写 Phase 7 验收单测');
+      });
+      const startFocusBtn = Array.from(
+        container.querySelectorAll('button'),
+      ).find((b) => b.textContent?.includes('开始专注'));
+      await act(async () => {
+        startFocusBtn!.click();
+      });
+
+      expect(
+        envSave.sentMessages.map((m) => m.type),
+      ).toEqual(['GET_STATE', 'COMPLETE_FOCUS', 'START_FOCUS']);
+      expect(envSave.tabsRemove).toHaveBeenCalledWith(77);
+
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+      activeRoots.pop();
+
+      // Case B: Skipping WrapUpModal also smoothly transitions to startup IntentCard without closing tab prematurely
+      const envSkip = installMockChromeEnv({
+        initialRuntimeState: {
+          mode: 'idle',
+          pendingStartupPrompt: true,
+          pendingWrapUpSession: pendingSession,
+        },
+      });
+      envSkip.sendMessage.mockImplementation(
+        async (msg: BackgroundRequestMessage) => {
+          envSkip.sentMessages.push(msg);
+          if (msg.type === 'GET_STATE') {
+            return {
+              ok: true,
+              data: {
+                runtimeState: {
+                  mode: 'idle' as const,
+                  pendingStartupPrompt: true,
+                  pendingWrapUpSession: pendingSession,
+                },
+                settings: structuredClone(DEFAULT_USER_SETTINGS),
+              },
+            };
+          }
+          if (msg.type === 'COMPLETE_FOCUS') {
+            const nextState: RuntimeState = {
+              mode: 'idle',
+              pendingStartupPrompt: true,
+            };
+            envSkip.emitRuntimeStateChange(nextState);
+            return { ok: true, data: { runtimeState: nextState } };
+          }
+          return { ok: true, data: { runtimeState: { mode: 'idle' as const } } };
+        },
+      );
+
+      const skipMount = mountInDom(<StartupPromptApp />);
+      await act(async () => {
+        skipMount.root.render(<StartupPromptApp />);
+      });
+      expect(skipMount.container.textContent).toContain('昨晚未收尾的电路仿真排查');
+
+      const skipWrapBtn = Array.from(
+        skipMount.container.querySelectorAll('button'),
+      ).find((b) => b.textContent?.includes('跳过直接结束'));
+      expect(skipWrapBtn).toBeDefined();
+      await act(async () => {
+        skipWrapBtn!.click();
+      });
+
+      expect(envSkip.tabsRemove).not.toHaveBeenCalled();
+      expect(
+        skipMount.container.querySelector(
+          'input[name="lock-in-pls-intent-query"]',
+        ),
+      ).not.toBeNull();
+    });
+  });
 });

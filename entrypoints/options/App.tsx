@@ -15,7 +15,6 @@ import { normalizeDomainRule } from '../../src/core/session-engine';
 import {
   getUserSettings,
   onUserSettingsChanged,
-  updateUserSettings,
   type UserSettingsPatch,
 } from '../../src/core/storage';
 import type { TestConnectionResult } from '../../src/types/messages';
@@ -25,6 +24,7 @@ import type {
   HighRiskSiteRule,
   StartupPromptMode,
   UserPreferences,
+  UserSettings,
 } from '../../src/types/state';
 
 type ProviderPresetId =
@@ -58,6 +58,40 @@ export type EditablePrefField =
   | NumericPreferenceKey
   | 'enableWrapUp'
   | 'startupPromptMode';
+
+type VersionedFieldKey =
+  | `api.${EditableApiField}`
+  | `pref.${EditablePrefField}`;
+
+function createInitialFieldEditVersions(): Record<VersionedFieldKey, number> {
+  return {
+    'api.baseUrl': 0,
+    'api.apiKey': 0,
+    'api.model': 0,
+    'pref.gracePeriodSec': 0,
+    'pref.feedRecheckSec': 0,
+    'pref.softNudgeSec': 0,
+    'pref.snoozeSec': 0,
+    'pref.enableWrapUp': 0,
+    'pref.startupPromptMode': 0,
+  };
+}
+
+async function saveSettingsViaBackground(
+  patch: UserSettingsPatch,
+): Promise<UserSettings> {
+  const response = await sendBackgroundMessage({
+    type: 'UPDATE_USER_SETTINGS',
+    payload: { patch },
+  });
+  if (!response.ok) {
+    throw new Error(response.error || '无法连接到扩展后台服务');
+  }
+  if (!response.data?.settings) {
+    throw new Error('后台服务未返回更新后的配置，请重试');
+  }
+  return response.data.settings;
+}
 
 export interface PreferenceRangeSpec {
   readonly min: number;
@@ -312,6 +346,13 @@ export function App() {
   });
   const dirtyApiFieldsRef = useRef<Set<EditableApiField>>(new Set());
   const dirtyPrefFieldsRef = useRef<Set<EditablePrefField>>(new Set());
+  const fieldEditVersionRef = useRef<Record<VersionedFieldKey, number>>(
+    createInitialFieldEditVersions(),
+  );
+  const inFlightFieldVersionsRef = useRef<
+    Partial<Record<VersionedFieldKey, number>>
+  >({});
+  const savingRef = useRef(false);
 
   // 保存反馈与错误恢复状态
   const [saving, setSaving] = useState(false);
@@ -319,6 +360,12 @@ export function App() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [isMac] = useState(detectIsMacPlatform);
   const saveShortcutHint = isMac ? '按 ⌘S 也可保存' : '按 Ctrl+S 也可保存';
+
+  const bumpFieldEditVersion = useCallback((key: VersionedFieldKey): number => {
+    const nextVersion = fieldEditVersionRef.current[key] + 1;
+    fieldEditVersionRef.current[key] = nextVersion;
+    return nextVersion;
+  }, []);
 
   const commitDirtyApiFields = useCallback(
     (updater: (prev: Set<EditableApiField>) => Set<EditableApiField>) => {
@@ -340,7 +387,11 @@ export function App() {
 
   const syncApiFieldDirtyWithBaseline = useCallback(
     (field: EditableApiField, rawValue: string) => {
+      const versionKey: VersionedFieldKey = `api.${field}`;
+      bumpFieldEditVersion(versionKey);
+      const isSavingThisField = versionKey in inFlightFieldVersionsRef.current;
       const matchesBaseline =
+        !isSavingThisField &&
         rawValue.trim() === savedBaselineRef.current.api[field].trim();
       commitDirtyApiFields((prev) => {
         const has = prev.has(field);
@@ -355,7 +406,7 @@ export function App() {
         return next;
       });
     },
-    [commitDirtyApiFields],
+    [bumpFieldEditVersion, commitDirtyApiFields],
   );
 
   useEffect(() => {
@@ -400,6 +451,9 @@ export function App() {
       const mergedApi: ApiConfig = { ...apiFormRef.current };
 
       for (const field of ['baseUrl', 'apiKey', 'model'] as const) {
+        if (`api.${field}` in inFlightFieldVersionsRef.current) {
+          continue;
+        }
         if (!dirtyApi.has(field)) {
           mergedApi[field] = next.api[field];
         } else if (mergedApi[field].trim() === next.api[field].trim()) {
@@ -434,6 +488,9 @@ export function App() {
       const clearedErrorKeys: NumericPreferenceKey[] = [];
 
       for (const key of NUMERIC_PREFERENCE_KEYS) {
+        if (`pref.${key}` in inFlightFieldVersionsRef.current) {
+          continue;
+        }
         if (!dirtyPref.has(key)) {
           mergedPrefs[key] = next.preferences[key];
           mergedDrafts[key] = String(next.preferences[key]);
@@ -454,23 +511,27 @@ export function App() {
         }
       }
 
-      if (!dirtyPref.has('enableWrapUp')) {
-        mergedPrefs.enableWrapUp = next.preferences.enableWrapUp;
-      } else if (mergedPrefs.enableWrapUp === next.preferences.enableWrapUp) {
-        nextDirtyPref.delete('enableWrapUp');
-        dirtyPrefChanged = true;
+      if (!('pref.enableWrapUp' in inFlightFieldVersionsRef.current)) {
+        if (!dirtyPref.has('enableWrapUp')) {
+          mergedPrefs.enableWrapUp = next.preferences.enableWrapUp;
+        } else if (mergedPrefs.enableWrapUp === next.preferences.enableWrapUp) {
+          nextDirtyPref.delete('enableWrapUp');
+          dirtyPrefChanged = true;
+        }
       }
 
       const incomingStartupMode =
         next.preferences.startupPromptMode ?? 'first_web_page';
-      if (!dirtyPref.has('startupPromptMode')) {
-        mergedPrefs.startupPromptMode = incomingStartupMode;
-      } else if (
-        (mergedPrefs.startupPromptMode ?? 'first_web_page') ===
-        incomingStartupMode
-      ) {
-        nextDirtyPref.delete('startupPromptMode');
-        dirtyPrefChanged = true;
+      if (!('pref.startupPromptMode' in inFlightFieldVersionsRef.current)) {
+        if (!dirtyPref.has('startupPromptMode')) {
+          mergedPrefs.startupPromptMode = incomingStartupMode;
+        } else if (
+          (mergedPrefs.startupPromptMode ?? 'first_web_page') ===
+          incomingStartupMode
+        ) {
+          nextDirtyPref.delete('startupPromptMode');
+          dirtyPrefChanged = true;
+        }
       }
 
       preferencesRef.current = mergedPrefs;
@@ -612,7 +673,12 @@ export function App() {
       setPreferences(nextPrefs);
     }
 
+    const versionKey: VersionedFieldKey = `pref.${key}`;
+    bumpFieldEditVersion(versionKey);
+    const isSavingThisField = versionKey in inFlightFieldVersionsRef.current;
+
     const matchesBaseline =
+      !isSavingThisField &&
       trimmed !== '' &&
       Number.isInteger(parsed) &&
       parsed === savedBaselineRef.current.preferences[key];
@@ -645,12 +711,17 @@ export function App() {
     preferencesRef.current = nextPrefs;
     setPreferences(nextPrefs);
 
+    const versionKey: VersionedFieldKey = 'pref.startupPromptMode';
+    bumpFieldEditVersion(versionKey);
+    const isSavingThisField = versionKey in inFlightFieldVersionsRef.current;
+
     const baselineMode =
       savedBaselineRef.current.preferences.startupPromptMode ??
       'first_web_page';
+    const matchesBaseline = !isSavingThisField && nextMode === baselineMode;
     commitDirtyPrefFields((prev) => {
       const next = new Set(prev);
-      if (nextMode === baselineMode) {
+      if (matchesBaseline) {
         next.delete('startupPromptMode');
       } else {
         next.add('startupPromptMode');
@@ -670,9 +741,16 @@ export function App() {
     preferencesRef.current = nextPrefs;
     setPreferences(nextPrefs);
 
+    const versionKey: VersionedFieldKey = 'pref.enableWrapUp';
+    bumpFieldEditVersion(versionKey);
+    const isSavingThisField = versionKey in inFlightFieldVersionsRef.current;
+    const matchesBaseline =
+      !isSavingThisField &&
+      nextVal === savedBaselineRef.current.preferences.enableWrapUp;
+
     commitDirtyPrefFields((prev) => {
       const next = new Set(prev);
-      if (nextVal === savedBaselineRef.current.preferences.enableWrapUp) {
+      if (matchesBaseline) {
         next.delete('enableWrapUp');
       } else {
         next.add('enableWrapUp');
@@ -714,7 +792,7 @@ export function App() {
   const handleSaveAll = useCallback(
     async (event?: FormEvent) => {
       event?.preventDefault();
-      if (saving || !loaded) return;
+      if (savingRef.current || saving || !loaded) return;
 
       // QA-16：按钮点击与 ⌘S / Ctrl+S 共享同一前置数值范围校验
       const validation = validatePreferenceSecondsDrafts(prefDraftsRef.current);
@@ -728,7 +806,7 @@ export function App() {
       setPrefErrors({});
       setSaveError(null);
 
-      // QA-10：仅提取当前用户修改过的脏字段构造局部增量 patch，绝不全量覆盖未修改字段
+      // QA-10 & N-06：仅提取当前用户修改过的脏字段构造局部增量 patch，并快照本次提交各字段的编辑版本号
       const dirtyApiSnapshot = new Set(dirtyApiFieldsRef.current);
       const dirtyPrefSnapshot = new Set(dirtyPrefFieldsRef.current);
       const submittedApiSnapshot: ApiConfig = { ...apiFormRef.current };
@@ -736,6 +814,16 @@ export function App() {
         ...preferencesRef.current,
         ...validation.values,
       };
+
+      const inFlightVersions: Partial<Record<VersionedFieldKey, number>> = {};
+      for (const field of dirtyApiSnapshot) {
+        const versionKey: VersionedFieldKey = `api.${field}`;
+        inFlightVersions[versionKey] = fieldEditVersionRef.current[versionKey];
+      }
+      for (const field of dirtyPrefSnapshot) {
+        const versionKey: VersionedFieldKey = `pref.${field}`;
+        inFlightVersions[versionKey] = fieldEditVersionRef.current[versionKey];
+      }
 
       const apiPatch: Partial<ApiConfig> = {};
       if (dirtyApiSnapshot.has('baseUrl')) {
@@ -768,26 +856,34 @@ export function App() {
         ...(Object.keys(prefPatch).length > 0 ? { preferences: prefPatch } : {}),
       };
 
+      savingRef.current = true;
+      inFlightFieldVersionsRef.current = inFlightVersions;
       setSaving(true);
       try {
         if (Object.keys(patch).length > 0) {
-          const nextSettings = await updateUserSettings(patch);
+          const nextSettings = await saveSettingsViaBackground(patch);
           savedBaselineRef.current = {
             api: nextSettings.api,
             preferences: nextSettings.preferences,
           };
 
-          // 清除本次成功提交的脏标记（若保存等待期间用户又继续修改了某字段，则保留新草稿）
+          // N-06：仅对版本号未发生变化（保存期间未被用户再次修改）的字段清除脏标记并回填保存值；
+          // 保存期间被修改过的字段（含改回旧基线值）完整保留用户最新输入并继续标记为待保存。
           const remainingDirtyApi = new Set(dirtyApiFieldsRef.current);
           const mergedApi: ApiConfig = { ...apiFormRef.current };
           for (const field of ['baseUrl', 'apiKey', 'model'] as const) {
-            if (
-              dirtyApiSnapshot.has(field) &&
-              apiFormRef.current[field] === submittedApiSnapshot[field]
-            ) {
-              remainingDirtyApi.delete(field);
-            }
-            if (!remainingDirtyApi.has(field)) {
+            const versionKey: VersionedFieldKey = `api.${field}`;
+            if (dirtyApiSnapshot.has(field)) {
+              if (
+                fieldEditVersionRef.current[versionKey] ===
+                inFlightVersions[versionKey]
+              ) {
+                remainingDirtyApi.delete(field);
+                mergedApi[field] = nextSettings.api[field];
+              } else {
+                remainingDirtyApi.add(field);
+              }
+            } else if (!remainingDirtyApi.has(field)) {
               mergedApi[field] = nextSettings.api[field];
             }
           }
@@ -809,38 +905,50 @@ export function App() {
           };
 
           for (const key of NUMERIC_PREFERENCE_KEYS) {
-            if (
-              dirtyPrefSnapshot.has(key) &&
-              prefDraftsRef.current[key].trim() ===
-                String(validation.values[key])
-            ) {
-              remainingDirtyPref.delete(key);
-            }
-            if (!remainingDirtyPref.has(key)) {
+            const versionKey: VersionedFieldKey = `pref.${key}`;
+            if (dirtyPrefSnapshot.has(key)) {
+              if (
+                fieldEditVersionRef.current[versionKey] ===
+                inFlightVersions[versionKey]
+              ) {
+                remainingDirtyPref.delete(key);
+                mergedPrefs[key] = nextSettings.preferences[key];
+                mergedDrafts[key] = String(nextSettings.preferences[key]);
+              } else {
+                remainingDirtyPref.add(key);
+              }
+            } else if (!remainingDirtyPref.has(key)) {
               mergedPrefs[key] = nextSettings.preferences[key];
               mergedDrafts[key] = String(nextSettings.preferences[key]);
             }
           }
 
-          if (
-            dirtyPrefSnapshot.has('enableWrapUp') &&
-            preferencesRef.current.enableWrapUp ===
-              submittedPrefsSnapshot.enableWrapUp
-          ) {
-            remainingDirtyPref.delete('enableWrapUp');
-          }
-          if (!remainingDirtyPref.has('enableWrapUp')) {
+          if (dirtyPrefSnapshot.has('enableWrapUp')) {
+            if (
+              fieldEditVersionRef.current['pref.enableWrapUp'] ===
+              inFlightVersions['pref.enableWrapUp']
+            ) {
+              remainingDirtyPref.delete('enableWrapUp');
+              mergedPrefs.enableWrapUp = nextSettings.preferences.enableWrapUp;
+            } else {
+              remainingDirtyPref.add('enableWrapUp');
+            }
+          } else if (!remainingDirtyPref.has('enableWrapUp')) {
             mergedPrefs.enableWrapUp = nextSettings.preferences.enableWrapUp;
           }
 
-          if (
-            dirtyPrefSnapshot.has('startupPromptMode') &&
-            (preferencesRef.current.startupPromptMode ?? 'first_web_page') ===
-              (submittedPrefsSnapshot.startupPromptMode ?? 'first_web_page')
-          ) {
-            remainingDirtyPref.delete('startupPromptMode');
-          }
-          if (!remainingDirtyPref.has('startupPromptMode')) {
+          if (dirtyPrefSnapshot.has('startupPromptMode')) {
+            if (
+              fieldEditVersionRef.current['pref.startupPromptMode'] ===
+              inFlightVersions['pref.startupPromptMode']
+            ) {
+              remainingDirtyPref.delete('startupPromptMode');
+              mergedPrefs.startupPromptMode =
+                nextSettings.preferences.startupPromptMode ?? 'first_web_page';
+            } else {
+              remainingDirtyPref.add('startupPromptMode');
+            }
+          } else if (!remainingDirtyPref.has('startupPromptMode')) {
             mergedPrefs.startupPromptMode =
               nextSettings.preferences.startupPromptMode ?? 'first_web_page';
           }
@@ -866,6 +974,8 @@ export function App() {
           `保存配置失败：${reason}。当前输入草稿已保留，可立即重试。`,
         );
       } finally {
+        inFlightFieldVersionsRef.current = {};
+        savingRef.current = false;
         setSaving(false);
       }
     },
@@ -912,13 +1022,15 @@ export function App() {
     ];
 
     try {
-      await updateUserSettings({ highRiskDomains: nextList });
+      const nextSettings = await saveSettingsViaBackground({
+        highRiskDomains: nextList,
+      });
       setDomainError(null);
       setSaveError(null);
       setNewDomainInput('');
       setNewFeedPathsInput('/');
       setNewHomePolicy('searchable_portal');
-      setHighRiskDomains(nextList);
+      setHighRiskDomains(nextSettings.highRiskDomains);
       flashSaveNotice(
         `已新增高危站点 ${cleaned}（${
           newHomePolicy === 'immersive_feed' ? '纯刷屏强拦截' : '可搜索门户'
@@ -948,9 +1060,11 @@ export function App() {
         : rule,
     );
     try {
-      await updateUserSettings({ highRiskDomains: nextList });
+      const nextSettings = await saveSettingsViaBackground({
+        highRiskDomains: nextList,
+      });
       setSaveError(null);
-      setHighRiskDomains(nextList);
+      setHighRiskDomains(nextSettings.highRiskDomains);
       flashSaveNotice(
         `已将 ${targetDomain} 首页策略切换为「${
           nextPolicy === 'immersive_feed' ? '纯刷屏强拦截' : '可搜索门户'
@@ -988,9 +1102,11 @@ export function App() {
       (rule) => rule.domain !== domainToRemove,
     );
     try {
-      await updateUserSettings({ highRiskDomains: nextList });
+      const nextSettings = await saveSettingsViaBackground({
+        highRiskDomains: nextList,
+      });
       setSaveError(null);
-      setHighRiskDomains(nextList);
+      setHighRiskDomains(nextSettings.highRiskDomains);
       flashSaveNotice(`已移除高危站点 ${domainToRemove}`);
     } catch (err) {
       const reason = err instanceof Error ? err.message : '存储写入失败';
@@ -1005,8 +1121,10 @@ export function App() {
       homePolicy: item.homePolicy ?? 'searchable_portal',
     }));
     try {
-      await updateUserSettings({ highRiskDomains: restored });
-      setHighRiskDomains(restored);
+      const nextSettings = await saveSettingsViaBackground({
+        highRiskDomains: restored,
+      });
+      setHighRiskDomains(nextSettings.highRiskDomains);
       setDomainError(null);
       setSaveError(null);
       flashSaveNotice('高危站点列表已恢复默认');
@@ -1028,11 +1146,13 @@ export function App() {
     }
     const nextRules = [...customPrivacyRules, trimmed];
     try {
-      await updateUserSettings({ customPrivacyRules: nextRules });
+      const nextSettings = await saveSettingsViaBackground({
+        customPrivacyRules: nextRules,
+      });
       setPrivacyError(null);
       setSaveError(null);
       setNewPrivacyInput('');
-      setCustomPrivacyRules(nextRules);
+      setCustomPrivacyRules(nextSettings.customPrivacyRules);
       flashSaveNotice(`已新增隐私直通规则 ${trimmed}`);
     } catch (err) {
       const reason = err instanceof Error ? err.message : '存储写入失败';
@@ -1043,9 +1163,11 @@ export function App() {
   const handleRemovePrivacyRule = async (ruleToRemove: string) => {
     const nextRules = customPrivacyRules.filter((r) => r !== ruleToRemove);
     try {
-      await updateUserSettings({ customPrivacyRules: nextRules });
+      const nextSettings = await saveSettingsViaBackground({
+        customPrivacyRules: nextRules,
+      });
       setSaveError(null);
-      setCustomPrivacyRules(nextRules);
+      setCustomPrivacyRules(nextSettings.customPrivacyRules);
       flashSaveNotice(`已删除隐私直通规则 ${ruleToRemove}`);
     } catch (err) {
       const reason = err instanceof Error ? err.message : '存储写入失败';

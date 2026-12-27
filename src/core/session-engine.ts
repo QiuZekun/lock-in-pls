@@ -29,7 +29,6 @@ import {
   appendSessionLogIfAbsent,
   getRuntimeState,
   getUserSettings,
-  setRuntimeState,
   updateRuntimeState,
   updateUserSettings,
 } from './storage';
@@ -251,6 +250,19 @@ export interface ReconcileExpiredResult {
   expiredFocusSession?: SessionState;
 }
 
+function withPreservedPendingWrapUp(
+  prev: RuntimeState,
+  next: RuntimeState,
+): RuntimeState {
+  if (!prev.pendingWrapUpSession || 'pendingWrapUpSession' in next) {
+    return next;
+  }
+  return {
+    ...next,
+    pendingWrapUpSession: prev.pendingWrapUpSession,
+  };
+}
+
 /**
  * MV3 Service Worker 休眠恢复与倒计时归零归位：
  * 原子检查专注倒计时 endAt 或休闲倒计时 leisureEndAt 是否已到期；
@@ -287,12 +299,7 @@ export async function reconcileExpiredState(
           };
         }
       }
-      return { mode: 'idle' };
-    }
-
-    if (prev.mode === 'idle' && prev.pendingWrapUpSession && !enableWrapUp) {
-      const { pendingWrapUpSession: _drop, ...rest } = prev;
-      return rest;
+      return withPreservedPendingWrapUp(prev, { mode: 'idle' });
     }
 
     return prev;
@@ -371,7 +378,7 @@ export async function startFocus(
   };
 
   await clearSessionAlarms();
-  resetStartupPageRetryTracker();
+  await resetStartupPageRetryTracker();
 
   if (endAt !== undefined && typeof chrome !== 'undefined' && chrome.alarms?.create) {
     await Promise.all([
@@ -381,7 +388,9 @@ export async function startFocus(
   }
 
   const [runtimeState] = await Promise.all([
-    setRuntimeState({ mode: 'focusing', session }),
+    updateRuntimeState((prev) =>
+      withPreservedPendingWrapUp(prev, { mode: 'focusing', session }),
+    ),
     updateUserSettings((prev) => ({
       recentIntents: prependRecentIntent(prev.recentIntents, trimmedIntent),
     })),
@@ -422,7 +431,7 @@ export async function switchIntent(
       portalRefreshCountByUrl: _dropPortalRefresh,
       ...restSession
     } = prev.session;
-    return {
+    return withPreservedPendingWrapUp(prev, {
       mode: 'focusing',
       session: {
         ...restSession,
@@ -431,7 +440,7 @@ export async function switchIntent(
         passedUrlCache: {},
         snoozedTabs: {},
       },
-    };
+    });
   });
 
   if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
@@ -503,33 +512,43 @@ export async function completeFocus(
     clearDeliveredWrapUpSession(targetSession.id);
   }
 
-  // 若用户在旧会话倒计时结束后已重新开启新会话，补交旧收尾弹窗时不中断当前新会话
+  // 若用户在旧会话倒计时结束后已重新开启新会话或休闲态，补交/跳过旧收尾弹窗时不中断当前新模式，仅原子清除对应 ID 的 pendingWrapUpSession
   const shouldPreserveNewMode =
-    payload?.sessionSnapshot !== undefined &&
-    !activeMatchesSnapshot &&
-    current.mode !== 'idle';
+    !activeMatchesSnapshot && current.mode !== 'idle';
 
-  if (shouldPreserveNewMode) {
-    return {
-      runtimeState: current,
-      ...(log ? { log } : {}),
-    };
+  if (!shouldPreserveNewMode) {
+    await clearSessionAlarms(current.session);
   }
 
-  await clearSessionAlarms(current.session);
   const runtimeState = await updateRuntimeState((prev) => {
-    if (
-      payload?.sessionSnapshot !== undefined &&
-      prev.mode !== 'idle' &&
-      (prev.mode !== 'focusing' ||
-        prev.session?.id !== payload.sessionSnapshot.id)
-    ) {
+    const nextPendingWrapUp =
+      prev.pendingWrapUpSession &&
+      (!targetSession || prev.pendingWrapUpSession.id !== targetSession.id)
+        ? prev.pendingWrapUpSession
+        : undefined;
+
+    const isCompletingActiveFocus =
+      prev.mode === 'focusing' &&
+      prev.session !== undefined &&
+      (!payload?.sessionSnapshot ||
+        prev.session.id === payload.sessionSnapshot.id) &&
+      (!targetSession || prev.session.id === targetSession.id);
+
+    if (!isCompletingActiveFocus && prev.mode !== 'idle') {
+      if (prev.pendingWrapUpSession && !nextPendingWrapUp) {
+        const { pendingWrapUpSession: _drop, ...rest } = prev;
+        return rest;
+      }
       return prev;
     }
+
     return {
       mode: 'idle',
       ...(prev.mode === 'idle' && prev.pendingStartupPrompt
         ? { pendingStartupPrompt: true }
+        : {}),
+      ...(nextPendingWrapUp
+        ? { pendingWrapUpSession: nextPendingWrapUp }
         : {}),
     };
   });
@@ -542,13 +561,15 @@ export async function completeFocus(
 }
 
 /**
- * 主动放弃/结束专注，清理定时器并直接回到 idle
+ * 主动放弃/结束专注，清理定时器并直接回到 idle（保留先前尚未收尾的 pendingWrapUpSession）
  */
 export async function cancelFocus(
   now: number = Date.now(),
 ): Promise<RuntimeState> {
   await clearSessionAlarms();
-  const runtimeState = await setRuntimeState({ mode: 'idle' });
+  const runtimeState = await updateRuntimeState((prev) =>
+    withPreservedPendingWrapUp(prev, { mode: 'idle' }),
+  );
   await syncExtensionBadge(runtimeState, now);
   return runtimeState;
 }
@@ -612,30 +633,34 @@ export async function startLeisure(
   }
 
   await clearSessionAlarms();
-  resetStartupPageRetryTracker();
+  await resetStartupPageRetryTracker();
 
   if (typeof chrome !== 'undefined' && chrome.alarms?.create) {
     await chrome.alarms.create(ALARM_NAMES.LEISURE_END, { when: leisureEndAt });
   }
 
-  const runtimeState = await setRuntimeState({
-    mode: 'leisure',
-    leisureEndAt,
-    ...(isUntilEndOfDay ? { leisureLabel: 'until_end_of_day' } : {}),
-  });
+  const runtimeState = await updateRuntimeState((prev) =>
+    withPreservedPendingWrapUp(prev, {
+      mode: 'leisure',
+      leisureEndAt,
+      ...(isUntilEndOfDay ? { leisureLabel: 'until_end_of_day' } : {}),
+    }),
+  );
 
   await syncExtensionBadge(runtimeState, now);
   return runtimeState;
 }
 
 /**
- * 提前结束纯休闲放行模式，回到 idle
+ * 提前结束纯休闲放行模式，回到 idle（保留先前尚未收尾的 pendingWrapUpSession）
  */
 export async function endLeisure(
   now: number = Date.now(),
 ): Promise<RuntimeState> {
   await clearSessionAlarms();
-  const runtimeState = await setRuntimeState({ mode: 'idle' });
+  const runtimeState = await updateRuntimeState((prev) =>
+    withPreservedPendingWrapUp(prev, { mode: 'idle' }),
+  );
   await syncExtensionBadge(runtimeState, now);
   return runtimeState;
 }
@@ -670,7 +695,7 @@ export function canReloadPortalPage(
 export async function dismissStartupPrompt(
   now: number = Date.now(),
 ): Promise<RuntimeState> {
-  resetStartupPageRetryTracker();
+  await resetStartupPageRetryTracker();
   await reconcileExpiredState(now);
   return updateRuntimeState((prev) => {
     if (!prev.pendingStartupPrompt) {
@@ -683,6 +708,8 @@ export async function dismissStartupPrompt(
 
 /** 冷启动窗口未就绪时补开 startup-prompt.html 的最大有界重试次数 */
 export const MAX_STARTUP_PAGE_RETRY_ATTEMPTS = 3;
+export const STARTUP_PAGE_RETRY_SESSION_KEY = 'startupPageRetryCount';
+export const STARTUP_PAGE_NEEDS_RETRY_SESSION_KEY = 'startupPageNeedsRetry';
 
 interface StartupPageRetryTracker {
   initialized: boolean;
@@ -716,11 +743,113 @@ function getStartupPageRetryTracker(): StartupPageRetryTracker {
   return fallbackStartupRetryTracker;
 }
 
-function resetStartupPageRetryTracker(): void {
-  const tracker = getStartupPageRetryTracker();
+function getChromeSessionStorage():
+  | Pick<chrome.storage.StorageArea, 'get' | 'set'>
+  | undefined {
+  if (
+    typeof chrome !== 'undefined' &&
+    chrome.storage?.session &&
+    typeof chrome.storage.session.get === 'function' &&
+    typeof chrome.storage.session.set === 'function'
+  ) {
+    return chrome.storage.session;
+  }
+  return undefined;
+}
+
+async function persistStartupPageRetryState(
+  tracker: StartupPageRetryTracker,
+  state: { retryAttempts: number; needsRetry: boolean },
+): Promise<void> {
   tracker.initialized = true;
-  tracker.needsRetry = false;
-  tracker.retryAttempts = 0;
+  tracker.retryAttempts = state.retryAttempts;
+  tracker.needsRetry = state.needsRetry;
+
+  const sessionArea = getChromeSessionStorage();
+  if (!sessionArea) {
+    return;
+  }
+  try {
+    await sessionArea.set({
+      [STARTUP_PAGE_RETRY_SESSION_KEY]: state.retryAttempts,
+      [STARTUP_PAGE_NEEDS_RETRY_SESSION_KEY]: state.needsRetry,
+    });
+  } catch {
+    // Fall back gracefully to in-memory tracker when storage.session write is unavailable
+  }
+}
+
+async function loadStartupPageRetryState(
+  tracker: StartupPageRetryTracker,
+): Promise<{
+  hasPersistedState: boolean;
+  retryAttempts: number;
+  needsRetry?: boolean;
+}> {
+  const sessionArea = getChromeSessionStorage();
+  if (!sessionArea) {
+    return {
+      hasPersistedState: tracker.initialized,
+      retryAttempts: tracker.retryAttempts,
+      ...(tracker.initialized ? { needsRetry: tracker.needsRetry } : {}),
+    };
+  }
+
+  try {
+    const data = await sessionArea.get([
+      STARTUP_PAGE_RETRY_SESSION_KEY,
+      STARTUP_PAGE_NEEDS_RETRY_SESSION_KEY,
+    ]);
+    const rawCount = data?.[STARTUP_PAGE_RETRY_SESSION_KEY];
+    const rawNeedsRetry = data?.[STARTUP_PAGE_NEEDS_RETRY_SESSION_KEY];
+    const hasCount =
+      typeof rawCount === 'number' &&
+      Number.isFinite(rawCount) &&
+      rawCount >= 0;
+    const hasNeedsRetry = typeof rawNeedsRetry === 'boolean';
+
+    if (!hasCount && !hasNeedsRetry) {
+      return {
+        hasPersistedState: tracker.initialized,
+        retryAttempts: tracker.retryAttempts,
+        ...(tracker.initialized ? { needsRetry: tracker.needsRetry } : {}),
+      };
+    }
+
+    const retryAttempts = hasCount ? Math.floor(rawCount) : 0;
+    const needsRetry =
+      retryAttempts >= MAX_STARTUP_PAGE_RETRY_ATTEMPTS
+        ? false
+        : hasNeedsRetry
+          ? rawNeedsRetry
+          : undefined;
+
+    tracker.initialized = true;
+    tracker.retryAttempts = retryAttempts;
+    if (needsRetry !== undefined) {
+      tracker.needsRetry = needsRetry;
+    }
+
+    return {
+      hasPersistedState: true,
+      retryAttempts,
+      ...(needsRetry !== undefined ? { needsRetry } : {}),
+    };
+  } catch {
+    return {
+      hasPersistedState: tracker.initialized,
+      retryAttempts: tracker.retryAttempts,
+      ...(tracker.initialized ? { needsRetry: tracker.needsRetry } : {}),
+    };
+  }
+}
+
+async function resetStartupPageRetryTracker(): Promise<void> {
+  const tracker = getStartupPageRetryTracker();
+  await persistStartupPageRetryState(tracker, {
+    retryAttempts: 0,
+    needsRetry: false,
+  });
 }
 
 function runInStartupRetryQueue<T>(
@@ -742,6 +871,20 @@ function resolveStartupPromptPageUrl(): string {
     : 'chrome-extension://local/startup-prompt.html';
 }
 
+function isFormalStartupPromptUrl(
+  candidate: string | undefined,
+  startupPageUrl: string,
+): boolean {
+  if (!candidate || !candidate.startsWith(startupPageUrl)) {
+    return false;
+  }
+  try {
+    return new URL(candidate).searchParams.get('preview') !== '1';
+  } catch {
+    return !candidate.includes('preview=1');
+  }
+}
+
 async function findExistingStartupPromptTab(
   startupPageUrl: string,
 ): Promise<{ tab?: chrome.tabs.Tab; queryFailed: boolean }> {
@@ -749,21 +892,15 @@ async function findExistingStartupPromptTab(
     return { queryFailed: false };
   }
   try {
-    // 必须跨全部窗口去重检查，避免多窗口冷启动重复打开第 2 个询问页
+    // 必须跨全部窗口去重检查，同时检查 tab.url 与导航中的 tab.pendingUrl（排除 preview=1 预览页）
     const allTabs = await chrome.tabs.query({});
     const existingTab = allTabs.find((tab) => {
-      const candidate =
-        tab.url ||
-        (tab as chrome.tabs.Tab & { pendingUrl?: string }).pendingUrl ||
-        '';
-      if (!candidate.startsWith(startupPageUrl)) {
-        return false;
-      }
-      try {
-        return new URL(candidate).searchParams.get('preview') !== '1';
-      } catch {
-        return !candidate.includes('preview=1');
-      }
+      const pendingUrl = (tab as chrome.tabs.Tab & { pendingUrl?: string })
+        .pendingUrl;
+      return (
+        isFormalStartupPromptUrl(tab.url, startupPageUrl) ||
+        isFormalStartupPromptUrl(pendingUrl, startupPageUrl)
+      );
     });
     return {
       ...(existingTab ? { tab: existingTab } : {}),
@@ -811,8 +948,16 @@ async function openOrFocusStartupPromptPage(): Promise<{
   }
 
   const startupPageUrl = resolveStartupPromptPageUrl();
-  const { tab: existingTab } =
+  const { tab: existingTab, queryFailed } =
     await findExistingStartupPromptTab(startupPageUrl);
+
+  // N-03：查询标签页异常时严禁调用 chrome.tabs.create() 误建新页，保持 pendingStartupPrompt 交由后续有界重试
+  if (queryFailed) {
+    return {
+      openedStartupPage: false,
+      failedCreate: true,
+    };
+  }
 
   if (existingTab) {
     await focusExistingStartupPromptTab(existingTab);
@@ -866,9 +1011,10 @@ export async function retryPendingStartupPageIfNeeded(
       settings.preferences.startupPromptMode ?? 'first_web_page';
 
     if (startupMode === 'off') {
-      tracker.initialized = true;
-      tracker.needsRetry = false;
-      tracker.retryAttempts = 0;
+      await persistStartupPageRetryState(tracker, {
+        retryAttempts: 0,
+        needsRetry: false,
+      });
       const cleaned = reconciled.pendingStartupPrompt
         ? await updateRuntimeState((prev) => {
             if (!prev.pendingStartupPrompt) return prev;
@@ -890,8 +1036,10 @@ export async function retryPendingStartupPageIfNeeded(
       !reconciled.pendingStartupPrompt ||
       startupMode !== 'startup_page'
     ) {
-      tracker.needsRetry = false;
-      tracker.retryAttempts = 0;
+      await persistStartupPageRetryState(tracker, {
+        retryAttempts: 0,
+        needsRetry: false,
+      });
       return {
         attempted: false,
         openedStartupPage: false,
@@ -901,56 +1049,78 @@ export async function retryPendingStartupPageIfNeeded(
       };
     }
 
-    // 若 Service Worker 在冷启动失败后曾休眠重启，唤醒时先做一次无打扰全窗口查重决定是否需要补开
-    if (!tracker.initialized) {
-      tracker.initialized = true;
-      const startupPageUrl = resolveStartupPromptPageUrl();
-      const { tab: existingTab } =
-        await findExistingStartupPromptTab(startupPageUrl);
-      if (existingTab) {
-        tracker.needsRetry = false;
-        tracker.retryAttempts = 0;
-        return {
-          attempted: false,
-          openedStartupPage: false,
-          ...(typeof existingTab.id === 'number'
-            ? { existingTabId: existingTab.id }
-            : {}),
-          retryAttempts: 0,
-          remainingRetries: MAX_STARTUP_PAGE_RETRY_ATTEMPTS,
-          runtimeState: reconciled,
-        };
-      }
-      tracker.needsRetry = true;
-      tracker.retryAttempts = 0;
-    }
+    const loaded = await loadStartupPageRetryState(tracker);
+    let retryAttempts = loaded.retryAttempts;
+    let needsRetry = loaded.needsRetry;
 
-    if (
-      !tracker.needsRetry ||
-      tracker.retryAttempts >= MAX_STARTUP_PAGE_RETRY_ATTEMPTS
-    ) {
-      tracker.needsRetry = false;
+    if (retryAttempts >= MAX_STARTUP_PAGE_RETRY_ATTEMPTS) {
+      await persistStartupPageRetryState(tracker, {
+        retryAttempts,
+        needsRetry: false,
+      });
       return {
         attempted: false,
         openedStartupPage: false,
-        retryAttempts: tracker.retryAttempts,
+        retryAttempts,
+        remainingRetries: 0,
+        runtimeState: reconciled,
+      };
+    }
+
+    // 若本次浏览器会话尚未初始化重试标记（如 Worker 异常中断重启），先做一次无打扰全窗口查重决定是否需要补开
+    if (needsRetry === undefined) {
+      if (loaded.hasPersistedState && retryAttempts > 0) {
+        needsRetry = true;
+      } else {
+        const startupPageUrl = resolveStartupPromptPageUrl();
+        const { tab: existingTab } =
+          await findExistingStartupPromptTab(startupPageUrl);
+        if (existingTab) {
+          await persistStartupPageRetryState(tracker, {
+            retryAttempts,
+            needsRetry: false,
+          });
+          return {
+            attempted: false,
+            openedStartupPage: false,
+            ...(typeof existingTab.id === 'number'
+              ? { existingTabId: existingTab.id }
+              : {}),
+            retryAttempts,
+            remainingRetries: Math.max(
+              0,
+              MAX_STARTUP_PAGE_RETRY_ATTEMPTS - retryAttempts,
+            ),
+            runtimeState: reconciled,
+          };
+        }
+        needsRetry = true;
+      }
+    }
+
+    if (!needsRetry) {
+      return {
+        attempted: false,
+        openedStartupPage: false,
+        retryAttempts,
         remainingRetries: Math.max(
           0,
-          MAX_STARTUP_PAGE_RETRY_ATTEMPTS - tracker.retryAttempts,
+          MAX_STARTUP_PAGE_RETRY_ATTEMPTS - retryAttempts,
         ),
         runtimeState: reconciled,
       };
     }
 
-    tracker.retryAttempts += 1;
+    retryAttempts += 1;
     const ensureRes = await openOrFocusStartupPromptPage();
+    const stillNeedsRetry =
+      ensureRes.failedCreate &&
+      retryAttempts < MAX_STARTUP_PAGE_RETRY_ATTEMPTS;
 
-    if (
-      !ensureRes.failedCreate ||
-      tracker.retryAttempts >= MAX_STARTUP_PAGE_RETRY_ATTEMPTS
-    ) {
-      tracker.needsRetry = false;
-    }
+    await persistStartupPageRetryState(tracker, {
+      retryAttempts,
+      needsRetry: stillNeedsRetry,
+    });
 
     return {
       attempted: true,
@@ -958,10 +1128,10 @@ export async function retryPendingStartupPageIfNeeded(
       ...(ensureRes.existingTabId !== undefined
         ? { existingTabId: ensureRes.existingTabId }
         : {}),
-      retryAttempts: tracker.retryAttempts,
+      retryAttempts,
       remainingRetries: Math.max(
         0,
-        MAX_STARTUP_PAGE_RETRY_ATTEMPTS - tracker.retryAttempts,
+        MAX_STARTUP_PAGE_RETRY_ATTEMPTS - retryAttempts,
       ),
       runtimeState: reconciled,
     };
@@ -998,7 +1168,7 @@ export async function handleBrowserStartup(
     settings.preferences.startupPromptMode ?? 'first_web_page';
 
   if (startupMode === 'off') {
-    resetStartupPageRetryTracker();
+    await resetStartupPageRetryTracker();
     const cleanedState = reconciledState.pendingStartupPrompt
       ? await updateRuntimeState((prev) => {
           if (!prev.pendingStartupPrompt) {
@@ -1018,7 +1188,7 @@ export async function handleBrowserStartup(
   }
 
   if (reconciledState.mode !== 'idle') {
-    resetStartupPageRetryTracker();
+    await resetStartupPageRetryTracker();
     return {
       runtimeState: reconciledState,
       expired,
@@ -1032,7 +1202,7 @@ export async function handleBrowserStartup(
   );
 
   if (runtimeState.mode !== 'idle' || !runtimeState.pendingStartupPrompt) {
-    resetStartupPageRetryTracker();
+    await resetStartupPageRetryTracker();
     return {
       runtimeState,
       expired,
@@ -1044,10 +1214,11 @@ export async function handleBrowserStartup(
   if (startupMode === 'startup_page') {
     const tracker = getStartupPageRetryTracker();
     const ensureRes = await runInStartupRetryQueue(tracker, async () => {
-      tracker.initialized = true;
-      tracker.retryAttempts = 0;
       const result = await openOrFocusStartupPromptPage();
-      tracker.needsRetry = result.failedCreate;
+      await persistStartupPageRetryState(tracker, {
+        retryAttempts: 0,
+        needsRetry: result.failedCreate,
+      });
       return result;
     });
 
@@ -1060,7 +1231,7 @@ export async function handleBrowserStartup(
     };
   }
 
-  resetStartupPageRetryTracker();
+  await resetStartupPageRetryTracker();
 
   // startupMode === 'first_web_page'（若存在待收尾快照则优先交由收尾卡片投递，不覆盖收尾弹窗）
   let promptedTabId: number | undefined;
@@ -1181,7 +1352,7 @@ function clearDeliveredWrapUpSession(sessionId: string): void {
   getDeliveredWrapUpMap().delete(sessionId);
 }
 
-function removeTabFromDeliveredWrapUps(tabId: number): void {
+export function clearDeliveredWrapUpTab(tabId: number): void {
   for (const tabSet of getDeliveredWrapUpMap().values()) {
     tabSet.delete(tabId);
   }
@@ -1453,7 +1624,7 @@ async function handleSnoozeExpiredAlarm(
       tabId,
     );
     const { snoozedTabMeta: _dropMeta, ...restSession } = prev.session;
-    return {
+    return withPreservedPendingWrapUp(prev, {
       mode: 'focusing',
       session: {
         ...restSession,
@@ -1462,7 +1633,7 @@ async function handleSnoozeExpiredAlarm(
           ? { snoozedTabMeta: nextSnoozedMeta }
           : {}),
       },
-    };
+    });
   });
 
   if (
@@ -1538,14 +1709,14 @@ async function handleSnoozeExpiredAlarm(
       canReloadPortal,
     };
 
-    return {
+    return withPreservedPendingWrapUp(prev, {
       mode: 'focusing',
       session: {
         ...prev.session,
         nudgeCount: prev.session.nudgeCount + 1,
         lastShieldCountedUrl: currentNormalizedUrl,
       },
-    };
+    });
   });
 
   if (!shieldPayload) {
@@ -1638,7 +1809,7 @@ export async function handleSessionAlarm(
  * 标签页关闭清理：移除对应 Tab 的 snooze alarm 及会话内的 Tab 状态映射
  */
 export async function handleTabRemoved(tabId: number): Promise<void> {
-  removeTabFromDeliveredWrapUps(tabId);
+  clearDeliveredWrapUpTab(tabId);
 
   if (typeof chrome !== 'undefined' && chrome.alarms?.clear) {
     try {
@@ -1704,7 +1875,7 @@ export async function handleTabRemoved(tabId: number): Promise<void> {
         ? prevLastTabId
         : pickMostRecentOnTrackTabId(nextTabLastUrl, nextTabLastAt);
 
-    return {
+    return withPreservedPendingWrapUp(prev, {
       mode: 'focusing',
       session: {
         ...restSession,
@@ -1720,7 +1891,7 @@ export async function handleTabRemoved(tabId: number): Promise<void> {
           ? { snoozedTabMeta: nextSnoozedMeta }
           : {}),
       },
-    };
+    });
   });
 }
 
@@ -1792,14 +1963,14 @@ export async function handleSoftNudgeExpired(
       return prev;
     }
 
-    return {
+    return withPreservedPendingWrapUp(prev, {
       mode: 'focusing',
       session: {
         ...prev.session,
         nudgeCount: prev.session.nudgeCount + 1,
         lastShieldCountedUrl: normalizedUrl,
       },
-    };
+    });
   });
 
   const canReloadPortal =
@@ -1916,7 +2087,7 @@ export async function backToWork(
         ...restSession
       } = prev.session;
 
-      return {
+      return withPreservedPendingWrapUp(prev, {
         mode: 'focusing',
         session: {
           ...restSession,
@@ -1933,7 +2104,7 @@ export async function backToWork(
             ? { snoozedTabMeta: nextSnoozedMeta }
             : {}),
         },
-      };
+      });
     });
 
     if (
@@ -2027,7 +2198,7 @@ export async function backToWork(
         );
       }
 
-      return {
+      return withPreservedPendingWrapUp(prev, {
         mode: 'focusing',
         session: {
           ...restSession,
@@ -2047,7 +2218,7 @@ export async function backToWork(
             ? { snoozedTabMeta: nextSnoozedMeta }
             : {}),
         },
-      };
+      });
     });
   };
 
@@ -2064,10 +2235,13 @@ export async function backToWork(
         prevNormalizedUrl &&
         (!currentNormalizedUrl || prevNormalizedUrl !== currentNormalizedUrl)
       ) {
+        // N-04：在触发跨页/导航异步 API 前先原子结算本次拉回计数并清空跑偏标记
+        const settledState = await resetOffTrackAfterFallback();
         if (typeof chrome !== 'undefined' && chrome.tabs?.update) {
           await chrome.tabs.update(currentTabId, { url: prevOnTrackUrl });
         }
-        const runtimeState = await resetOffTrackAfterFallback();
+        const runtimeState =
+          current.mode === 'focusing' ? await getRuntimeState() : settledState;
         return {
           strategy: 'same_tab_previous_url',
           targetUrl: prevOnTrackUrl,
@@ -2103,6 +2277,14 @@ export async function backToWork(
       }
 
       if (targetTab && typeof targetTab.id === 'number') {
+        // N-04：在 tabs.update({ active: true }) / windows.update / tabs.remove 之前原子结算 nudgeCount，
+        // 杜绝目标正事 Tab 被激活后抢先命中 Layer 2 缓存清空跑偏标记导致漏计拉回次数
+        const settledState = await resetOffTrackAfterFallback({
+          closedOffTrackTabId: currentTabId,
+          deadOnTrackTabIds,
+          activatedOnTrackTabId: targetTab.id,
+        });
+
         if (chrome.tabs?.update) {
           await chrome.tabs.update(targetTab.id, { active: true });
         }
@@ -2134,11 +2316,8 @@ export async function backToWork(
           }
         }
 
-        const runtimeState = await resetOffTrackAfterFallback({
-          closedOffTrackTabId: currentTabId,
-          deadOnTrackTabIds,
-          activatedOnTrackTabId: targetTab.id,
-        });
+        const runtimeState =
+          current.mode === 'focusing' ? await getRuntimeState() : settledState;
 
         return {
           strategy: 'switch_to_on_track_tab',
@@ -2153,6 +2332,11 @@ export async function backToWork(
   }
 
   // 3. 情形 C：尚无任何存活正事记录（或全部正事 Tab 均已关闭降级）
+  // 先原子完成拉回计数结算与失效正事 Tab 清理，后续若关闭跑偏 Tab 仅补做 Tab 引用剔除且不会重复计数
+  const settledCaseCState = await resetOffTrackAfterFallback(
+    deadOnTrackTabIds.size > 0 ? { deadOnTrackTabIds } : undefined,
+  );
+
   // 3.1 优先尝试原标签页后退一级（回到跑偏前的上一页面）
   if (
     currentTabId !== undefined &&
@@ -2161,9 +2345,10 @@ export async function backToWork(
   ) {
     try {
       await chrome.tabs.goBack(currentTabId);
-      const runtimeState = await resetOffTrackAfterFallback(
-        deadOnTrackTabIds.size > 0 ? { deadOnTrackTabIds } : undefined,
-      );
+      const runtimeState =
+        current.mode === 'focusing'
+          ? await getRuntimeState()
+          : settledCaseCState;
       return {
         strategy: 'history_go_back',
         targetTabId: currentTabId,
@@ -2212,11 +2397,12 @@ export async function backToWork(
         }
       }
       try {
-        await chrome.tabs.remove(currentTabId);
-        const runtimeState = await resetOffTrackAfterFallback({
+        const closedState = await resetOffTrackAfterFallback({
           closedOffTrackTabId: currentTabId,
-          ...(deadOnTrackTabIds.size > 0 ? { deadOnTrackTabIds } : {}),
         });
+        await chrome.tabs.remove(currentTabId);
+        const runtimeState =
+          current.mode === 'focusing' ? await getRuntimeState() : closedState;
         return {
           strategy: 'close_or_newtab',
           targetTabId: currentTabId,
@@ -2239,9 +2425,8 @@ export async function backToWork(
     await chrome.tabs.create({ url: newTabUrl });
   }
 
-  const runtimeState = await resetOffTrackAfterFallback(
-    deadOnTrackTabIds.size > 0 ? { deadOnTrackTabIds } : undefined,
-  );
+  const runtimeState =
+    current.mode === 'focusing' ? await getRuntimeState() : settledCaseCState;
 
   return {
     strategy: 'close_or_newtab',
@@ -2333,7 +2518,7 @@ export async function whitelistCurrentPage(
       ...restSession
     } = prevSession;
 
-    return {
+    return withPreservedPendingWrapUp(prev, {
       mode: 'focusing',
       session: {
         ...restSession,
@@ -2358,7 +2543,7 @@ export async function whitelistCurrentPage(
           now,
         ),
       },
-    };
+    });
   });
 
   return { runtimeState, normalizedUrl };
@@ -2412,7 +2597,7 @@ export async function snoozeCurrentPage(
 
     const { lastShieldCountedUrl: prevCounted, ...restSession } = prevSession;
 
-    return {
+    return withPreservedPendingWrapUp(prev, {
       mode: 'focusing',
       session: {
         ...restSession,
@@ -2432,7 +2617,7 @@ export async function snoozeCurrentPage(
           },
         },
       },
-    };
+    });
   });
 
   if (typeof chrome !== 'undefined' && chrome.alarms?.create) {
@@ -2474,7 +2659,7 @@ export async function checkIdleHighRisk(
 
   let effectiveState = runtimeState;
   if (startupMode === 'off' && runtimeState.pendingStartupPrompt) {
-    resetStartupPageRetryTracker();
+    await resetStartupPageRetryTracker();
     effectiveState = await updateRuntimeState((prev) => {
       if (!prev.pendingStartupPrompt) {
         return prev;
@@ -2629,7 +2814,7 @@ export async function evaluatePageCheck(
           lastShieldCountedUrl: _dropCounted,
           ...restSession
         } = prev.session;
-        return {
+        return withPreservedPendingWrapUp(prev, {
           mode: 'focusing',
           session: {
             ...restSession,
@@ -2644,7 +2829,7 @@ export async function evaluatePageCheck(
               [tabId]: checkNow,
             },
           },
-        };
+        });
       });
       if (updated.session) {
         activeSession = updated.session;
@@ -2694,7 +2879,7 @@ export async function evaluatePageCheck(
             tabId !== undefined
               ? { ...(prev.session.tabLastOnTrackAt ?? {}), [tabId]: checkNow }
               : prev.session.tabLastOnTrackAt;
-          return {
+          return withPreservedPendingWrapUp(prev, {
             mode: 'focusing',
             session: {
               ...restSession,
@@ -2705,7 +2890,7 @@ export async function evaluatePageCheck(
                 ? { tabLastOnTrackAt: nextTabLastAt }
                 : {}),
             },
-          };
+          });
         });
         if (updated.session) {
           activeSession = updated.session;
@@ -2775,7 +2960,7 @@ export async function evaluatePageCheck(
         ? prevSession.passedUrlCache
         : { ...prevSession.passedUrlCache, [normalizedUrl]: verdict };
 
-      return {
+      return withPreservedPendingWrapUp(prev, {
         mode: 'focusing',
         session: {
           ...restSession,
@@ -2793,7 +2978,7 @@ export async function evaluatePageCheck(
             verdict.judgedAt,
           ),
         },
-      };
+      });
     }
 
     if (verdict.status === 'uncertain') {
@@ -2801,7 +2986,7 @@ export async function evaluatePageCheck(
       if (isFeedPage || verdict.degraded) {
         return prev;
       }
-      return {
+      return withPreservedPendingWrapUp(prev, {
         mode: 'focusing',
         session: {
           ...prevSession,
@@ -2810,7 +2995,7 @@ export async function evaluatePageCheck(
             [normalizedUrl]: verdict,
           },
         },
-      };
+      });
     }
 
     // verdict.status === 'off_track'：同一归一化 URL 不重复叠加连续跑偏计数
@@ -2828,7 +3013,7 @@ export async function evaluatePageCheck(
       nextOffTrackCount >= 2 &&
       prevSession.lastShieldCountedUrl !== normalizedUrl;
 
-    return {
+    return withPreservedPendingWrapUp(prev, {
       mode: 'focusing',
       session: {
         ...prevSession,
@@ -2845,7 +3030,7 @@ export async function evaluatePageCheck(
           [normalizedUrl]: verdict.reason,
         },
       },
-    };
+    });
   });
 
   if (

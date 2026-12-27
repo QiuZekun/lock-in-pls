@@ -5,6 +5,7 @@ import type {
   SessionLogRef,
   SessionState,
   UserSettings,
+  UserSettingsPatch,
   VerdictRecord,
 } from './state';
 
@@ -192,6 +193,12 @@ export interface BackgroundRequestMap {
   TEST_API_CONNECTION: {
     request: { api: ApiConfig };
     response: TestConnectionResult;
+  };
+
+  /** 8. 用户配置局部更新（统一由 Background 单进程存储锁串行写入，防止双开设置页并发覆盖） */
+  UPDATE_USER_SETTINGS: {
+    request: { patch: UserSettingsPatch };
+    response: { settings: UserSettings };
   };
 }
 

@@ -3,15 +3,31 @@ import {
   IntentCard,
   type StartLeisureRequest,
 } from '../../src/components/IntentCard';
-import { DEFAULT_USER_SETTINGS } from '../../src/constants/defaults';
+import {
+  WrapUpModal,
+  type WrapUpSaveInput,
+} from '../../src/components/WrapUpModal';
+import {
+  DEFAULT_RUNTIME_STATE,
+  DEFAULT_USER_SETTINGS,
+} from '../../src/constants/defaults';
 import { sendBackgroundMessage } from '../../src/core/messaging';
 import {
+  getRuntimeState,
   getUserSettings,
   onRuntimeStateChanged,
   onUserSettingsChanged,
 } from '../../src/core/storage';
-import type { UserSettings } from '../../src/types/state';
-import { mergeIntentSuggestions } from '../../src/utils/time';
+import type {
+  RuntimeState,
+  SessionLog,
+  SessionState,
+  UserSettings,
+} from '../../src/types/state';
+import {
+  computeSessionDurationMin,
+  mergeIntentSuggestions,
+} from '../../src/utils/time';
 
 export const PREVIEW_EXIT_DELAY_MS = 320;
 
@@ -71,10 +87,16 @@ async function exitStartupPromptTab(): Promise<void> {
 export function App() {
   const isPreview = useMemo(() => isStartupPromptPreviewMode(), []);
   const [loaded, setLoaded] = useState(false);
+  const [, setRuntimeState] = useState<RuntimeState>(DEFAULT_RUNTIME_STATE);
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_USER_SETTINGS);
+  const [wrapUpSession, setWrapUpSession] = useState<SessionState | null>(null);
   const [previewFeedback, setPreviewFeedback] = useState<string | null>(null);
+
   const exitingRef = useRef(false);
   const openedForColdStartupRef = useRef(false);
+  const runtimeStateRef = useRef<RuntimeState>(DEFAULT_RUNTIME_STATE);
+  const wrapUpSessionRef = useRef<SessionState | null>(null);
+  const localSavedWrapUpIdRef = useRef<string | null>(null);
   const previewExitTimerRef = useRef<number | null>(null);
 
   const finishAndExit = useCallback(async () => {
@@ -134,19 +156,46 @@ export function App() {
       };
     }
 
+    const applyRuntimeSnapshot = (nextRuntime: RuntimeState) => {
+      runtimeStateRef.current = nextRuntime;
+      setRuntimeState(nextRuntime);
+      if (nextRuntime.pendingStartupPrompt) {
+        openedForColdStartupRef.current = true;
+      }
+      if (nextRuntime.pendingWrapUpSession) {
+        const pending = nextRuntime.pendingWrapUpSession;
+        const resolved =
+          wrapUpSessionRef.current?.id === pending.id
+            ? wrapUpSessionRef.current
+            : pending;
+        wrapUpSessionRef.current = resolved;
+        setWrapUpSession(resolved);
+      } else if (
+        !(
+          wrapUpSessionRef.current &&
+          localSavedWrapUpIdRef.current === wrapUpSessionRef.current.id
+        )
+      ) {
+        wrapUpSessionRef.current = null;
+        setWrapUpSession(null);
+      }
+    };
+
     void (async () => {
       const stateRes = await sendBackgroundMessage({ type: 'GET_STATE' });
       if (!mounted) return;
 
       if (stateRes.ok) {
         setSettings(stateRes.data.settings);
-        if (stateRes.data.runtimeState.pendingStartupPrompt) {
-          openedForColdStartupRef.current = true;
-        }
+        applyRuntimeSnapshot(stateRes.data.runtimeState);
       } else {
-        const localSettings = await getUserSettings();
+        const [localSettings, localRuntime] = await Promise.all([
+          getUserSettings(),
+          getRuntimeState(),
+        ]);
         if (!mounted) return;
         setSettings(localSettings);
+        applyRuntimeSnapshot(localRuntime);
       }
       setLoaded(true);
     })();
@@ -156,8 +205,10 @@ export function App() {
     });
 
     const unsubRuntime = onRuntimeStateChanged((next) => {
-      // 若本页由冷启动自动打开，且用户已通过工具栏 Popup 或其他标签页完成表态，同步自动收起本页
+      applyRuntimeSnapshot(next);
+      // 若本页无活跃收尾弹窗，且用户已通过工具栏 Popup 或其他标签页完成开机意图选择，同步自动收起本页
       if (
+        wrapUpSessionRef.current === null &&
         openedForColdStartupRef.current &&
         (next.mode !== 'idle' || !next.pendingStartupPrompt)
       ) {
@@ -177,6 +228,77 @@ export function App() {
       mergeIntentSuggestions(settings.recentIntents, settings.presetIntents),
     [settings.presetIntents, settings.recentIntents],
   );
+
+  const handleSaveWrapUp = async ({
+    takeaway,
+    refs,
+    sessionSnapshot,
+  }: WrapUpSaveInput): Promise<SessionLog> => {
+    localSavedWrapUpIdRef.current = sessionSnapshot.id;
+    const res = await sendBackgroundMessage({
+      type: 'COMPLETE_FOCUS',
+      payload: {
+        takeaway,
+        refs,
+        sessionSnapshot,
+      },
+    });
+    if (!res.ok) {
+      localSavedWrapUpIdRef.current = null;
+      throw new Error(res.error);
+    }
+    runtimeStateRef.current = res.data.runtimeState;
+    setRuntimeState(res.data.runtimeState);
+    if (res.data.log) {
+      return res.data.log;
+    }
+    const endedAt = Date.now();
+    return {
+      id: sessionSnapshot.id,
+      intent: sessionSnapshot.intent,
+      startedAt: sessionSnapshot.startedAt,
+      endedAt,
+      durationMin: computeSessionDurationMin(sessionSnapshot, endedAt),
+      takeaway,
+      refs,
+      nudgeCount: sessionSnapshot.nudgeCount,
+    };
+  };
+
+  const handleSkipWrapUp = async (sessionSnapshot: SessionState) => {
+    localSavedWrapUpIdRef.current = null;
+    const res = await sendBackgroundMessage({
+      type: 'COMPLETE_FOCUS',
+      payload: {
+        skipWrapUp: true,
+        sessionSnapshot,
+      },
+    });
+    if (!res.ok) {
+      throw new Error(res.error);
+    }
+    wrapUpSessionRef.current = null;
+    setWrapUpSession(null);
+    const nextRuntime = res.data.runtimeState;
+    runtimeStateRef.current = nextRuntime;
+    setRuntimeState(nextRuntime);
+    if (nextRuntime.mode !== 'idle' || !nextRuntime.pendingStartupPrompt) {
+      await finishAndExit();
+    }
+  };
+
+  const handleCloseWrapUp = () => {
+    localSavedWrapUpIdRef.current = null;
+    wrapUpSessionRef.current = null;
+    setWrapUpSession(null);
+    const currentRuntime = runtimeStateRef.current;
+    if (
+      currentRuntime.mode !== 'idle' ||
+      !currentRuntime.pendingStartupPrompt
+    ) {
+      void finishAndExit();
+    }
+  };
 
   const handleStartFocus = async (intent: string, durationMin?: number) => {
     if (isPreview) {
@@ -231,6 +353,8 @@ export function App() {
     })();
   };
 
+  const activeWrapUp = !isPreview ? wrapUpSession : null;
+
   return (
     <main className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-slate-950 px-4 py-10 text-slate-100">
       {/* 顶部克制的翡翠绿深空氛围柔光 */}
@@ -273,7 +397,19 @@ export function App() {
           </div>
         )}
 
-        {loaded ? (
+        {!loaded ? (
+          <div className="lip-surface-card w-full rounded-2xl p-6 text-center text-sm text-slate-400">
+            正在准备专注工作台...
+          </div>
+        ) : activeWrapUp !== null ? (
+          <WrapUpModal
+            key={activeWrapUp.id}
+            session={activeWrapUp}
+            onSave={handleSaveWrapUp}
+            onSkip={handleSkipWrapUp}
+            onClose={handleCloseWrapUp}
+          />
+        ) : (
           <IntentCard
             source="startup"
             standalone
@@ -282,16 +418,14 @@ export function App() {
             onStartLeisure={handleStartLeisure}
             onDismiss={handleDismiss}
           />
-        ) : (
-          <div className="lip-surface-card w-full rounded-2xl p-6 text-center text-sm text-slate-400">
-            正在准备专注工作台...
-          </div>
         )}
 
         <p className="mt-5 text-center text-xs text-slate-500">
           {isPreview
             ? '预览沙盒演示中 · 点击任一操作后将关闭当前预览标签页'
-            : '表态或跳过后本页将自动关闭 · 不会劫持平时的新标签页'}
+            : activeWrapUp !== null
+              ? '请先保存或跳过上次专注收尾 · 完成后继续本次开机意图选择'
+              : '表态或跳过后本页将自动关闭 · 不会劫持平时的新标签页'}
         </p>
       </div>
     </main>

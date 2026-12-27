@@ -3,6 +3,7 @@ import {
   ALARM_NAMES,
   cancelFocus,
   checkIdleHighRisk,
+  clearDeliveredWrapUpTab,
   completeFocus,
   computeEndOfLocalDayMs,
   dismissStartupPrompt,
@@ -15,6 +16,7 @@ import {
   MAX_STARTUP_PAGE_RETRY_ATTEMPTS,
   reconcileExpiredState,
   retryPendingStartupPageIfNeeded,
+  STARTUP_PAGE_RETRY_SESSION_KEY,
   startFocus,
   startLeisure,
   switchIntent,
@@ -1836,6 +1838,391 @@ describe('Phase 1 session-engine & BYOK connection probe', () => {
       const fallbackBoot = await handleBrowserStartup(t0 + 7_000);
       expect(fallbackBoot.runtimeState.pendingStartupPrompt).toBeUndefined();
       expect((await getRuntimeState()).pendingStartupPrompt).toBeUndefined();
+    });
+
+    it('[N-01] preserves pendingWrapUpSession across startLeisure, endLeisure, startFocus, switchIntent, cancelFocus, dismissStartupPrompt, and enableWrapUp=false reconcile until completeFocus matches session.id', async () => {
+      const t0 = 1_700_000_000_000;
+      await updateUserSettings({
+        preferences: { enableWrapUp: true, startupPromptMode: 'first_web_page' },
+      });
+
+      // 1. Session A expires naturally -> captured into pendingWrapUpSession
+      const startedA = await startFocus('旧会话 A：查运放振荡', 20, t0);
+      const sessionA = startedA.session!;
+      const expiredA = await reconcileExpiredState(t0 + 20 * 60_000);
+      expect(expiredA.expired).toBe(true);
+      expect(expiredA.runtimeState.pendingWrapUpSession?.id).toBe(sessionA.id);
+
+      // 2. Cold startup + dismissStartupPrompt preserves pendingWrapUpSession
+      await handleBrowserStartup(t0 + 21 * 60_000);
+      expect((await getRuntimeState()).pendingStartupPrompt).toBe(true);
+      expect((await getRuntimeState()).pendingWrapUpSession?.id).toBe(
+        sessionA.id,
+      );
+      const afterDismiss = await dismissStartupPrompt(t0 + 21 * 60_000 + 500);
+      expect(afterDismiss.pendingStartupPrompt).toBeUndefined();
+      expect(afterDismiss.pendingWrapUpSession?.id).toBe(sessionA.id);
+
+      // 3. Entering leisure and ending leisure (or leisure expiring naturally) preserves pendingWrapUpSession
+      const inLeisure = await startLeisure(15, t0 + 22 * 60_000);
+      expect(inLeisure.mode).toBe('leisure');
+      expect(inLeisure.pendingWrapUpSession?.id).toBe(sessionA.id);
+
+      const afterEndLeisure = await endLeisure(t0 + 25 * 60_000);
+      expect(afterEndLeisure.mode).toBe('idle');
+      expect(afterEndLeisure.pendingWrapUpSession?.id).toBe(sessionA.id);
+
+      await startLeisure(10, t0 + 26 * 60_000);
+      const afterLeisureExpiry = await reconcileExpiredState(t0 + 37 * 60_000);
+      expect(afterLeisureExpiry.expired).toBe(true);
+      expect(afterLeisureExpiry.runtimeState.mode).toBe('idle');
+      expect(afterLeisureExpiry.runtimeState.pendingWrapUpSession?.id).toBe(
+        sessionA.id,
+      );
+
+      // 4. Starting a new focus session, switching intent, and cancelling focus all preserve Session A's pendingWrapUpSession
+      const inFocusB = await startFocus('新会话 B：看数据手册', 30, t0 + 38 * 60_000);
+      expect(inFocusB.mode).toBe('focusing');
+      expect(inFocusB.pendingWrapUpSession?.id).toBe(sessionA.id);
+
+      const afterSwitchB = await switchIntent('新会话 B2：改原理图', t0 + 39 * 60_000);
+      expect(afterSwitchB.pendingWrapUpSession?.id).toBe(sessionA.id);
+
+      const afterCancelB = await cancelFocus(t0 + 40 * 60_000);
+      expect(afterCancelB.mode).toBe('idle');
+      expect(afterCancelB.pendingWrapUpSession?.id).toBe(sessionA.id);
+
+      // 5. Turning enableWrapUp = false MUST NOT clear previously captured Session A,
+      // and if Session C expires while enableWrapUp === false, Session C does NOT overwrite Session A!
+      await updateUserSettings({ preferences: { enableWrapUp: false } });
+      const idleReconcileWithWrapOff = await reconcileExpiredState(
+        t0 + 41 * 60_000,
+      );
+      expect(
+        idleReconcileWithWrapOff.runtimeState.pendingWrapUpSession?.id,
+      ).toBe(sessionA.id);
+
+      await startFocus('新会话 C：关闭收尾期间的计时专注', 15, t0 + 42 * 60_000);
+      const expiredCWithWrapOff = await reconcileExpiredState(t0 + 58 * 60_000);
+      expect(expiredCWithWrapOff.expired).toBe(true);
+      expect(expiredCWithWrapOff.runtimeState.mode).toBe('idle');
+      // Pre-existing Session A is STILL preserved!
+      expect(expiredCWithWrapOff.runtimeState.pendingWrapUpSession?.id).toBe(
+        sessionA.id,
+      );
+
+      // 6. Completing an unrelated active Session D does NOT clear Session A's pendingWrapUpSession
+      await updateUserSettings({ preferences: { enableWrapUp: true } });
+      const startedD = await startFocus('新会话 D：单独手动完成', undefined, t0 + 60 * 60_000);
+      const sessionD = startedD.session!;
+      const completedD = await completeFocus(
+        { takeaway: '会话 D 已完成', sessionSnapshot: sessionD },
+        t0 + 65 * 60_000,
+      );
+      expect(completedD.runtimeState.mode).toBe('idle');
+      expect(completedD.runtimeState.pendingWrapUpSession?.id).toBe(
+        sessionA.id,
+      );
+
+      // 7. Finally, saving Session A (even while user is in leisure mode!) atomically clears pendingWrapUpSession without interrupting leisure
+      await startLeisure(20, t0 + 66 * 60_000);
+      const completedA = await completeFocus(
+        { takeaway: '补交旧会话 A 结论', sessionSnapshot: sessionA },
+        t0 + 67 * 60_000,
+      );
+      expect(completedA.log?.id).toBe(sessionA.id);
+      expect(completedA.runtimeState.mode).toBe('leisure');
+      expect(completedA.runtimeState.pendingWrapUpSession).toBeUndefined();
+      expect((await getRuntimeState()).pendingWrapUpSession).toBeUndefined();
+    });
+
+    it('[N-03] deduplicates navigating startup-prompt tab via pendingUrl when url is about:blank (ignoring preview=1) and never calls tabs.create when tabs.query fails', async () => {
+      const t0 = 1_700_000_000_000;
+      await updateUserSettings({
+        preferences: { startupPromptMode: 'startup_page' },
+      });
+
+      // Part A: Existing formal startup tab is still loading (url = 'about:blank', pendingUrl = '.../startup-prompt.html')
+      env.setCurrentWindowId(2);
+      env.setActiveTabs([
+        {
+          ...makeMockTab(301, 'about:blank', false),
+          windowId: 1,
+          pendingUrl: 'chrome-extension://test-ext-id/startup-prompt.html',
+        } as chrome.tabs.Tab,
+        {
+          ...makeMockTab(302, 'https://example.com/', true),
+          windowId: 2,
+        },
+      ]);
+
+      const pendingUrlBoot = await handleBrowserStartup(t0);
+      expect(pendingUrlBoot.openedStartupPage).toBe(false);
+      expect(env.tabsApi.create).not.toHaveBeenCalled();
+      expect(env.tabsApi.update).toHaveBeenCalledWith(301, { active: true });
+      expect(env.windowsApi.update).toHaveBeenCalledWith(1, { focused: true });
+
+      // Contrast: a preview tab with url='about:blank' & pendingUrl='.../startup-prompt.html?preview=1' is NOT treated as formal startup tab
+      env.tabsApi.create.mockClear();
+      env.setActiveTabs([
+        {
+          ...makeMockTab(305, 'about:blank', true),
+          windowId: 1,
+          pendingUrl:
+            'chrome-extension://test-ext-id/startup-prompt.html?preview=1',
+        } as chrome.tabs.Tab,
+      ]);
+      const previewOnlyBoot = await handleBrowserStartup(t0 + 2_000);
+      expect(previewOnlyBoot.openedStartupPage).toBe(true);
+      expect(env.tabsApi.create).toHaveBeenCalledTimes(1);
+
+      // Part B: When chrome.tabs.query rejects, NEVER blindly call chrome.tabs.create; wait for bounded retry to query cleanly
+      env.tabsApi.create.mockClear();
+      env.tabsApi.update.mockClear();
+      env.setActiveTabs([
+        makeMockTab(
+          401,
+          'chrome-extension://test-ext-id/startup-prompt.html',
+          false,
+        ),
+      ]);
+
+      env.tabsApi.query.mockRejectedValueOnce(
+        new Error('Tabs API temporarily unavailable during startup'),
+      );
+      const queryFailedBoot = await handleBrowserStartup(t0 + 10_000);
+      expect(queryFailedBoot.openedStartupPage).toBe(false);
+      expect(queryFailedBoot.runtimeState.pendingStartupPrompt).toBe(true);
+      expect(env.tabsApi.create).not.toHaveBeenCalled();
+
+      // Retry #1 also encounters transient tabs.query error -> still MUST NOT call tabs.create
+      env.tabsApi.query.mockRejectedValueOnce(
+        new Error('Tabs query still initializing'),
+      );
+      const retry1 = await retryPendingStartupPageIfNeeded(t0 + 10_200);
+      expect(retry1.attempted).toBe(true);
+      expect(retry1.openedStartupPage).toBe(false);
+      expect(retry1.retryAttempts).toBe(1);
+      expect(env.tabsApi.create).not.toHaveBeenCalled();
+
+      // Retry #2 succeeds in querying tabs -> discovers existing tab 401 and focuses it without creating a duplicate!
+      const retry2 = await retryPendingStartupPageIfNeeded(t0 + 10_500);
+      expect(retry2.attempted).toBe(true);
+      expect(retry2.openedStartupPage).toBe(false);
+      expect(retry2.existingTabId).toBe(401);
+      expect(env.tabsApi.create).not.toHaveBeenCalled();
+      expect(env.tabsApi.update).toHaveBeenCalledWith(401, { active: true });
+    });
+
+    it('[N-05] clearDeliveredWrapUpTab and background navigation/reload listeners allow re-delivering pendingWrapUpSession to the same tab after reload or top-frame navigation', async () => {
+      const t0 = 1_700_000_000_000;
+      await updateUserSettings({ preferences: { enableWrapUp: true } });
+
+      env.setActiveTabs([
+        makeMockTab(77, 'https://developer.mozilla.org/en-US/docs/Web', true),
+      ]);
+
+      const started = await startFocus('测试同 Tab 刷新恢复收尾弹窗', 20, t0);
+      const expired = await reconcileExpiredState(t0 + 20 * 60_000);
+      const pending = expired.runtimeState.pendingWrapUpSession!;
+      expect(pending.id).toBe(started.session!.id);
+
+      // 1. Initial delivery to Tab 77 succeeds
+      env.tabsApi.sendMessage.mockResolvedValue({
+        delivered: true,
+      } as unknown as undefined);
+      const firstDelivery = await dispatchExpiredFocusWrapUp(pending, 77);
+      expect(firstDelivery?.tabId).toBe(77);
+      expect(env.tabsApi.sendMessage).toHaveBeenCalledTimes(1);
+
+      // Duplicate dispatch in same document is suppressed
+      expect(await dispatchExpiredFocusWrapUp(pending, 77)).toBeUndefined();
+      expect(env.tabsApi.sendMessage).toHaveBeenCalledTimes(1);
+
+      // 2. Boot real background listeners (tabs.onUpdated / webNavigation.onCommitted / tabs.onRemoved)
+      let onTabUpdatedListener:
+        | ((tabId: number, changeInfo: { status?: string }) => void)
+        | undefined;
+      let onCommittedListener:
+        | ((details: { tabId: number; frameId: number; url: string }) => void)
+        | undefined;
+
+      const chromeMock = globalThis.chrome as unknown as {
+        tabs: Record<string, unknown>;
+        webNavigation: Record<string, unknown>;
+        runtime: Record<string, unknown>;
+        alarms: Record<string, unknown>;
+        commands: Record<string, unknown>;
+      };
+      chromeMock.tabs.onUpdated = {
+        addListener: vi.fn(
+          (fn: (tabId: number, changeInfo: { status?: string }) => void) => {
+            onTabUpdatedListener = fn;
+          },
+        ),
+      };
+      chromeMock.tabs.onRemoved = {
+        addListener: vi.fn(),
+      };
+      chromeMock.webNavigation = {
+        onCommitted: {
+          addListener: vi.fn(
+            (
+              fn: (details: {
+                tabId: number;
+                frameId: number;
+                url: string;
+              }) => void,
+            ) => {
+              onCommittedListener = fn;
+            },
+          ),
+        },
+        onHistoryStateUpdated: { addListener: vi.fn() },
+      };
+      chromeMock.runtime.onInstalled = { addListener: vi.fn() };
+      chromeMock.runtime.onStartup = { addListener: vi.fn() };
+      chromeMock.runtime.onMessage = { addListener: vi.fn() };
+      chromeMock.alarms.onAlarm = { addListener: vi.fn() };
+      chromeMock.commands = { onCommand: { addListener: vi.fn() } };
+
+      (
+        globalThis as typeof globalThis & {
+          defineBackground?: (fn: () => void) => () => void;
+        }
+      ).defineBackground = (fn) => fn;
+
+      const bgMod = await import('../entrypoints/background');
+      (bgMod.default as unknown as () => void)();
+      // Let background startup initializeServiceWorkerState() finish before exercising reload/navigation events
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(onTabUpdatedListener).toBeTypeOf('function');
+      expect(onCommittedListener).toBeTypeOf('function');
+
+      // 3. Subframe (iframe, frameId = 1) navigation MUST NOT clear Tab 77's delivered record
+      onCommittedListener!({
+        tabId: 77,
+        frameId: 1,
+        url: 'https://ads.example.com/frame',
+      });
+      expect(await dispatchExpiredFocusWrapUp(pending, 77)).toBeUndefined();
+      expect(env.tabsApi.sendMessage).toHaveBeenCalledTimes(1);
+
+      // 4. Same-tab reload (tabs.onUpdated with status: 'loading') releases Tab 77 so new document GET_STATE re-opens WrapUpModal!
+      onTabUpdatedListener!(77, { status: 'loading' });
+      const afterReloadDelivery = await dispatchExpiredFocusWrapUp(pending, 77);
+      expect(afterReloadDelivery?.tabId).toBe(77);
+      expect(env.tabsApi.sendMessage).toHaveBeenCalledTimes(2);
+
+      // 5. Top-frame cross-page navigation (webNavigation.onCommitted with frameId: 0) also releases Tab 77
+      onCommittedListener!({
+        tabId: 77,
+        frameId: 0,
+        url: 'https://github.com/wxt-dev/wxt',
+      });
+      const afterNavDelivery = await dispatchExpiredFocusWrapUp(pending, 77);
+      expect(afterNavDelivery?.tabId).toBe(77);
+      expect(env.tabsApi.sendMessage).toHaveBeenCalledTimes(3);
+
+      // Direct exported clearDeliveredWrapUpTab(77) also clears cleanly
+      clearDeliveredWrapUpTab(77);
+      expect((await dispatchExpiredFocusWrapUp(pending, 77))?.tabId).toBe(77);
+      expect(env.tabsApi.sendMessage).toHaveBeenCalledTimes(4);
+    });
+
+    it('[N-07] persists startup page retry count in chrome.storage.session across multiple MV3 Service Worker restarts and resets to 0 on next cold startup', async () => {
+      const t0 = 1_700_000_000_000;
+
+      // Attach chrome.storage.session (survives Service Worker module termination/re-import within the same browser session)
+      let sessionStore: Record<string, unknown> = {};
+      const sessionStorageArea = {
+        get: vi.fn(async (keys?: string | string[] | null) => {
+          if (!keys) return structuredClone(sessionStore);
+          const list = Array.isArray(keys) ? keys : [keys];
+          const picked: Record<string, unknown> = {};
+          for (const k of list) {
+            if (k in sessionStore) {
+              picked[k] = structuredClone(sessionStore[k]);
+            }
+          }
+          return picked;
+        }),
+        set: vi.fn(async (items: Record<string, unknown>) => {
+          for (const [k, v] of Object.entries(items)) {
+            sessionStore[k] = structuredClone(v);
+          }
+        }),
+      };
+      (
+        globalThis.chrome.storage as unknown as {
+          session?: unknown;
+        }
+      ).session = sessionStorageArea;
+
+      await updateUserSettings({
+        preferences: { startupPromptMode: 'startup_page' },
+      });
+      env.setActiveTabs([]);
+      env.tabsApi.create.mockRejectedValue(
+        new Error('Window still not ready across SW restarts'),
+      );
+
+      // Worker #1: initial cold startup fails (create call #1) + Retry #1 fails (create call #2, retryAttempts = 1)
+      const bootW1 = await handleBrowserStartup(t0);
+      expect(bootW1.openedStartupPage).toBe(false);
+      expect(sessionStore[STARTUP_PAGE_RETRY_SESSION_KEY]).toBe(0);
+
+      const retry1W1 = await retryPendingStartupPageIfNeeded(t0 + 200);
+      expect(retry1W1.attempted).toBe(true);
+      expect(retry1W1.retryAttempts).toBe(1);
+      expect(sessionStore[STARTUP_PAGE_RETRY_SESSION_KEY]).toBe(1);
+
+      // Simulate Service Worker #1 idle termination -> Worker #2 fresh module load!
+      vi.resetModules();
+      const worker2 = await import('../src/core/session-engine');
+      const retry2W2 = await worker2.retryPendingStartupPageIfNeeded(t0 + 500);
+      expect(retry2W2.attempted).toBe(true);
+      expect(retry2W2.retryAttempts).toBe(2);
+      expect(retry2W2.remainingRetries).toBe(1);
+      expect(sessionStore[STARTUP_PAGE_RETRY_SESSION_KEY]).toBe(2);
+
+      // Simulate Service Worker #2 idle termination -> Worker #3 fresh module load!
+      vi.resetModules();
+      const worker3 = await import('../src/core/session-engine');
+      const retry3W3 = await worker3.retryPendingStartupPageIfNeeded(t0 + 800);
+      expect(retry3W3.attempted).toBe(true);
+      expect(retry3W3.retryAttempts).toBe(MAX_STARTUP_PAGE_RETRY_ATTEMPTS);
+      expect(retry3W3.remainingRetries).toBe(0);
+      expect(sessionStore[STARTUP_PAGE_RETRY_SESSION_KEY]).toBe(3);
+
+      // Simulate Service Worker #3 idle termination -> Worker #4 fresh module load!
+      // Total retry budget (3) was already exhausted across Workers #1..#3 -> Worker #4 MUST NOT attempt a 4th retry!
+      vi.resetModules();
+      const worker4 = await import('../src/core/session-engine');
+      const overCapW4 = await worker4.retryPendingStartupPageIfNeeded(
+        t0 + 1_200,
+      );
+      expect(overCapW4.attempted).toBe(false);
+      expect(overCapW4.retryAttempts).toBe(MAX_STARTUP_PAGE_RETRY_ATTEMPTS);
+      expect(overCapW4.remainingRetries).toBe(0);
+
+      // Total chrome.tabs.create calls strictly bounded: 1 (initial boot) + 3 (retries across 4 Workers) = 4
+      expect(env.tabsApi.create).toHaveBeenCalledTimes(
+        1 + MAX_STARTUP_PAGE_RETRY_ATTEMPTS,
+      );
+
+      // Next real browser cold startup resets startupPageRetryCount in chrome.storage.session back to 0
+      env.tabsApi.create.mockResolvedValueOnce(
+        makeMockTab(
+          601,
+          'chrome-extension://test-ext-id/startup-prompt.html',
+          true,
+        ),
+      );
+      const nextColdBoot = await worker4.handleBrowserStartup(t0 + 60_000);
+      expect(nextColdBoot.openedStartupPage).toBe(true);
+      expect(sessionStore[STARTUP_PAGE_RETRY_SESSION_KEY]).toBe(0);
     });
   });
 });

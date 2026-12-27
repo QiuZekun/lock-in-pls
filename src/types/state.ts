@@ -66,6 +66,16 @@ export interface UserSettings {
   preferences: UserPreferences;
 }
 
+/** 支持嵌套字段局部更新的 UserSettings 补丁类型 */
+export interface UserSettingsPatch {
+  api?: Partial<ApiConfig>;
+  highRiskDomains?: HighRiskSiteRule[];
+  customPrivacyRules?: string[];
+  presetIntents?: string[];
+  recentIntents?: string[];
+  preferences?: Partial<UserPreferences>;
+}
+
 /** AI 语义判定三态结果 */
 export type VerdictStatus = 'on_track' | 'off_track' | 'uncertain';
 

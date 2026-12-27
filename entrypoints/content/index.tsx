@@ -1226,12 +1226,22 @@ export default defineContentScript({
         },
       };
       scheduleUiSync();
-      try {
-        await updateUserSettings({
-          preferences: { pillCorner: nextCorner },
-        });
-      } catch {
-        // Ignore transient storage write errors
+      const res = await sendBackgroundMessage({
+        type: 'UPDATE_USER_SETTINGS',
+        payload: {
+          patch: {
+            preferences: { pillCorner: nextCorner },
+          },
+        },
+      });
+      if (!res.ok) {
+        try {
+          await updateUserSettings({
+            preferences: { pillCorner: nextCorner },
+          });
+        } catch {
+          // Ignore transient storage write errors
+        }
       }
     };
 
