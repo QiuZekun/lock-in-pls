@@ -266,7 +266,7 @@ lock-in-pls/
   - **QA-09 [P1]**：切走 Tab（页面不可见）时按 PRD §3.3 自动撤回软提醒与倒计时，切回由激活检测重新判定。
   - **QA-10 / QA-11（Options）/ QA-16 [P1/P2]**：设置页按字段维护 dirty 增量保存防双开覆盖、`try/catch/finally` 修复写入失败按钮卡死、统一字段数值范围校验与按钮/`⌘S` 共享。
   - **QA-14 / QA-17 / QA-18 / QA-19 [P1/P2]**：异步挂载 Shadow UI 后二次校验 `ctx.isInvalid` 并复用实例消除监听器累积、`StatusPill` 卸载/失焦时清理拖动监听与定时器、普通内容页首次 `tab_activated` 遵循 700ms 稳定防抖。
-- [ ] **7.0-C QA Gate 回归复验**：确认 19 项缺陷全部清零且单测/构建全绿，正式通过 Milestone 1 QA Gate。
+- [x] **7.0-C QA Gate 回归复验**：🟢 **Milestone 1 QA Gate 正式通过**（前后三轮独立 QA 累计 26/26 项缺陷 100% 实证关闭，PR #11 补齐 `pendingWrapUpQueue` 队列化彻底根治 N-01 连续到期覆盖，11 个测试文件 / 122 条单测全绿、0 P0/P1，准予进入 7 天主力浏览器自用）。
 - [x] **7.0-D Milestone 1 二次 QA 跨场景缺陷收官清零（N-01 ~ N-07）**：
   - **N-01 [P1]**：`pendingWrapUpSession` 跨模式（专注/休闲/空闲及 `enableWrapUp=false` 归位）持久保留，仅在 `completeFocus()` 明确保存或跳过对应 `session.id` 时原子清除；正式 `startup-prompt.html` 存在待收尾快照时优先渲染 `WrapUpModal`，收尾关闭后再平滑展示开机 `IntentCard`。
   - **N-02 [P1]**：新增 `UPDATE_USER_SETTINGS` 消息协议并由 Background 单进程存储锁统一串行写入 Options 全部设置变更（吸顶保存、高危站增删/改策略/恢复默认、隐私规则增删），消除多开设置页跨进程并发覆盖。

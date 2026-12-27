@@ -281,7 +281,8 @@ interface RuntimeState {
   leisureEndAt?: number;                 // 休闲模式到期时间戳
   leisureLabel?: 'until_end_of_day';     // 今日结束前免打扰标识
   pendingStartupPrompt?: boolean;        // 冷启动待弹出意图询问标记
-  pendingWrapUpSession?: SessionState;   // 自然到期尚未完成收尾的会话快照（跨重启防丢失）
+  pendingWrapUpSession?: SessionState;   // 队首待收尾会话快照（向后兼容，始终等于 pendingWrapUpQueue[0]）
+  pendingWrapUpQueue?: SessionState[];   // 持久化待收尾队列（按 session.id 去重、上限 20 条，防连续自然到期覆盖）
   session?: {
     id: string;
     intent: string;
