@@ -3,6 +3,7 @@ import React, { act } from 'react';
 import ReactDOM, { type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App as OptionsApp } from '../entrypoints/options/App';
+import { App as PopupApp } from '../entrypoints/popup/App';
 import {
   App as StartupPromptApp,
   PREVIEW_EXIT_DELAY_MS,
@@ -118,24 +119,34 @@ function installMockChromeEnv(options?: {
     },
   ]);
 
-  const sendMessage = vi.fn(async (msg: BackgroundRequestMessage) => {
-    sentMessages.push(msg);
-    if (msg.type === 'GET_STATE') {
+  const sendMessage = vi.fn(
+    async (
+      msg: BackgroundRequestMessage,
+    ): Promise<{ ok: boolean; data?: unknown; error?: string }> => {
+      sentMessages.push(msg);
+      if (msg.type === 'GET_STATE') {
+        return {
+          ok: true,
+          data: {
+            runtimeState: structuredClone(store[STORAGE_KEYS.RUNTIME_STATE]),
+            settings: structuredClone(store[STORAGE_KEYS.USER_SETTINGS]),
+          },
+        };
+      }
+      if (msg.type === 'GET_SESSION_LOGS') {
+        return {
+          ok: true,
+          data: { logs: [] },
+        };
+      }
       return {
         ok: true,
         data: {
           runtimeState: structuredClone(store[STORAGE_KEYS.RUNTIME_STATE]),
-          settings: structuredClone(store[STORAGE_KEYS.USER_SETTINGS]),
         },
       };
-    }
-    return {
-      ok: true,
-      data: {
-        runtimeState: structuredClone(store[STORAGE_KEYS.RUNTIME_STATE]),
-      },
-    };
-  });
+    },
+  );
 
   vi.stubGlobal('chrome', {
     storage: {
@@ -991,6 +1002,142 @@ describe('Phase 7.0-B UI Interactions & Preview Sandbox Regression (QA-03 / QA-0
           'input[name="lock-in-pls-intent-query"]',
         ),
       ).not.toBeNull();
+    });
+
+    it('renders queued wrap-up sessions [B, A] sequentially in Popup (preserving B Stage B export view until closed, and advancing immediately on skip)', async () => {
+      const sessionA = createSessionFixture({
+        id: 'sess-queue-a',
+        intent: '旧专注会话 A：查电源纹波',
+        onTrackRefs: [
+          {
+            title: 'LDO 纹波抑制应用笔记',
+            url: 'https://example.com/ldo-psrr',
+            visitedAt: 1_700_000_050_000,
+          },
+        ],
+      });
+      const sessionB = createSessionFixture({
+        id: 'sess-queue-b',
+        intent: '新专注会话 B：看示波器探头校准',
+        onTrackRefs: [
+          {
+            title: '10x 无源探头补偿步骤',
+            url: 'https://example.com/probe-cal',
+            visitedAt: 1_700_001_050_000,
+          },
+        ],
+      });
+
+      let currentQueue: SessionState[] = [sessionB, sessionA];
+      const buildState = (): RuntimeState => ({
+        mode: 'idle',
+        ...(currentQueue.length > 0
+          ? {
+              pendingWrapUpSession: currentQueue[0],
+              pendingWrapUpQueue: [...currentQueue],
+            }
+          : {}),
+      });
+
+      const envPopup = installMockChromeEnv({
+        initialRuntimeState: buildState(),
+      });
+      envPopup.sendMessage.mockImplementation(
+        async (msg: BackgroundRequestMessage) => {
+          envPopup.sentMessages.push(msg);
+          if (msg.type === 'GET_STATE') {
+            return {
+              ok: true,
+              data: {
+                runtimeState: buildState(),
+                settings: structuredClone(DEFAULT_USER_SETTINGS),
+              },
+            };
+          }
+          if (msg.type === 'GET_SESSION_LOGS') {
+            return { ok: true, data: { logs: [] } };
+          }
+          if (msg.type === 'COMPLETE_FOCUS') {
+            const targetId =
+              msg.payload.sessionSnapshot?.id ?? currentQueue[0]?.id;
+            const target =
+              currentQueue.find((s) => s.id === targetId) ??
+              msg.payload.sessionSnapshot;
+            currentQueue = currentQueue.filter((s) => s.id !== targetId);
+            const nextState = buildState();
+            envPopup.emitRuntimeStateChange(nextState);
+            return {
+              ok: true,
+              data: {
+                runtimeState: nextState,
+                ...(!msg.payload.skipWrapUp && target
+                  ? {
+                      log: {
+                        id: target.id,
+                        intent: target.intent,
+                        startedAt: target.startedAt,
+                        endedAt: target.startedAt + 900_000,
+                        durationMin: 15,
+                        takeaway: msg.payload.takeaway ?? '',
+                        refs: msg.payload.refs ?? [],
+                        nudgeCount: target.nudgeCount,
+                      } satisfies SessionLog,
+                    }
+                  : {}),
+              },
+            };
+          }
+          return { ok: true, data: { runtimeState: buildState() } };
+        },
+      );
+
+      const { container, root } = mountInDom(<PopupApp />);
+      await act(async () => {
+        root.render(<PopupApp />);
+      });
+
+      // 1. Shows head of queue (Session B) first
+      expect(container.textContent).toContain('新专注会话 B：看示波器探头校准');
+
+      // 2. Save Session B -> MUST stay on Session B's Stage B Markdown export view until user clicks "完成关闭"
+      const inputB = container.querySelector(
+        '#lock-in-pls-wrapup-input',
+      ) as HTMLInputElement;
+      await act(async () => {
+        setInputValue(inputB, '调平 1kHz 方波补偿电容');
+      });
+      const saveBtnB = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('保存并生成笔记'),
+      );
+      await act(async () => {
+        saveBtnB!.click();
+      });
+
+      expect(container.textContent).toContain('笔记已保存至最近记录');
+      expect(container.textContent).toContain('调平 1kHz 方波补偿电容');
+      expect(container.textContent).not.toContain('旧专注会话 A：查电源纹波');
+
+      // 3. Click "完成关闭" on Session B -> smoothly advances to Session A!
+      const closeBtnB = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('完成关闭'),
+      );
+      await act(async () => {
+        closeBtnB!.click();
+      });
+
+      expect(container.textContent).toContain('旧专注会话 A：查电源纹波');
+      expect(container.textContent).toContain('LDO 纹波抑制应用笔记');
+
+      // 4. Skip Session A -> queue becomes empty -> returns to idle Popup panel
+      const skipBtnA = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('跳过直接结束'),
+      );
+      await act(async () => {
+        skipBtnA!.click();
+      });
+
+      expect(container.textContent).not.toContain('旧专注会话 A：查电源纹波');
+      expect(container.textContent).toContain('开始专注');
     });
   });
 });

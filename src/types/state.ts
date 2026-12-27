@@ -153,8 +153,10 @@ export interface RuntimeState {
   leisureLabel?: 'until_end_of_day';
   /** 冷启动待弹出意图询问标记 */
   pendingStartupPrompt?: boolean;
-  /** 自然到期尚未完成收尾的会话快照（跨重启防丢失） */
+  /** 自然到期尚未完成收尾的队首会话快照（与 pendingWrapUpQueue[0] 同步，100% 向后兼容） */
   pendingWrapUpSession?: SessionState;
+  /** 自然到期尚未完成收尾的会话持久化队列（按 session.id 去重，最新到期在队首，上限 20 条） */
+  pendingWrapUpQueue?: SessionState[];
   /** 专注中会话详情（仅在 focusing 态有效） */
   session?: SessionState;
 }

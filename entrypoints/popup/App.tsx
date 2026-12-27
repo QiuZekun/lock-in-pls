@@ -91,6 +91,8 @@ export function App() {
   const [showHistory, setShowHistory] = useState(false);
   const [wrapUpSession, setWrapUpSession] = useState<SessionState | null>(null);
   const localSavedWrapUpIdRef = useRef<string | null>(null);
+  const runtimeStateRef = useRef<RuntimeState>(DEFAULT_RUNTIME_STATE);
+  const settingsRef = useRef<UserSettings>(DEFAULT_USER_SETTINGS);
 
   // 最近记录交互状态
   const [copiedLogId, setCopiedLogId] = useState<string | null>(null);
@@ -140,6 +142,11 @@ export function App() {
     [customLeisureMinInput],
   );
 
+  const applyRuntimeState = (next: RuntimeState) => {
+    runtimeStateRef.current = next;
+    setRuntimeState(next);
+  };
+
   const refreshState = async () => {
     const [stateRes, logsRes] = await Promise.all([
       sendBackgroundMessage({ type: 'GET_STATE' }),
@@ -148,7 +155,8 @@ export function App() {
     if (stateRes.ok) {
       const nextRuntime = stateRes.data.runtimeState;
       const nextSettings = stateRes.data.settings;
-      setRuntimeState(nextRuntime);
+      applyRuntimeState(nextRuntime);
+      settingsRef.current = nextSettings;
       setSettings(nextSettings);
       if (nextSettings.api.apiKey.trim()) {
         writeApiGuideDismissed(false);
@@ -161,7 +169,12 @@ export function App() {
       ) {
         const pending = nextRuntime.pendingWrapUpSession;
         setShowHistory(false);
-        setWrapUpSession((prev) => (prev?.id === pending.id ? prev : pending));
+        setWrapUpSession((prev) => {
+          if (prev && localSavedWrapUpIdRef.current === prev.id) {
+            return prev;
+          }
+          return prev?.id === pending.id ? prev : pending;
+        });
       }
     }
     if (logsRes.ok) {
@@ -174,13 +187,22 @@ export function App() {
     void refreshState();
 
     const unsubRuntime = onRuntimeStateChanged((next) => {
-      setRuntimeState(next);
+      applyRuntimeState(next);
       setNow(Date.now());
-      if (next.mode === 'idle' && next.pendingWrapUpSession) {
+      if (
+        next.mode === 'idle' &&
+        next.pendingWrapUpSession &&
+        settingsRef.current.preferences.enableWrapUp
+      ) {
         const pending = next.pendingWrapUpSession;
         setShowHistory(false);
-        setWrapUpSession((prev) => (prev?.id === pending.id ? prev : pending));
-      } else if (!next.pendingWrapUpSession) {
+        setWrapUpSession((prev) => {
+          if (prev && localSavedWrapUpIdRef.current === prev.id) {
+            return prev;
+          }
+          return prev?.id === pending.id ? prev : pending;
+        });
+      } else {
         setWrapUpSession((prev) => {
           if (!prev) return null;
           if (localSavedWrapUpIdRef.current === prev.id) return prev;
@@ -192,6 +214,7 @@ export function App() {
       }
     });
     const unsubSettings = onUserSettingsChanged((next) => {
+      settingsRef.current = next;
       setSettings(next);
       if (next.api.apiKey.trim()) {
         writeApiGuideDismissed(false);
@@ -355,7 +378,7 @@ export function App() {
     setBusy(false);
 
     if (res.ok) {
-      setRuntimeState(res.data.runtimeState);
+      applyRuntimeState(res.data.runtimeState);
       setIntentInput('');
       setEditingIntent(false);
       setShowCustomLeisure(false);
@@ -378,7 +401,7 @@ export function App() {
     setBusy(false);
 
     if (res.ok) {
-      setRuntimeState(res.data.runtimeState);
+      applyRuntimeState(res.data.runtimeState);
       setShowCustomLeisure(false);
     } else {
       setErrorMsg(res.error);
@@ -410,7 +433,7 @@ export function App() {
     setBusy(false);
 
     if (res.ok) {
-      setRuntimeState(res.data.runtimeState);
+      applyRuntimeState(res.data.runtimeState);
       setEditingIntent(false);
     } else {
       setErrorMsg(res.error);
@@ -436,7 +459,7 @@ export function App() {
     setBusy(false);
 
     if (res.ok) {
-      setRuntimeState(res.data.runtimeState);
+      applyRuntimeState(res.data.runtimeState);
       setEditingIntent(false);
     } else {
       setErrorMsg(res.error);
@@ -461,7 +484,7 @@ export function App() {
       localSavedWrapUpIdRef.current = null;
       throw new Error(res.error);
     }
-    setRuntimeState(res.data.runtimeState);
+    applyRuntimeState(res.data.runtimeState);
     setEditingIntent(false);
     if (res.data.log) {
       return res.data.log;
@@ -488,11 +511,20 @@ export function App() {
         sessionSnapshot,
       },
     });
-    setWrapUpSession(null);
     if (res.ok) {
-      setRuntimeState(res.data.runtimeState);
+      const nextRuntime = res.data.runtimeState;
+      applyRuntimeState(nextRuntime);
       setEditingIntent(false);
+      const nextPending =
+        nextRuntime.mode === 'idle' &&
+        settingsRef.current.preferences.enableWrapUp &&
+        nextRuntime.pendingWrapUpSession &&
+        nextRuntime.pendingWrapUpSession.id !== sessionSnapshot.id
+          ? nextRuntime.pendingWrapUpSession
+          : null;
+      setWrapUpSession(nextPending);
     } else {
+      setWrapUpSession(null);
       setErrorMsg(res.error);
     }
   };
@@ -505,7 +537,7 @@ export function App() {
     setBusy(false);
 
     if (res.ok) {
-      setRuntimeState(res.data.runtimeState);
+      applyRuntimeState(res.data.runtimeState);
       setEditingIntent(false);
     } else {
       setErrorMsg(res.error);
@@ -520,7 +552,7 @@ export function App() {
     setBusy(false);
 
     if (res.ok) {
-      setRuntimeState(res.data.runtimeState);
+      applyRuntimeState(res.data.runtimeState);
       if (closeAfter && typeof window.close === 'function') {
         window.close();
       }
@@ -702,8 +734,17 @@ export function App() {
             onSave={handleSaveWrapUp}
             onSkip={handleSkipWrapUp}
             onClose={() => {
+              const closedId = wrapUpSession.id;
               localSavedWrapUpIdRef.current = null;
-              setWrapUpSession(null);
+              const latestRuntime = runtimeStateRef.current;
+              const nextPending =
+                latestRuntime.mode === 'idle' &&
+                settingsRef.current.preferences.enableWrapUp &&
+                latestRuntime.pendingWrapUpSession &&
+                latestRuntime.pendingWrapUpSession.id !== closedId
+                  ? latestRuntime.pendingWrapUpSession
+                  : null;
+              setWrapUpSession(nextPending);
             }}
           />
         ) : showHistory ? (
