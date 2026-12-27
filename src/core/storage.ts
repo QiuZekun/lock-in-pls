@@ -19,18 +19,11 @@ import type {
   StartupPromptMode,
   UserPreferences,
   UserSettings,
+  UserSettingsPatch,
   VerdictRecord,
 } from '../types/state';
 
-/** 支持嵌套字段局部更新的 UserSettings 补丁类型 */
-export interface UserSettingsPatch {
-  api?: Partial<ApiConfig>;
-  highRiskDomains?: HighRiskSiteRule[];
-  customPrivacyRules?: string[];
-  presetIntents?: string[];
-  recentIntents?: string[];
-  preferences?: Partial<UserPreferences>;
-}
+export type { UserSettingsPatch };
 
 const VALID_RUNTIME_MODES = new Set<RuntimeMode>(['idle', 'focusing', 'leisure']);
 const VALID_PILL_CORNERS = new Set<PillCorner>([
@@ -379,7 +372,7 @@ export function normalizeRuntimeState(raw: unknown): RuntimeState {
     state.pendingStartupPrompt = true;
   }
 
-  if (mode === 'idle' && isPlainObject(raw.pendingWrapUpSession)) {
+  if (isPlainObject(raw.pendingWrapUpSession)) {
     const pendingWrapUpSession = cloneSessionState(raw.pendingWrapUpSession);
     if (pendingWrapUpSession) {
       state.pendingWrapUpSession = pendingWrapUpSession;

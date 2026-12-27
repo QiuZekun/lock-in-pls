@@ -1290,4 +1290,142 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
       expect(env.tabsApi.remove).toHaveBeenCalledWith(21);
     });
   });
+
+  describe('Phase 7.0-D [N-04] cross-tab Soft Nudge early backToWork nudgeCount settlement race fix', () => {
+    it('settles nudgeCount = 1 atomically before tabs.update/windows.update even when activated on_track tab hits Layer 2 cache during a 75ms windows.update delay, without double-counting shield events', async () => {
+      const t0 = 1_700_000_000_000;
+      await updateUserSettings({ api: { apiKey: 'sk-n04-race' } });
+      await startFocus('编写 WXT 扩展单测', undefined, t0);
+
+      // 1. Seed Tab 1 as a cached on_track work tab
+      const githubUrl = 'https://github.com/wxt-dev/wxt';
+      env.seedTab(1, githubUrl, 1, false);
+      stubLlmVerdict('on_track', 'WXT 官方仓库');
+      const onTrackRes = await evaluatePageCheck(
+        1,
+        {
+          url: githubUrl,
+          title: 'wxt-dev/wxt',
+          pageType: 'content',
+          snippet: 'Next-gen web extension framework',
+        },
+        t0 + 2_000,
+      );
+      expect(onTrackRes.layer).toBe('llm');
+
+      // 2. User opens Tab 2 (off_track content page, non-portal-home) -> triggers Stage 1 Soft Nudge (nudgeCount is still 0 before user acts)
+      const taobaoItemUrl = 'https://item.taobao.com/item.htm?id=888999';
+      env.seedTab(2, taobaoItemUrl, 1, true);
+      stubLlmVerdict('off_track', '网购商品详情与写单测无关');
+      const softNudgeRes = await evaluatePageCheck(
+        2,
+        {
+          url: taobaoItemUrl,
+          title: '新款机械键盘商品详情',
+          pageType: 'content',
+          snippet: '限时秒杀好物推荐包邮',
+        },
+        t0 + 8_000,
+      );
+      expect(softNudgeRes.intervention).toBe('soft_nudge');
+      expect((await getRuntimeState()).session?.nudgeCount).toBe(0);
+      expect((await getRuntimeState()).session?.consecutiveOffTrackCount).toBe(1);
+
+      // 3. Simulate realistic cross-tab activation race:
+      // windows.update takes 75ms, and during that 75ms window Tab 1's onActivated check hits Layer 2 cache!
+      let cacheHitRanDuringWindowFocus = false;
+      const origWinUpdate = env.windowsApi.update.getMockImplementation()!;
+      env.windowsApi.update.mockImplementationOnce(
+        async (windowId: number, updateInfo: { focused?: boolean }) => {
+          const cacheCheckPromise = evaluatePageCheck(
+            1,
+            {
+              url: githubUrl,
+              title: 'wxt-dev/wxt',
+              pageType: 'content',
+              snippet: 'Next-gen web extension framework',
+            },
+            t0 + 12_010,
+          );
+          await new Promise((resolve) => setTimeout(resolve, 75));
+          const cacheCheckRes = await cacheCheckPromise;
+          expect(cacheCheckRes.layer).toBe('cache');
+          cacheHitRanDuringWindowFocus = true;
+          return origWinUpdate(windowId, updateInfo);
+        },
+      );
+
+      // User clicks Soft Nudge "回到正事" early (at +12s, before 30s countdown expires)
+      const pullBackRes = await backToWork(
+        2,
+        { currentUrl: taobaoItemUrl },
+        t0 + 12_000,
+      );
+
+      expect(cacheHitRanDuringWindowFocus).toBe(true);
+      expect(pullBackRes.strategy).toBe('switch_to_on_track_tab');
+      expect(pullBackRes.targetTabId).toBe(1);
+      expect(pullBackRes.runtimeState.session?.nudgeCount).toBe(1);
+
+      const stateAfterEarlyPullBack = await getRuntimeState();
+      expect(stateAfterEarlyPullBack.session?.nudgeCount).toBe(1);
+      expect(stateAfterEarlyPullBack.session?.consecutiveOffTrackCount).toBe(0);
+      expect(
+        stateAfterEarlyPullBack.session?.lastOffTrackNormalizedUrl,
+      ).toBeUndefined();
+      expect(
+        stateAfterEarlyPullBack.session?.lastShieldCountedUrl,
+      ).toBeUndefined();
+
+      // 4. Verify NO double-counting when FullscreenShield has already incremented nudgeCount
+      const weiboUrl = 'https://weibo.com/hot';
+      env.seedTab(3, weiboUrl, 1, true);
+      stubLlmVerdict('off_track', '刷微博热搜');
+      await evaluatePageCheck(
+        3,
+        {
+          url: weiboUrl,
+          title: '微博热搜',
+          pageType: 'content',
+          snippet: '娱乐八卦榜单',
+        },
+        t0 + 20_000,
+      );
+      // 30s soft nudge expires -> escalates to FullscreenShield and increments nudgeCount from 1 to 2
+      const shieldRes = await handleSoftNudgeExpired(
+        3,
+        { url: weiboUrl },
+        t0 + 51_000,
+      );
+      expect(shieldRes.shouldShowShield).toBe(true);
+      expect(shieldRes.runtimeState.session?.nudgeCount).toBe(2);
+
+      // Clicking "回到正事" on FullscreenShield (with another 75ms windows.update + cache hit) keeps nudgeCount === 2!
+      env.windowsApi.update.mockImplementationOnce(
+        async (windowId: number, updateInfo: { focused?: boolean }) => {
+          await evaluatePageCheck(
+            1,
+            {
+              url: githubUrl,
+              title: 'wxt-dev/wxt',
+              pageType: 'content',
+              snippet: 'Next-gen web extension framework',
+            },
+            t0 + 52_010,
+          );
+          await new Promise((resolve) => setTimeout(resolve, 75));
+          return origWinUpdate(windowId, updateInfo);
+        },
+      );
+
+      const shieldPullBack = await backToWork(
+        3,
+        { currentUrl: weiboUrl },
+        t0 + 52_000,
+      );
+      expect(shieldPullBack.strategy).toBe('switch_to_on_track_tab');
+      expect(shieldPullBack.runtimeState.session?.nudgeCount).toBe(2);
+      expect((await getRuntimeState()).session?.nudgeCount).toBe(2);
+    });
+  });
 });

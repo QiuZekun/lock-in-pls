@@ -267,6 +267,14 @@ lock-in-pls/
   - **QA-10 / QA-11（Options）/ QA-16 [P1/P2]**：设置页按字段维护 dirty 增量保存防双开覆盖、`try/catch/finally` 修复写入失败按钮卡死、统一字段数值范围校验与按钮/`⌘S` 共享。
   - **QA-14 / QA-17 / QA-18 / QA-19 [P1/P2]**：异步挂载 Shadow UI 后二次校验 `ctx.isInvalid` 并复用实例消除监听器累积、`StatusPill` 卸载/失焦时清理拖动监听与定时器、普通内容页首次 `tab_activated` 遵循 700ms 稳定防抖。
 - [ ] **7.0-C QA Gate 回归复验**：确认 19 项缺陷全部清零且单测/构建全绿，正式通过 Milestone 1 QA Gate。
+- [x] **7.0-D Milestone 1 二次 QA 跨场景缺陷收官清零（N-01 ~ N-07）**：
+  - **N-01 [P1]**：`pendingWrapUpSession` 跨模式（专注/休闲/空闲及 `enableWrapUp=false` 归位）持久保留，仅在 `completeFocus()` 明确保存或跳过对应 `session.id` 时原子清除；正式 `startup-prompt.html` 存在待收尾快照时优先渲染 `WrapUpModal`，收尾关闭后再平滑展示开机 `IntentCard`。
+  - **N-02 [P1]**：新增 `UPDATE_USER_SETTINGS` 消息协议并由 Background 单进程存储锁统一串行写入 Options 全部设置变更（吸顶保存、高危站增删/改策略/恢复默认、隐私规则增删），消除多开设置页跨进程并发覆盖。
+  - **N-03 [P1]**：冷启动询问页全窗口查重同时检测 `tab.url` 与导航中的 `tab.pendingUrl`（排除 `preview=1`），且 `tabs.query` 失败时严禁盲目调用 `tabs.create` 误建新页。
+  - **N-04 [P1]**：`backToWork()` 在触发 `tabs.update` / `windows.update` / `tabs.remove` 等跨标签页异步调用前先原子完成 `nudgeCount` 拉回计数结算并清空跑偏标记，消除目标正事 Tab 抢先命中缓存导致的漏计竞态（且已由全屏遮罩计数的同一事件不重复累加）。
+  - **N-05 [P2]**：导出 `clearDeliveredWrapUpTab()` 并在 Background 监听 `tabs.onUpdated (loading)`、`webNavigation.onCommitted (frameId === 0)` 与 `tabs.onRemoved` 释放投递去重记录，支持同 Tab 刷新或重新导航后恢复未完成收尾卡片。
+  - **N-06 [P2]**：Options 为可编辑表单字段维护递增编辑版本号 `fieldEditVersionRef`，保存途中即使将字段改回旧基线值也完整保留最新草稿与待保存脏标记，不被在途保存回填覆盖。
+  - **N-07 [P2]**：启动询问页有界重试计数优先持久化至 `chrome.storage.session`（无 `storage.session` 环境优雅回退内存 `WeakMap`），确保同次浏览器启动跨多次 Worker 重建总重试次数严格受限于上限（3 次）并在下次冷启动归零。
 - [ ] **7.1 完整执行 PRD 第 6.2 节 T1–T10 端到端测试矩阵**。
 - [ ] **7.2 高危站点实测适配微调**：
   - 实测 **B 站、YouTube、X、小红书、淘宝、抖音** 六大站点：确认 SPA 切视频时标题提取不拿到上一页旧标题、侧边推荐栏文字不被误抽进正文。

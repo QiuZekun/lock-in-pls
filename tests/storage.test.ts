@@ -594,13 +594,25 @@ describe('chrome.storage.local typed storage wrapper', () => {
       });
       expect((await getRuntimeState()).pendingStartupPrompt).toBeUndefined();
 
-      // Transitioning out of idle strips pendingWrapUpSession
+      // N-01 (PRD §3.4): Transitioning into leisure or focusing preserves valid pendingWrapUpSession until explicitly saved or skipped
       const intoLeisure = await setRuntimeState({
         mode: 'leisure',
         leisureEndAt: 1_700_002_000_000,
         pendingWrapUpSession: pendingSession,
       });
-      expect(intoLeisure.pendingWrapUpSession).toBeUndefined();
+      expect(intoLeisure.pendingWrapUpSession).toEqual(pendingSession);
+
+      const intoFocusing = await setRuntimeState({
+        mode: 'focusing',
+        pendingWrapUpSession: pendingSession,
+        session: {
+          ...pendingSession,
+          id: 'sess-new-focus',
+          intent: '新专注任务',
+        },
+      });
+      expect(intoFocusing.pendingWrapUpSession).toEqual(pendingSession);
+      expect(intoFocusing.session?.id).toBe('sess-new-focus');
     });
   });
 

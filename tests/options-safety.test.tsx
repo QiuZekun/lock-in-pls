@@ -1,7 +1,15 @@
 // @vitest-environment happy-dom
 import React, { act } from 'react';
 import ReactDOM, { type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import {
   App as OptionsApp,
   PREFERENCE_SECONDS_BOUNDS,
@@ -11,25 +19,54 @@ import {
   STORAGE_KEYS,
 } from '../src/constants/defaults';
 import { getUserSettings } from '../src/core/storage';
+import type { BackgroundRequestMessage } from '../src/types/messages';
 
 (
-  globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+  globalThis as typeof globalThis & {
+    IS_REACT_ACT_ENVIRONMENT?: boolean;
+    defineBackground?: (fn: () => void) => () => void;
+  }
 ).IS_REACT_ACT_ENVIRONMENT = true;
+(
+  globalThis as typeof globalThis & {
+    defineBackground?: (fn: () => void) => () => void;
+  }
+).defineBackground = (fn) => fn;
+
+let dispatchBackgroundRequestFn: (
+  message: BackgroundRequestMessage,
+  sender: chrome.runtime.MessageSender,
+) => Promise<unknown>;
+
+beforeAll(async () => {
+  const bgMod = await import('../entrypoints/background');
+  dispatchBackgroundRequestFn = bgMod.dispatchBackgroundRequest;
+});
 
 type StorageChangeListener = (
   changes: Record<string, chrome.storage.StorageChange>,
   areaName: string,
 ) => void;
 
-function installSharedChromeStorage() {
+function installSharedChromeStorage(options?: {
+  beforeUpdateSettings?: (
+    msg: Extract<BackgroundRequestMessage, { type: 'UPDATE_USER_SETTINGS' }>,
+  ) => Promise<void>;
+}) {
   const store: Record<string, unknown> = {
     [STORAGE_KEYS.USER_SETTINGS]: structuredClone(DEFAULT_USER_SETTINGS),
   };
   const listeners = new Set<StorageChangeListener>();
   let nextWriteError: Error | null = null;
+  let nextMessageError: string | null = null;
+  let getDelayMs = 0;
+  const sentMessages: BackgroundRequestMessage[] = [];
 
   const local = {
     get: vi.fn(async (keys?: string | string[] | null) => {
+      if (getDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, getDelayMs));
+      }
       if (!keys) return structuredClone(store);
       if (typeof keys === 'string') {
         return keys in store ? { [keys]: structuredClone(store[keys]) } : {};
@@ -60,6 +97,39 @@ function installSharedChromeStorage() {
     }),
   };
 
+  const sendMessage = vi.fn(async (msg: BackgroundRequestMessage) => {
+    sentMessages.push(structuredClone(msg));
+
+    if (nextMessageError) {
+      const errText = nextMessageError;
+      nextMessageError = null;
+      return { ok: false, error: errText };
+    }
+
+    if (msg.type === 'UPDATE_USER_SETTINGS') {
+      if (options?.beforeUpdateSettings) {
+        await options.beforeUpdateSettings(msg);
+      }
+      try {
+        const data = await dispatchBackgroundRequestFn(
+          msg,
+          {} as chrome.runtime.MessageSender,
+        );
+        return { ok: true, data };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      data: { connected: true, latencyMs: 120, model: 'gpt-4o-mini' },
+    };
+  });
+
   vi.stubGlobal('chrome', {
     storage: {
       local,
@@ -75,10 +145,7 @@ function installSharedChromeStorage() {
     runtime: {
       id: 'test-ext-id',
       getURL: vi.fn((path: string) => `chrome-extension://test-ext-id/${path}`),
-      sendMessage: vi.fn(async () => ({
-        ok: true,
-        data: { connected: true, latencyMs: 120, model: 'gpt-4o-mini' },
-      })),
+      sendMessage,
     },
     tabs: {
       create: vi.fn(async () => ({ id: 88 })),
@@ -87,8 +154,16 @@ function installSharedChromeStorage() {
 
   return {
     local,
+    sendMessage,
+    sentMessages,
+    setGetDelayMs(ms: number) {
+      getDelayMs = ms;
+    },
     failNextSet(error: Error) {
       nextWriteError = error;
+    },
+    failNextBackgroundMessage(errorText: string) {
+      nextMessageError = errorText;
     },
   };
 }
@@ -117,7 +192,7 @@ function findSaveButton(container: HTMLElement): HTMLButtonElement {
   return btn;
 }
 
-describe('Phase 7.0-B Options Incremental Save, Write Failure Recovery & Range Validation (QA-10 / QA-11 / QA-16)', () => {
+describe('Phase 7.0-B & 7.0-D Options Incremental Save, Background Queue Serialization & Versioned Draft Retention', () => {
   const mountedInstances: Array<{ root: Root; container: HTMLElement }> = [];
 
   beforeEach(() => {
@@ -199,6 +274,183 @@ describe('Phase 7.0-B Options Incremental Save, Write Failure Recovery & Range V
     expect(finalSettings.api.model).toBe('deepseek-chat');
     expect(finalSettings.preferences.feedRecheckSec).toBe(120);
     expect(finalSettings.preferences.gracePeriodSec).toBe(45);
+  });
+
+  it('[N-02] serializes concurrent UPDATE_USER_SETTINGS patches from dual Options tabs through Background single-process lock and surfaces background errors without silent loss', async () => {
+    const storageEnv = installSharedChromeStorage();
+
+    const tabA = await renderOptionsTab();
+    const tabB = await renderOptionsTab();
+
+    const apiKeyInputA = tabA.container.querySelector(
+      '#api-key',
+    ) as HTMLInputElement;
+    const graceInputA = tabA.container.querySelector(
+      '#pref-grace',
+    ) as HTMLInputElement;
+
+    const modelInputB = tabB.container.querySelector(
+      '#api-model',
+    ) as HTMLInputElement;
+    const privacyInputB = tabB.container.querySelector(
+      'input[aria-label="新增自定义隐私规则"]',
+    ) as HTMLInputElement;
+    const addPrivacyBtnB = Array.from(
+      tabB.container.querySelectorAll('button'),
+    ).find((b) => b.textContent?.trim() === '新增规则')!;
+
+    await act(async () => {
+      setInputValue(apiKeyInputA, 'sk-concurrent-tab-A');
+      setInputValue(graceInputA, '75');
+      setInputValue(modelInputB, 'gemini-2.5-flash');
+      setInputValue(privacyInputB, 'corp.internal.local');
+    });
+
+    // Inject 15ms storage.local.get latency before concurrent writes so unserialized multi-process read-modify-write would overwrite sibling patches
+    storageEnv.setGetDelayMs(15);
+
+    // Fire Save on Tab A, Save on Tab B, and Add Privacy Rule on Tab B CONCURRENTLY at the exact same tick!
+    await act(async () => {
+      findSaveButton(tabA.container).click();
+      findSaveButton(tabB.container).click();
+      addPrivacyBtnB.click();
+      await new Promise((resolve) => setTimeout(resolve, 90));
+    });
+    storageEnv.setGetDelayMs(0);
+
+    // Verify all writes went through Background UPDATE_USER_SETTINGS messages
+    const updateMsgs = storageEnv.sentMessages.filter(
+      (m) => m.type === 'UPDATE_USER_SETTINGS',
+    );
+    expect(updateMsgs).toHaveLength(3);
+
+    // Every single field from all 3 concurrent patches MUST be preserved!
+    const persisted = await getUserSettings();
+    expect(persisted.api.apiKey).toBe('sk-concurrent-tab-A');
+    expect(persisted.api.model).toBe('gemini-2.5-flash');
+    expect(persisted.preferences.gracePeriodSec).toBe(75);
+    expect(persisted.customPrivacyRules).toEqual(['corp.internal.local']);
+
+    // Also verify high-risk domain add routes via UPDATE_USER_SETTINGS and cleanly surfaces background transport failure
+    const domainInputA = tabA.container.querySelector(
+      'input[aria-label="新增高危域名"]',
+    ) as HTMLInputElement;
+    const addDomainBtnA = Array.from(
+      tabA.container.querySelectorAll('button'),
+    ).find((b) => b.textContent?.trim() === '新增域名')!;
+
+    await act(async () => {
+      setInputValue(domainInputA, 'reddit.com');
+    });
+
+    storageEnv.failNextBackgroundMessage('无法连接到扩展后台服务');
+    await act(async () => {
+      addDomainBtnA.click();
+    });
+
+    expect(tabA.container.querySelector('[role="alert"]')?.textContent).toContain(
+      '无法连接到扩展后台服务',
+    );
+    expect(domainInputA.value).toBe('reddit.com');
+
+    // Immediate retry succeeds via Background UPDATE_USER_SETTINGS
+    await act(async () => {
+      addDomainBtnA.click();
+    });
+    expect(tabA.container.querySelector('[role="alert"]')).toBeNull();
+    expect(
+      (await getUserSettings()).highRiskDomains.some(
+        (r) => r.domain === 'reddit.com',
+      ),
+    ).toBe(true);
+  });
+
+  it('[N-06] preserves user latest draft and dirty status when fields are edited back to their original baseline values while an async save is in flight', async () => {
+    let releaseInFlightSave: (() => void) | null = null;
+    let blockFirstSave = true;
+
+    installSharedChromeStorage({
+      beforeUpdateSettings: async () => {
+        if (!blockFirstSave) return;
+        blockFirstSave = false;
+        await new Promise<void>((resolve) => {
+          releaseInFlightSave = resolve;
+        });
+      },
+    });
+
+    const { container } = await renderOptionsTab();
+
+    const modelInput = container.querySelector(
+      '#api-model',
+    ) as HTMLInputElement;
+    const graceInput = container.querySelector(
+      '#pref-grace',
+    ) as HTMLInputElement;
+    const wrapUpSwitch = container.querySelector(
+      'button[role="switch"]',
+    ) as HTMLButtonElement;
+
+    // Initial baselines: model = 'gpt-4o-mini', gracePeriodSec = '45', enableWrapUp = true
+    expect(modelInput.value).toBe('gpt-4o-mini');
+    expect(graceInput.value).toBe('45');
+    expect(wrapUpSwitch.getAttribute('aria-checked')).toBe('true');
+
+    // 1. User modifies all 3 fields away from baseline
+    await act(async () => {
+      setInputValue(modelInput, 'deepseek-chat');
+      setInputValue(graceInput, '90');
+      wrapUpSwitch.click();
+    });
+    expect(wrapUpSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(container.textContent).toContain('有未保存更改');
+
+    // 2. Click Save -> save #1 ('deepseek-chat', 90, false) is now in-flight!
+    const saveBtn = findSaveButton(container);
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(releaseInFlightSave).not.toBeNull();
+    expect(saveBtn.textContent).toBe('保存中...');
+
+    // 3. WHILE save #1 is in-flight, user reverts all 3 fields BACK to their original baseline values!
+    await act(async () => {
+      setInputValue(modelInput, 'gpt-4o-mini');
+      setInputValue(graceInput, '45');
+      wrapUpSwitch.click();
+    });
+    expect(modelInput.value).toBe('gpt-4o-mini');
+    expect(graceInput.value).toBe('45');
+    expect(wrapUpSwitch.getAttribute('aria-checked')).toBe('true');
+
+    // 4. In-flight save #1 resolves with ('deepseek-chat', 90, false) and triggers storage.onChanged
+    await act(async () => {
+      releaseInFlightSave!();
+    });
+
+    // Storage currently holds save #1's payload ('deepseek-chat', 90, false),
+    // BUT the UI MUST NOT overwrite user's mid-save reverted drafts and MUST remain dirty!
+    const midStorage = await getUserSettings();
+    expect(midStorage.api.model).toBe('deepseek-chat');
+    expect(midStorage.preferences.gracePeriodSec).toBe(90);
+    expect(midStorage.preferences.enableWrapUp).toBe(false);
+
+    expect(modelInput.value).toBe('gpt-4o-mini');
+    expect(graceInput.value).toBe('45');
+    expect(wrapUpSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(container.textContent).toContain('有未保存更改');
+
+    // 5. User clicks Save a 2nd time -> persists the reverted drafts ('gpt-4o-mini', 45, true) and clears dirty badge
+    await act(async () => {
+      findSaveButton(container).click();
+    });
+
+    const finalStorage = await getUserSettings();
+    expect(finalStorage.api.model).toBe('gpt-4o-mini');
+    expect(finalStorage.preferences.gracePeriodSec).toBe(45);
+    expect(finalStorage.preferences.enableWrapUp).toBe(true);
+    expect(container.textContent).not.toContain('有未保存更改');
+    expect(container.textContent).toContain('全部配置已保存');
   });
 
   it('[QA-11] unlocks the Save button via try/catch/finally on QUOTA_BYTES failure, preserves user drafts, displays red alert, and succeeds on immediate retry', async () => {
