@@ -145,7 +145,15 @@ export async function dispatchBackgroundRequest(
 
     case 'COMPLETE_FOCUS': {
       const result = await completeFocus(message.payload);
-      void broadcastRuntimeState(result.runtimeState);
+      void (async () => {
+        await broadcastRuntimeState(result.runtimeState);
+        await syncExpiredStateAndPendingWrapUp(
+          result.runtimeState,
+          false,
+          undefined,
+          sender.tab?.id,
+        );
+      })();
       return result;
     }
 

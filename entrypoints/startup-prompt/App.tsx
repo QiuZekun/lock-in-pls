@@ -162,6 +162,12 @@ export function App() {
       if (nextRuntime.pendingStartupPrompt) {
         openedForColdStartupRef.current = true;
       }
+      if (
+        wrapUpSessionRef.current &&
+        localSavedWrapUpIdRef.current === wrapUpSessionRef.current.id
+      ) {
+        return;
+      }
       if (nextRuntime.pendingWrapUpSession) {
         const pending = nextRuntime.pendingWrapUpSession;
         const resolved =
@@ -170,12 +176,7 @@ export function App() {
             : pending;
         wrapUpSessionRef.current = resolved;
         setWrapUpSession(resolved);
-      } else if (
-        !(
-          wrapUpSessionRef.current &&
-          localSavedWrapUpIdRef.current === wrapUpSessionRef.current.id
-        )
-      ) {
+      } else {
         wrapUpSessionRef.current = null;
         setWrapUpSession(null);
       }
@@ -277,24 +278,39 @@ export function App() {
     if (!res.ok) {
       throw new Error(res.error);
     }
-    wrapUpSessionRef.current = null;
-    setWrapUpSession(null);
     const nextRuntime = res.data.runtimeState;
     runtimeStateRef.current = nextRuntime;
     setRuntimeState(nextRuntime);
-    if (nextRuntime.mode !== 'idle' || !nextRuntime.pendingStartupPrompt) {
+    const nextPending =
+      nextRuntime.pendingWrapUpSession &&
+      nextRuntime.pendingWrapUpSession.id !== sessionSnapshot.id
+        ? nextRuntime.pendingWrapUpSession
+        : null;
+    wrapUpSessionRef.current = nextPending;
+    setWrapUpSession(nextPending);
+    if (
+      nextPending === null &&
+      (nextRuntime.mode !== 'idle' || !nextRuntime.pendingStartupPrompt)
+    ) {
       await finishAndExit();
     }
   };
 
   const handleCloseWrapUp = () => {
+    const closedId = wrapUpSessionRef.current?.id;
     localSavedWrapUpIdRef.current = null;
-    wrapUpSessionRef.current = null;
-    setWrapUpSession(null);
     const currentRuntime = runtimeStateRef.current;
+    const nextPending =
+      currentRuntime.pendingWrapUpSession &&
+      currentRuntime.pendingWrapUpSession.id !== closedId
+        ? currentRuntime.pendingWrapUpSession
+        : null;
+    wrapUpSessionRef.current = nextPending;
+    setWrapUpSession(nextPending);
     if (
-      currentRuntime.mode !== 'idle' ||
-      !currentRuntime.pendingStartupPrompt
+      nextPending === null &&
+      (currentRuntime.mode !== 'idle' ||
+        !currentRuntime.pendingStartupPrompt)
     ) {
       void finishAndExit();
     }

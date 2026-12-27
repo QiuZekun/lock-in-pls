@@ -4,6 +4,7 @@ import {
   DEFAULT_PREFERENCES,
   DEFAULT_RUNTIME_STATE,
   DEFAULT_USER_SETTINGS,
+  MAX_PENDING_WRAP_UP_QUEUE,
   STORAGE_KEYS,
 } from '../src/constants/defaults';
 import {
@@ -13,6 +14,7 @@ import {
   getRuntimeState,
   getSessionLogs,
   getUserSettings,
+  normalizeRuntimeState,
   onRuntimeStateChanged,
   onSessionLogsChanged,
   onUserSettingsChanged,
@@ -612,7 +614,108 @@ describe('chrome.storage.local typed storage wrapper', () => {
         },
       });
       expect(intoFocusing.pendingWrapUpSession).toEqual(pendingSession);
+      expect(intoFocusing.pendingWrapUpQueue).toEqual([pendingSession]);
       expect(intoFocusing.session?.id).toBe('sess-new-focus');
+    });
+
+    it('[N-01] normalizes pendingWrapUpQueue with legacy pendingWrapUpSession backward compatibility, deduplicates by id, caps at 20, and omits both when empty', async () => {
+      const makePending = (id: string, intent: string, refUrl: string) => ({
+        id,
+        intent,
+        startedAt: 1_700_000_000_000,
+        endAt: 1_700_001_200_000,
+        consecutiveOffTrackCount: 0,
+        nudgeCount: 0,
+        tabLastOnTrackUrl: {},
+        passedUrlCache: {},
+        whitelistUrls: [],
+        snoozedTabs: {},
+        onTrackRefs: [
+          {
+            title: `${intent} 参考资料`,
+            url: refUrl,
+            visitedAt: 1_700_000_300_000,
+          },
+        ],
+      });
+
+      const legacyA = makePending(
+        'sess-legacy-a',
+        '旧版单字段会话 A',
+        'https://example.com/ref-a',
+      );
+
+      // 1. Legacy stored RuntimeState containing ONLY pendingWrapUpSession auto-promotes to 1-element pendingWrapUpQueue
+      mockStorage.setRaw(STORAGE_KEYS.RUNTIME_STATE, {
+        mode: 'idle',
+        pendingWrapUpSession: legacyA,
+      });
+
+      const migrated = await getRuntimeState();
+      expect(migrated.pendingWrapUpSession).toEqual(legacyA);
+      expect(migrated.pendingWrapUpQueue).toEqual([legacyA]);
+      // Ensure zero shared mutable reference between pendingWrapUpSession and pendingWrapUpQueue[0]
+      expect(migrated.pendingWrapUpSession).not.toBe(
+        migrated.pendingWrapUpQueue?.[0],
+      );
+      migrated.pendingWrapUpSession?.onTrackRefs.push({
+        title: '外部篡改',
+        url: 'https://example.com/mutated',
+        visitedAt: 1,
+      });
+      expect(migrated.pendingWrapUpQueue?.[0]?.onTrackRefs).toHaveLength(1);
+
+      // 2. Deduplicates pendingWrapUpQueue by session.id (preserving head order) and syncs pendingWrapUpSession = queue[0]
+      const sessionB = makePending(
+        'sess-b',
+        '新到期会话 B',
+        'https://example.com/ref-b',
+      );
+      const sessionBDup = makePending(
+        'sess-b',
+        '重复同 ID 会话 B（应去重丢弃）',
+        'https://example.com/ref-b-dup',
+      );
+
+      const deduped = await setRuntimeState({
+        mode: 'idle',
+        pendingWrapUpQueue: [sessionB, legacyA, sessionBDup],
+      });
+      expect(deduped.pendingWrapUpQueue?.map((s) => s.id)).toEqual([
+        'sess-b',
+        'sess-legacy-a',
+      ]);
+      expect(deduped.pendingWrapUpQueue?.[0]?.intent).toBe('新到期会话 B');
+      expect(deduped.pendingWrapUpSession).toEqual(sessionB);
+
+      // 3. Caps oversized pendingWrapUpQueue at MAX_PENDING_WRAP_UP_QUEUE (20)
+      const oversized = Array.from({ length: 25 }, (_, i) =>
+        makePending(
+          `sess-cap-${i + 1}`,
+          `专注 ${i + 1}`,
+          `https://example.com/cap-${i + 1}`,
+        ),
+      );
+      const capped = normalizeRuntimeState({
+        mode: 'idle',
+        pendingWrapUpQueue: oversized,
+      });
+      expect(capped.pendingWrapUpQueue).toHaveLength(
+        MAX_PENDING_WRAP_UP_QUEUE,
+      );
+      expect(capped.pendingWrapUpSession?.id).toBe('sess-cap-1');
+      expect(
+        capped.pendingWrapUpQueue?.[MAX_PENDING_WRAP_UP_QUEUE - 1]?.id,
+      ).toBe(`sess-cap-${MAX_PENDING_WRAP_UP_QUEUE}`);
+
+      // 4. Empty queue omits BOTH pendingWrapUpQueue and pendingWrapUpSession
+      const emptied = await setRuntimeState({
+        mode: 'idle',
+        pendingWrapUpQueue: [],
+      });
+      expect(emptied).toEqual({ mode: 'idle' });
+      expect('pendingWrapUpSession' in emptied).toBe(false);
+      expect('pendingWrapUpQueue' in emptied).toBe(false);
     });
   });
 

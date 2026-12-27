@@ -2,6 +2,7 @@ import {
   DEFAULT_HIGH_RISK_DOMAINS,
   DEFAULT_RUNTIME_STATE,
   DEFAULT_USER_SETTINGS,
+  MAX_PENDING_WRAP_UP_QUEUE,
   MAX_SESSION_LOGS,
   STORAGE_KEYS,
 } from '../constants/defaults';
@@ -372,10 +373,47 @@ export function normalizeRuntimeState(raw: unknown): RuntimeState {
     state.pendingStartupPrompt = true;
   }
 
-  if (isPlainObject(raw.pendingWrapUpSession)) {
-    const pendingWrapUpSession = cloneSessionState(raw.pendingWrapUpSession);
-    if (pendingWrapUpSession) {
-      state.pendingWrapUpSession = pendingWrapUpSession;
+  let pendingQueue: SessionState[] = [];
+  if (Array.isArray(raw.pendingWrapUpQueue)) {
+    const seenIds = new Set<string>();
+    for (const item of raw.pendingWrapUpQueue) {
+      if (!isPlainObject(item)) {
+        continue;
+      }
+      const cloned = cloneSessionState(item);
+      if (!cloned || seenIds.has(cloned.id)) {
+        continue;
+      }
+      seenIds.add(cloned.id);
+      pendingQueue.push(cloned);
+      if (pendingQueue.length >= MAX_PENDING_WRAP_UP_QUEUE) {
+        break;
+      }
+    }
+    if (
+      raw.pendingWrapUpQueue.length > 0 &&
+      pendingQueue.length === 0 &&
+      isPlainObject(raw.pendingWrapUpSession)
+    ) {
+      const fallbackSingle = cloneSessionState(raw.pendingWrapUpSession);
+      if (fallbackSingle) {
+        pendingQueue = [fallbackSingle];
+      }
+    }
+  } else if (isPlainObject(raw.pendingWrapUpSession)) {
+    const single = cloneSessionState(raw.pendingWrapUpSession);
+    if (single) {
+      pendingQueue = [single];
+    }
+  }
+
+  if (pendingQueue.length > 0) {
+    const headClone = cloneSessionState(
+      pendingQueue[0] as unknown as Record<string, unknown>,
+    );
+    if (headClone) {
+      state.pendingWrapUpSession = headClone;
+      state.pendingWrapUpQueue = pendingQueue;
     }
   }
 

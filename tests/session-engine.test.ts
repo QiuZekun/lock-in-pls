@@ -9,18 +9,21 @@ import {
   dismissStartupPrompt,
   dispatchExpiredFocusWrapUp,
   endLeisure,
+  enqueuePendingWrapUp,
   evaluatePageCheck,
   getStateSnapshot,
   handleBrowserStartup,
   handleSessionAlarm,
   MAX_STARTUP_PAGE_RETRY_ATTEMPTS,
   reconcileExpiredState,
+  removePendingWrapUpById,
   retryPendingStartupPageIfNeeded,
   STARTUP_PAGE_RETRY_SESSION_KEY,
   startFocus,
   startLeisure,
   switchIntent,
   testApiConnection,
+  whitelistCurrentPage,
 } from '../src/core/session-engine';
 import {
   getRuntimeState,
@@ -1933,7 +1936,272 @@ describe('Phase 1 session-engine & BYOK connection probe', () => {
       expect(completedA.log?.id).toBe(sessionA.id);
       expect(completedA.runtimeState.mode).toBe('leisure');
       expect(completedA.runtimeState.pendingWrapUpSession).toBeUndefined();
+      expect(completedA.runtimeState.pendingWrapUpQueue).toBeUndefined();
       expect((await getRuntimeState()).pendingWrapUpSession).toBeUndefined();
+      expect((await getRuntimeState()).pendingWrapUpQueue).toBeUndefined();
+    });
+
+    it('[N-01] queues overlapping naturally expired sessions [B, A] without losing Session A or its refs, promotes A after either saving B or skipping B, and persists A refs + history', async () => {
+      const t0 = 1_700_000_000_000;
+      await updateUserSettings({
+        preferences: { enableWrapUp: true, startupPromptMode: 'first_web_page' },
+      });
+      env.setActiveTabs([
+        makeMockTab(77, 'https://developer.mozilla.org/en-US/docs/Web', true),
+      ]);
+      env.tabsApi.sendMessage.mockResolvedValue({
+        delivered: true,
+      } as unknown as undefined);
+
+      // Helper to produce an overlapping 2-session pending queue [B, A] where A carries 1 reference link
+      const buildOverlappingExpiredPair = async (
+        baseTime: number,
+        suffix: string,
+      ) => {
+        // 1. Start Session A, record 1 on-track reference link, and let Session A expire naturally
+        await startFocus(`会话 A（${suffix}）：查 LTspice 收敛报错`, 20, baseTime);
+        await whitelistCurrentPage(
+          77,
+          {
+            url: `https://example.com/ltspice-ref-a-${suffix}?utm_source=test`,
+            title: `LTspice 接地参考点教程 (${suffix})`,
+          },
+          baseTime + 2 * 60_000,
+        );
+
+        const expiredA = await handleSessionAlarm(
+          ALARM_NAMES.FOCUS_END,
+          baseTime + 20 * 60_000,
+        );
+        expect(expiredA.expired).toBe(true);
+        const sessionA = expiredA.expiredFocusSession!;
+        expect(sessionA.onTrackRefs).toEqual([
+          {
+            title: `LTspice 接地参考点教程 (${suffix})`,
+            url: `https://example.com/ltspice-ref-a-${suffix}`,
+            visitedAt: baseTime + 2 * 60_000,
+          },
+        ]);
+        expect(expiredA.runtimeState.pendingWrapUpQueue?.map((s) => s.id)).toEqual([
+          sessionA.id,
+        ]);
+        expect(expiredA.runtimeState.pendingWrapUpSession?.id).toBe(sessionA.id);
+        expect(expiredA.wrapUpCommand?.tabId).toBe(77);
+
+        // 2. Without saving or skipping Session A, start Session B and let Session B also expire naturally
+        const startedB = await startFocus(
+          `会话 B（${suffix}）：查运放相位裕度`,
+          15,
+          baseTime + 25 * 60_000,
+        );
+        expect(startedB.pendingWrapUpQueue?.map((s) => s.id)).toEqual([
+          sessionA.id,
+        ]);
+        await whitelistCurrentPage(
+          77,
+          {
+            url: `https://example.com/opamp-ref-b-${suffix}`,
+            title: `运放稳定性笔记 (${suffix})`,
+          },
+          baseTime + 28 * 60_000,
+        );
+
+        const expiredB = await handleSessionAlarm(
+          ALARM_NAMES.FOCUS_END,
+          baseTime + 40 * 60_000,
+        );
+        expect(expiredB.expired).toBe(true);
+        const sessionB = expiredB.expiredFocusSession!;
+
+        // 3. Assert BOTH Session B and Session A remain persisted in pendingWrapUpQueue ([B, A]), A is NOT overwritten!
+        const persisted = await getRuntimeState();
+        expect(persisted.pendingWrapUpQueue?.map((s) => s.id)).toEqual([
+          sessionB.id,
+          sessionA.id,
+        ]);
+        expect(persisted.pendingWrapUpSession?.id).toBe(sessionB.id);
+        expect(persisted.pendingWrapUpQueue?.[1]?.onTrackRefs).toEqual([
+          {
+            title: `LTspice 接地参考点教程 (${suffix})`,
+            url: `https://example.com/ltspice-ref-a-${suffix}`,
+            visitedAt: baseTime + 2 * 60_000,
+          },
+        ]);
+        // B's UI_OPEN_WRAP_UP was delivered to Tab 77 (replacing A's earlier modal on Tab 77)
+        expect(expiredB.wrapUpCommand?.command.payload.session.id).toBe(
+          sessionB.id,
+        );
+
+        return { sessionA, sessionB };
+      };
+
+      // ======================== Branch 1: Save B -> promotes A -> Save A ========================
+      await setSessionLogs([]);
+      const branch1 = await buildOverlappingExpiredPair(t0, 'save-branch');
+
+      // Also verify multi-item queue [B, A] survives startFocus -> switchIntent -> cancelFocus -> startLeisure -> endLeisure -> cold startup + dismissStartupPrompt intact
+      await startFocus('临时专注 C', 10, t0 + 41 * 60_000);
+      await switchIntent('临时专注 C2', t0 + 42 * 60_000);
+      await cancelFocus(t0 + 43 * 60_000);
+      await startLeisure(10, t0 + 44 * 60_000);
+      await endLeisure(t0 + 45 * 60_000);
+      await handleBrowserStartup(t0 + 46 * 60_000);
+      const afterTransitions = await dismissStartupPrompt(t0 + 46 * 60_000 + 500);
+      expect(afterTransitions.pendingWrapUpQueue?.map((s) => s.id)).toEqual([
+        branch1.sessionB.id,
+        branch1.sessionA.id,
+      ]);
+      expect(afterTransitions.pendingWrapUpSession?.id).toBe(
+        branch1.sessionB.id,
+      );
+
+      // Save B first -> queue removes ONLY B and promotes A to pendingWrapUpSession
+      const savedB = await completeFocus(
+        {
+          takeaway: '相位裕度不足 45 度需加补偿电容',
+          sessionSnapshot: branch1.sessionB,
+        },
+        t0 + 47 * 60_000,
+      );
+      expect(savedB.log?.id).toBe(branch1.sessionB.id);
+      expect(savedB.runtimeState.pendingWrapUpQueue?.map((s) => s.id)).toEqual([
+        branch1.sessionA.id,
+      ]);
+      expect(savedB.runtimeState.pendingWrapUpSession?.id).toBe(
+        branch1.sessionA.id,
+      );
+      expect(savedB.runtimeState.pendingWrapUpSession?.onTrackRefs).toEqual([
+        {
+          title: 'LTspice 接地参考点教程 (save-branch)',
+          url: 'https://example.com/ltspice-ref-a-save-branch',
+          visitedAt: t0 + 2 * 60_000,
+        },
+      ]);
+
+      // Promoted A can also be re-delivered to Tab 77 (even though Tab 77 originally received A before B replaced it!)
+      const redeliveredA = await dispatchExpiredFocusWrapUp(
+        savedB.runtimeState.pendingWrapUpSession!,
+        77,
+      );
+      expect(redeliveredA?.tabId).toBe(77);
+      expect(redeliveredA?.command.payload.session.id).toBe(
+        branch1.sessionA.id,
+      );
+
+      // Now save A -> A's takeaway AND reference link are persisted into SessionLogs, and queue becomes empty
+      const savedA1 = await completeFocus(
+        {
+          takeaway: '补 GND 参考点后收敛恢复正常',
+          sessionSnapshot: savedB.runtimeState.pendingWrapUpSession,
+        },
+        t0 + 48 * 60_000,
+      );
+      expect(savedA1.log?.id).toBe(branch1.sessionA.id);
+      expect(savedA1.log?.refs).toEqual([
+        {
+          title: 'LTspice 接地参考点教程 (save-branch)',
+          url: 'https://example.com/ltspice-ref-a-save-branch',
+        },
+      ]);
+      expect(savedA1.runtimeState.pendingWrapUpSession).toBeUndefined();
+      expect(savedA1.runtimeState.pendingWrapUpQueue).toBeUndefined();
+
+      const logsAfterBranch1 = await getSessionLogs();
+      expect(logsAfterBranch1.map((l) => l.id)).toEqual([
+        branch1.sessionA.id,
+        branch1.sessionB.id,
+      ]);
+      expect(logsAfterBranch1[0]?.refs).toEqual([
+        {
+          title: 'LTspice 接地参考点教程 (save-branch)',
+          url: 'https://example.com/ltspice-ref-a-save-branch',
+        },
+      ]);
+
+      // ======================== Branch 2: Skip B -> promotes A -> Save A ========================
+      await setSessionLogs([]);
+      const t1 = t0 + 100 * 60_000;
+      const branch2 = await buildOverlappingExpiredPair(t1, 'skip-branch');
+
+      (
+        globalThis as typeof globalThis & {
+          defineBackground?: (fn: () => void) => () => void;
+        }
+      ).defineBackground ??= (fn) => fn;
+      const { dispatchBackgroundRequest } = await import(
+        '../entrypoints/background'
+      );
+      env.tabsApi.sendMessage.mockClear();
+
+      // Skip B via background COMPLETE_FOCUS handler -> B is NOT saved to logs, A is promoted AND dispatched to Tab 77
+      const skippedBRes = (await dispatchBackgroundRequest(
+        {
+          type: 'COMPLETE_FOCUS',
+          payload: {
+            skipWrapUp: true,
+            sessionSnapshot: branch2.sessionB,
+          },
+        },
+        { tab: { id: 77 } as chrome.tabs.Tab } as chrome.runtime.MessageSender,
+      )) as Awaited<ReturnType<typeof completeFocus>>;
+
+      expect(skippedBRes.log).toBeUndefined();
+      expect(
+        skippedBRes.runtimeState.pendingWrapUpQueue?.map((s) => s.id),
+      ).toEqual([branch2.sessionA.id]);
+      expect(skippedBRes.runtimeState.pendingWrapUpSession?.id).toBe(
+        branch2.sessionA.id,
+      );
+
+      // Flush background post-broadcast delivery task
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(env.tabsApi.sendMessage).toHaveBeenCalledWith(77, {
+        type: 'UI_OPEN_WRAP_UP',
+        payload: { session: skippedBRes.runtimeState.pendingWrapUpSession },
+      });
+      expect(await getSessionLogs()).toHaveLength(0);
+
+      // Save promoted Session A -> A's reference link and takeaway land cleanly in SessionLogs
+      const savedA2 = await completeFocus(
+        {
+          takeaway: '跳过会话 B 后完整保存会话 A 笔记',
+          sessionSnapshot: skippedBRes.runtimeState.pendingWrapUpSession,
+        },
+        t1 + 45 * 60_000,
+      );
+      expect(savedA2.log?.id).toBe(branch2.sessionA.id);
+      expect(savedA2.runtimeState.pendingWrapUpSession).toBeUndefined();
+      expect(savedA2.runtimeState.pendingWrapUpQueue).toBeUndefined();
+
+      const logsAfterBranch2 = await getSessionLogs();
+      expect(logsAfterBranch2).toHaveLength(1);
+      expect(logsAfterBranch2[0]?.id).toBe(branch2.sessionA.id);
+      expect(logsAfterBranch2[0]?.takeaway).toBe(
+        '跳过会话 B 后完整保存会话 A 笔记',
+      );
+      expect(logsAfterBranch2[0]?.refs).toEqual([
+        {
+          title: 'LTspice 接地参考点教程 (skip-branch)',
+          url: 'https://example.com/ltspice-ref-a-skip-branch',
+        },
+      ]);
+
+      // Pure helper deduplication & legacy single-field promotion check
+      const dedupedHelperQueue = enqueuePendingWrapUp(
+        undefined,
+        branch2.sessionA,
+        branch2.sessionA,
+      );
+      expect(dedupedHelperQueue.map((s) => s.id)).toEqual([
+        branch2.sessionA.id,
+      ]);
+      expect(
+        removePendingWrapUpById(
+          [branch2.sessionB, branch2.sessionA],
+          branch2.sessionB,
+          branch2.sessionB.id,
+        ).map((s) => s.id),
+      ).toEqual([branch2.sessionA.id]);
     });
 
     it('[N-03] deduplicates navigating startup-prompt tab via pendingUrl when url is about:blank (ignoring preview=1) and never calls tabs.create when tabs.query fails', async () => {

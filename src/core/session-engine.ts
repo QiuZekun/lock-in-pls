@@ -1,4 +1,8 @@
-import { DEFAULT_PREFERENCES, MAX_RECENT_INTENTS } from '../constants/defaults';
+import {
+  DEFAULT_PREFERENCES,
+  MAX_PENDING_WRAP_UP_QUEUE,
+  MAX_RECENT_INTENTS,
+} from '../constants/defaults';
 import type {
   CheckPageRequestPayload,
   CheckPageResponsePayload,
@@ -250,23 +254,117 @@ export interface ReconcileExpiredResult {
   expiredFocusSession?: SessionState;
 }
 
+/**
+ * 将新自然到期的会话加入待收尾持久化队列队首（按 session.id 去重，保留既有旧待收尾会话，上限 20 条）
+ */
+export function enqueuePendingWrapUp(
+  existingQueue: readonly SessionState[] | undefined,
+  existingSingle: SessionState | undefined,
+  incomingSession: SessionState,
+  maxSize: number = MAX_PENDING_WRAP_UP_QUEUE,
+): SessionState[] {
+  const cap = Math.max(1, Math.floor(maxSize));
+  const merged: SessionState[] = [];
+  const seenIds = new Set<string>();
+
+  const candidates = [
+    incomingSession,
+    ...(existingQueue ?? []),
+    ...(existingSingle ? [existingSingle] : []),
+  ];
+
+  for (const item of candidates) {
+    if (!item || typeof item.id !== 'string' || seenIds.has(item.id)) {
+      continue;
+    }
+    seenIds.add(item.id);
+    merged.push(item);
+    if (merged.length >= cap) {
+      break;
+    }
+  }
+
+  return merged;
+}
+
+/**
+ * 按 session.id 从待收尾持久化队列中精准移除指定会话，保留其余尚未处理的待收尾会话顺序
+ */
+export function removePendingWrapUpById(
+  existingQueue: readonly SessionState[] | undefined,
+  existingSingle: SessionState | undefined,
+  sessionId: string,
+): SessionState[] {
+  const merged: SessionState[] = [];
+  const seenIds = new Set<string>();
+
+  const candidates = [
+    ...(existingQueue ?? []),
+    ...(existingSingle ? [existingSingle] : []),
+  ];
+
+  for (const item of candidates) {
+    if (
+      !item ||
+      typeof item.id !== 'string' ||
+      item.id === sessionId ||
+      seenIds.has(item.id)
+    ) {
+      continue;
+    }
+    seenIds.add(item.id);
+    merged.push(item);
+    if (merged.length >= MAX_PENDING_WRAP_UP_QUEUE) {
+      break;
+    }
+  }
+
+  return merged;
+}
+
+function buildPendingWrapUpFields(
+  queue: readonly SessionState[],
+): Pick<RuntimeState, 'pendingWrapUpSession' | 'pendingWrapUpQueue'> {
+  if (queue.length === 0) {
+    return {};
+  }
+  return {
+    pendingWrapUpSession: queue[0],
+    pendingWrapUpQueue: [...queue],
+  };
+}
+
+function getEffectivePendingWrapUpQueue(
+  state: Pick<RuntimeState, 'pendingWrapUpQueue' | 'pendingWrapUpSession'>,
+): SessionState[] {
+  return removePendingWrapUpById(
+    state.pendingWrapUpQueue,
+    state.pendingWrapUpSession,
+    '',
+  );
+}
+
 function withPreservedPendingWrapUp(
   prev: RuntimeState,
   next: RuntimeState,
 ): RuntimeState {
-  if (!prev.pendingWrapUpSession || 'pendingWrapUpSession' in next) {
+  if ('pendingWrapUpQueue' in next || 'pendingWrapUpSession' in next) {
+    return next;
+  }
+  const preservedQueue = getEffectivePendingWrapUpQueue(prev);
+  if (preservedQueue.length === 0) {
     return next;
   }
   return {
     ...next,
-    pendingWrapUpSession: prev.pendingWrapUpSession,
+    ...buildPendingWrapUpFields(preservedQueue),
   };
 }
 
 /**
  * MV3 Service Worker 休眠恢复与倒计时归零归位：
  * 原子检查专注倒计时 endAt 或休闲倒计时 leisureEndAt 是否已到期；
- * 到期则保留刚结束的 SessionState 快照并归位 idle
+ * 到期则将刚结束的 SessionState 快照加入持久化待收尾队列（绝不覆盖既有未收尾会话）并归位 idle
  */
 export async function reconcileExpiredState(
   now: number = Date.now(),
@@ -293,9 +391,14 @@ export async function reconcileExpiredState(
       if (focusExpired && prev.session) {
         expiredFocusSession = prev.session;
         if (enableWrapUp) {
+          const nextQueue = enqueuePendingWrapUp(
+            prev.pendingWrapUpQueue,
+            prev.pendingWrapUpSession,
+            prev.session,
+          );
           return {
             mode: 'idle',
-            pendingWrapUpSession: prev.session,
+            ...buildPendingWrapUpFields(nextQueue),
           };
         }
       }
@@ -478,9 +581,10 @@ export async function completeFocus(
     (!payload?.sessionSnapshot ||
       current.session.id === payload.sessionSnapshot.id);
 
+  const currentPendingQueue = getEffectivePendingWrapUpQueue(current);
   const targetSession: SessionState | undefined = activeMatchesSnapshot
     ? current.session
-    : (payload?.sessionSnapshot ?? current.pendingWrapUpSession);
+    : (payload?.sessionSnapshot ?? currentPendingQueue[0]);
 
   let log: SessionLog | undefined;
 
@@ -521,11 +625,13 @@ export async function completeFocus(
   }
 
   const runtimeState = await updateRuntimeState((prev) => {
-    const nextPendingWrapUp =
-      prev.pendingWrapUpSession &&
-      (!targetSession || prev.pendingWrapUpSession.id !== targetSession.id)
-        ? prev.pendingWrapUpSession
-        : undefined;
+    const remainingQueue = targetSession
+      ? removePendingWrapUpById(
+          prev.pendingWrapUpQueue,
+          prev.pendingWrapUpSession,
+          targetSession.id,
+        )
+      : getEffectivePendingWrapUpQueue(prev);
 
     const isCompletingActiveFocus =
       prev.mode === 'focusing' &&
@@ -535,11 +641,15 @@ export async function completeFocus(
       (!targetSession || prev.session.id === targetSession.id);
 
     if (!isCompletingActiveFocus && prev.mode !== 'idle') {
-      if (prev.pendingWrapUpSession && !nextPendingWrapUp) {
-        const { pendingWrapUpSession: _drop, ...rest } = prev;
-        return rest;
-      }
-      return prev;
+      const {
+        pendingWrapUpSession: _dropSingle,
+        pendingWrapUpQueue: _dropQueue,
+        ...rest
+      } = prev;
+      return {
+        ...rest,
+        ...buildPendingWrapUpFields(remainingQueue),
+      };
     }
 
     return {
@@ -547,9 +657,7 @@ export async function completeFocus(
       ...(prev.mode === 'idle' && prev.pendingStartupPrompt
         ? { pendingStartupPrompt: true }
         : {}),
-      ...(nextPendingWrapUp
-        ? { pendingWrapUpSession: nextPendingWrapUp }
-        : {}),
+      ...buildPendingWrapUpFields(remainingQueue),
     };
   });
   await syncExtensionBadge(runtimeState, now);
@@ -1459,7 +1567,8 @@ export async function dispatchExpiredFocusWrapUp(
     return undefined;
   }
 
-  deliveredTabs.add(targetTab.id);
+  clearDeliveredWrapUpTab(targetTab.id);
+  getDeliveredWrapUpTabsForSession(expiredSession.id).add(targetTab.id);
 
   return {
     tabId: targetTab.id,

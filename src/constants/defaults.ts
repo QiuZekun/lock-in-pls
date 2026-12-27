@@ -19,6 +19,9 @@ export const MAX_RECENT_INTENTS = 5;
 /** 本地收尾记录最大保留条数（PRD 3.4） */
 export const MAX_SESSION_LOGS = 100;
 
+/** 待收尾会话持久化队列最大保留条数（按 session.id 去重，防极端无限堆积） */
+export const MAX_PENDING_WRAP_UP_QUEUE = 20;
+
 /**
  * 内置默认高危站点及信息流路径规则（PRD 3.1 & 3.2）
  * 覆盖：B 站 / YouTube / X / Twitter / 小红书 / 淘宝 / 京东 / 知乎 / 微博 / 抖音

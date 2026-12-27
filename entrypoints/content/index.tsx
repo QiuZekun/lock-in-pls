@@ -1310,18 +1310,38 @@ export default defineContentScript({
           sessionSnapshot,
         },
       });
-      wrapUpSession = null;
       if (res.ok) {
-        applyIncomingRuntimeState(res.data.runtimeState);
+        const nextState = res.data.runtimeState;
+        const nextPending =
+          nextState.mode === 'idle' &&
+          settings.preferences.enableWrapUp &&
+          nextState.pendingWrapUpSession &&
+          nextState.pendingWrapUpSession.id !== sessionSnapshot.id
+            ? nextState.pendingWrapUpSession
+            : null;
+        wrapUpSession = nextPending;
+        applyIncomingRuntimeState(nextState);
       } else {
+        wrapUpSession = null;
         scheduleUiSync();
       }
     };
 
     const handleCloseWrapUp = () => {
+      const closedId = wrapUpSession?.id;
       localSavedWrapUpId = null;
-      wrapUpSession = null;
+      const nextPending =
+        runtimeState.mode === 'idle' &&
+        settings.preferences.enableWrapUp &&
+        runtimeState.pendingWrapUpSession &&
+        runtimeState.pendingWrapUpSession.id !== closedId
+          ? runtimeState.pendingWrapUpSession
+          : null;
+      wrapUpSession = nextPending;
       scheduleUiSync();
+      if (nextPending !== null) {
+        void sendBackgroundMessage({ type: 'GET_STATE' });
+      }
     };
 
     const handleCancelFocus = async () => {
@@ -1784,8 +1804,14 @@ export default defineContentScript({
         const stillActiveFocus =
           nextState.mode === 'focusing' &&
           nextState.session?.id === currentWrapId;
-        const stillPendingWrapUp =
-          nextState.pendingWrapUpSession?.id === currentWrapId;
+        const pendingQueue = nextState.pendingWrapUpQueue?.length
+          ? nextState.pendingWrapUpQueue
+          : nextState.pendingWrapUpSession
+            ? [nextState.pendingWrapUpSession]
+            : [];
+        const stillPendingWrapUp = pendingQueue.some(
+          (item) => item.id === currentWrapId,
+        );
         const savedLocallyForExport = localSavedWrapUpId === currentWrapId;
 
         if (!stillActiveFocus && !stillPendingWrapUp && !savedLocallyForExport) {
@@ -2135,6 +2161,15 @@ export default defineContentScript({
             ctx.isInvalid ||
             isCurrentPagePrivacy ||
             isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+          ) {
+            sendResponse({ delivered: false });
+            return false;
+          }
+          // 若当前标签页刚保存完上一条收尾笔记、正在展示 Stage B Markdown 导出界面，暂不打断导出界面，待用户点击「完成关闭」后自动承接队首下一条
+          if (
+            wrapUpSession !== null &&
+            localSavedWrapUpId === wrapUpSession.id &&
+            wrapUpSession.id !== message.payload.session.id
           ) {
             sendResponse({ delivered: false });
             return false;
