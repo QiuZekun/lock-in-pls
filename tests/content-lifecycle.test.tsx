@@ -138,6 +138,11 @@ function setupContentTestHarness(options?: {
   checkPageHandler?: (
     payload: Extract<BackgroundRequestMessage, { type: 'CHECK_PAGE' }>['payload'],
   ) => Promise<CheckPageResponsePayload>;
+  checkIdleHighRiskHandler?: (url: string) => Promise<{
+    shouldPromptIntent: boolean;
+    matchedDomain?: string;
+    shouldPromptStartup?: boolean;
+  }>;
   shadowUiCreateGate?: () => Promise<void>;
 }) {
   window.location.href = options?.url ?? 'https://blog.example.com/wxt-guide';
@@ -249,11 +254,61 @@ function setupContentTestHarness(options?: {
     }
 
     if (msg.type === 'CHECK_IDLE_HIGH_RISK') {
+      if (options?.checkIdleHighRiskHandler) {
+        const result = await options.checkIdleHighRiskHandler(msg.payload.url);
+        return { ok: true, data: result };
+      }
       return {
         ok: true,
         data: {
           shouldPromptIntent: false,
           shouldPromptStartup: false,
+        },
+      };
+    }
+
+    if (msg.type === 'END_LEISURE') {
+      currentRuntimeState = { mode: 'idle' };
+      return {
+        ok: true,
+        data: {
+          runtimeState: structuredClone(currentRuntimeState),
+        },
+      };
+    }
+
+    if (msg.type === 'START_FOCUS') {
+      currentRuntimeState = {
+        mode: 'focusing',
+        session: createSessionFixture({ intent: msg.payload.intent }),
+      };
+      return {
+        ok: true,
+        data: {
+          runtimeState: structuredClone(currentRuntimeState),
+        },
+      };
+    }
+
+    if (msg.type === 'UPDATE_USER_SETTINGS') {
+      currentSettings = {
+        ...currentSettings,
+        ...(msg.payload.patch.api
+          ? { api: { ...currentSettings.api, ...msg.payload.patch.api } }
+          : {}),
+        ...(msg.payload.patch.preferences
+          ? {
+              preferences: {
+                ...currentSettings.preferences,
+                ...msg.payload.patch.preferences,
+              },
+            }
+          : {}),
+      };
+      return {
+        ok: true,
+        data: {
+          settings: structuredClone(currentSettings),
         },
       };
     }
@@ -343,6 +398,24 @@ function setupContentTestHarness(options?: {
         );
       }
     },
+    emitUserSettings(nextSettings: UserSettings) {
+      const prev = structuredClone(currentSettings);
+      currentSettings = structuredClone(nextSettings);
+      for (const listener of storageListeners) {
+        listener(
+          {
+            [STORAGE_KEYS.USER_SETTINGS]: {
+              oldValue: prev,
+              newValue: structuredClone(nextSettings),
+            },
+          },
+          'local',
+        );
+      }
+    },
+    storageSetSpy: (
+      chrome.storage.local.set as ReturnType<typeof vi.fn>
+    ),
   };
 }
 
@@ -753,10 +826,17 @@ describe('Phase 7.0-B Content Script Detection & Lifecycle Regression (QA-07 / Q
       document.documentElement.querySelector('lock-in-pls-ui'),
     ).toBeNull();
 
-    // Sub-case B: state returns to idle while createShadowRootUi is awaiting (mountGeneration increments & !computeShouldMount())
+    // Sub-case B: state returns to idle in focus_only mode while createShadowRootUi is awaiting (mountGeneration increments & !computeShouldMount())
     let releaseSecondCssLoad: (() => void) | null = null;
     const harnessB = setupContentTestHarness({
       url: 'https://blog.example.com/async-mount-idle',
+      settings: {
+        ...DEFAULT_USER_SETTINGS,
+        preferences: {
+          ...DEFAULT_USER_SETTINGS.preferences,
+          pillVisibilityMode: 'focus_only',
+        },
+      },
       shadowUiCreateGate: () =>
         new Promise<void>((resolve) => {
           releaseSecondCssLoad = resolve;
@@ -787,6 +867,13 @@ describe('Phase 7.0-B Content Script Detection & Lifecycle Regression (QA-07 / Q
     const harness = setupContentTestHarness({
       url: 'https://blog.example.com/reuse-shadow-ui',
       runtimeState: { mode: 'idle' },
+      settings: {
+        ...DEFAULT_USER_SETTINGS,
+        preferences: {
+          ...DEFAULT_USER_SETTINGS.preferences,
+          pillVisibilityMode: 'focus_only',
+        },
+      },
     });
 
     const ctx = await bootContentScript();
@@ -898,5 +985,362 @@ describe('Phase 7.0-B Content Script Detection & Lifecycle Regression (QA-07 / Q
 
     // Fired immediately without advancing timers by 700ms!
     expect(harness.checkPageRequests).toHaveLength(2);
+  });
+
+  it('[Phase 8] mounts three-state StatusPill in always_on mode across idle/focusing/leisure and dynamically unmounts idle/leisure when switched to focus_only', async () => {
+    document.title = 'CS101 Week 5 Lecture Slides | Moodle';
+    const harness = setupContentTestHarness({
+      url: 'https://moodle.university.edu/course/view.php?id=101',
+      runtimeState: { mode: 'idle' },
+    });
+
+    await bootContentScript();
+
+    // 1. Default pillVisibilityMode === 'always_on': StatusPill is mounted in idle mode
+    expect(harness.createShadowRootUiMock).toHaveBeenCalledTimes(1);
+    const shadowRoot = harness.createdShadowUis[0]!.shadow;
+    expect(shadowRoot.textContent).toContain('未锁定意图');
+
+    // 2. Transition to leisure mode -> renders leisure StatusPill
+    await act(async () => {
+      harness.emitRuntimeState({
+        mode: 'leisure',
+        leisureEndAt: Date.now() + 900_000,
+      });
+    });
+    await flushAsyncWork();
+    expect(shadowRoot.textContent).toContain('休闲中 ·');
+
+    // 3. Switch preference to 'focus_only' -> unmounts Shadow DOM in leisure & idle modes
+    const focusOnlySettings: UserSettings = {
+      ...DEFAULT_USER_SETTINGS,
+      preferences: {
+        ...DEFAULT_USER_SETTINGS.preferences,
+        pillVisibilityMode: 'focus_only',
+      },
+    };
+    await act(async () => {
+      harness.emitUserSettings(focusOnlySettings);
+    });
+    await flushAsyncWork();
+    expect(
+      document.documentElement.querySelector('lock-in-pls-ui'),
+    ).toBeNull();
+
+    // 4. Transition to focusing mode under 'focus_only' -> mounts StatusPill
+    await act(async () => {
+      harness.emitRuntimeState({
+        mode: 'focusing',
+        session: createSessionFixture({ intent: '看 Moodle 第 5 周课件' }),
+      });
+    });
+    await flushAsyncWork();
+    expect(
+      document.documentElement.querySelector('lock-in-pls-ui'),
+    ).not.toBeNull();
+    expect(shadowRoot.textContent).toContain('看 Moodle 第 5 周课件');
+
+    // 5. Return to idle under 'focus_only' -> unmounts again; switching back to 'always_on' immediately restores idle pill
+    await act(async () => {
+      harness.emitRuntimeState({ mode: 'idle' });
+    });
+    await flushAsyncWork();
+    expect(
+      document.documentElement.querySelector('lock-in-pls-ui'),
+    ).toBeNull();
+
+    await act(async () => {
+      harness.emitUserSettings(DEFAULT_USER_SETTINGS);
+    });
+    await flushAsyncWork();
+    expect(
+      document.documentElement.querySelector('lock-in-pls-ui'),
+    ).not.toBeNull();
+    expect(shadowRoot.textContent).toContain('未锁定意图');
+    expect(harness.createShadowRootUiMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('[Phase 8] strictly enforces Layer 1 privacy zero-mount even when pillVisibilityMode is always_on (initial load, custom rule, and SPA navigation to /login)', async () => {
+    document.body.innerHTML = '<main><p>私密网银账单与邮箱内容</p></main>';
+
+    // 1. Builtin privacy URLs in idle, leisure, and focusing with always_on -> ZERO Shadow DOM mount & ZERO page checks
+    for (const privacyUrl of [
+      'http://localhost:3000/dashboard',
+      'https://mail.google.com/mail/u/0/#inbox',
+      'https://www.alipay.com/account',
+      'https://github.com/login',
+    ]) {
+      const harness = setupContentTestHarness({
+        url: privacyUrl,
+        runtimeState: { mode: 'idle' },
+      });
+      await bootContentScript();
+
+      expect(harness.createShadowRootUiMock).not.toHaveBeenCalled();
+      expect(
+        document.documentElement.querySelector('lock-in-pls-ui'),
+      ).toBeNull();
+      expect(
+        harness.allMessages.some(
+          (m) =>
+            m.type === 'CHECK_PAGE' || m.type === 'CHECK_IDLE_HIGH_RISK',
+        ),
+      ).toBe(false);
+
+      // Even if runtimeState transitions focusing -> leisure -> idle on this privacy page, STILL zero mount!
+      await act(async () => {
+        harness.emitRuntimeState({
+          mode: 'focusing',
+          session: createSessionFixture(),
+        });
+        harness.emitRuntimeState({
+          mode: 'leisure',
+          leisureEndAt: Date.now() + 600_000,
+        });
+        harness.emitRuntimeState({ mode: 'idle' });
+      });
+      await flushAsyncWork();
+      expect(harness.createShadowRootUiMock).not.toHaveBeenCalled();
+    }
+
+    // 2. Normal page in idle (always_on) mounts StatusPill, then SPA navigates to /checkout -> immediately unmounts!
+    const spaHarness = setupContentTestHarness({
+      url: 'https://shop.example.com/products/oscilloscope',
+      runtimeState: { mode: 'idle' },
+    });
+    await bootContentScript();
+    expect(
+      document.documentElement.querySelector('lock-in-pls-ui'),
+    ).not.toBeNull();
+
+    await act(async () => {
+      window.location.href = 'https://shop.example.com/checkout';
+      window.dispatchEvent(new Event('popstate'));
+    });
+    await flushAsyncWork();
+    expect(
+      document.documentElement.querySelector('lock-in-pls-ui'),
+    ).toBeNull();
+  });
+
+  it('[Phase 8] automatically hides StatusPill & unmounts Shadow DOM on fullscreenchange / webkitfullscreenchange, restores on exit reusing single shadowUi, and cleans up on invalidation', async () => {
+    const harness = setupContentTestHarness({
+      url: 'https://www.youtube.com/watch?v=cs101lecture',
+      runtimeState: { mode: 'idle' },
+    });
+
+    const ctx = await bootContentScript();
+    expect(
+      document.documentElement.querySelector('lock-in-pls-ui'),
+    ).not.toBeNull();
+    const baselineAbortCount = ctx.getAbortListenerCount();
+
+    const videoEl = document.createElement('video');
+    document.body.appendChild(videoEl);
+
+    // 1. Enter standard fullscreen -> StatusPill hides and Shadow DOM detaches
+    await act(async () => {
+      Object.defineProperty(document, 'fullscreenElement', {
+        value: videoEl,
+        configurable: true,
+      });
+      document.dispatchEvent(new Event('fullscreenchange'));
+    });
+    await flushAsyncWork();
+    expect(
+      document.documentElement.querySelector('lock-in-pls-ui'),
+    ).toBeNull();
+
+    // 2. Exit standard fullscreen -> StatusPill immediately restores
+    await act(async () => {
+      Object.defineProperty(document, 'fullscreenElement', {
+        value: null,
+        configurable: true,
+      });
+      document.dispatchEvent(new Event('fullscreenchange'));
+    });
+    await flushAsyncWork();
+    expect(
+      document.documentElement.querySelector('lock-in-pls-ui'),
+    ).not.toBeNull();
+
+    // 3. Enter & exit webkitFullscreenElement via webkitfullscreenchange
+    await act(async () => {
+      Object.defineProperty(document, 'webkitFullscreenElement', {
+        value: videoEl,
+        configurable: true,
+      });
+      document.dispatchEvent(new Event('webkitfullscreenchange'));
+    });
+    await flushAsyncWork();
+    expect(
+      document.documentElement.querySelector('lock-in-pls-ui'),
+    ).toBeNull();
+
+    await act(async () => {
+      Object.defineProperty(document, 'webkitFullscreenElement', {
+        value: null,
+        configurable: true,
+      });
+      document.dispatchEvent(new Event('webkitfullscreenchange'));
+    });
+    await flushAsyncWork();
+    expect(
+      document.documentElement.querySelector('lock-in-pls-ui'),
+    ).not.toBeNull();
+
+    // Reused the exact same shadowUi instance with zero AbortSignal listener growth
+    expect(harness.createShadowRootUiMock).toHaveBeenCalledTimes(1);
+    expect(ctx.getAbortListenerCount()).toBe(baselineAbortCount);
+  });
+
+  it('[Phase 8] supports 0.5s focus lock via idle pill -> current-page title chip, leisure "结束休闲并开启专注", background-locked pillCollapsed persistence, and protects high_risk_idle gate', async () => {
+    document.title = 'CS101 Week 5 Slides | Moodle';
+    const harness = setupContentTestHarness({
+      url: 'https://moodle.university.edu/mod/resource/view.php?id=55',
+      runtimeState: { mode: 'idle' },
+    });
+
+    await bootContentScript();
+    const shadowRoot = harness.createdShadowUis[0]!.shadow;
+
+    // 1. Collapse pill -> persists via UPDATE_USER_SETTINGS background message (NEVER direct chrome.storage.local.set)
+    const collapseBtn = shadowRoot.querySelector(
+      'button[aria-label="收起状态条为圆点"]',
+    ) as HTMLButtonElement;
+    expect(collapseBtn).not.toBeNull();
+    await act(async () => {
+      collapseBtn.click();
+    });
+    await flushAsyncWork();
+
+    expect(harness.storageSetSpy).not.toHaveBeenCalled();
+    expect(
+      harness.allMessages.some(
+        (m) =>
+          m.type === 'UPDATE_USER_SETTINGS' &&
+          m.payload.patch.preferences?.pillCollapsed === true,
+      ),
+    ).toBe(true);
+
+    // Cross-tab settings sync expands pill back
+    await act(async () => {
+      harness.emitUserSettings({
+        ...DEFAULT_USER_SETTINGS,
+        preferences: {
+          ...DEFAULT_USER_SETTINGS.preferences,
+          pillCollapsed: false,
+        },
+      });
+    });
+    await flushAsyncWork();
+
+    // 2. Click idle "未锁定意图" capsule -> opens IntentCard (source: 'pill') with current-page chip, hiding StatusPill behind modal
+    const idlePillBtn = Array.from(shadowRoot.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('未锁定意图'),
+    )!;
+    await act(async () => {
+      idlePillBtn.click();
+    });
+    await flushAsyncWork();
+
+    expect(shadowRoot.querySelector('[data-pill-mode]')).toBeNull();
+    const pageChip = shadowRoot.querySelector(
+      '[data-testid="current-page-intent-chip"]',
+    ) as HTMLButtonElement;
+    expect(pageChip).not.toBeNull();
+    expect(pageChip.textContent).toBe('当前页：CS101 Week 5 Slides');
+
+    // Click chip + press Enter -> dispatches START_FOCUS with cleaned page title!
+    await act(async () => {
+      pageChip.click();
+    });
+    const intentInput = shadowRoot.querySelector(
+      'input[name="lock-in-pls-intent-query"]',
+    ) as HTMLInputElement;
+    expect(intentInput.value).toBe('CS101 Week 5 Slides');
+
+    await act(async () => {
+      intentInput.dispatchEvent(
+        new window.KeyboardEvent('keydown', {
+          key: 'Enter',
+          isComposing: false,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await flushAsyncWork();
+    expect(
+      harness.allMessages.some(
+        (m) =>
+          m.type === 'START_FOCUS' &&
+          m.payload.intent === 'CS101 Week 5 Slides',
+      ),
+    ).toBe(true);
+
+    // 3. In leisure mode, clicking "结束休闲并开启专注" sends END_LEISURE first, then opens IntentCard (source: 'pill')
+    await act(async () => {
+      harness.emitRuntimeState({
+        mode: 'leisure',
+        leisureEndAt: Date.now() + 600_000,
+      });
+    });
+    await flushAsyncWork();
+
+    const leisureBtn = Array.from(shadowRoot.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('休闲中 ·'),
+    )!;
+    await act(async () => {
+      leisureBtn.click();
+    });
+    const endLeisureToFocusBtn = Array.from(
+      shadowRoot.querySelectorAll('button'),
+    ).find((b) => b.textContent?.trim() === '结束休闲并开启专注')!;
+    await act(async () => {
+      endLeisureToFocusBtn.click();
+    });
+    await flushAsyncWork();
+
+    expect(harness.allMessages.some((m) => m.type === 'END_LEISURE')).toBe(
+      true,
+    );
+    expect(
+      shadowRoot.querySelector('input[name="lock-in-pls-intent-query"]'),
+    ).not.toBeNull();
+
+    // 4. High-risk idle gate protection: when high_risk_idle is active, it CANNOT be dismissed by Escape nor downgraded by UI_OPEN_INTENT_CARD(pill)
+    const gateHarness = setupContentTestHarness({
+      url: 'https://www.bilibili.com/',
+      runtimeState: { mode: 'idle' },
+      checkIdleHighRiskHandler: async () => ({
+        shouldPromptIntent: true,
+        matchedDomain: 'bilibili.com',
+      }),
+    });
+    await bootContentScript();
+    const gateShadow = gateHarness.createdShadowUis[0]!.shadow;
+    expect(gateShadow.textContent).toContain('准备在 bilibili.com 做什么？');
+
+    await act(async () => {
+      gateHarness.sendUiCommand({
+        type: 'UI_OPEN_INTENT_CARD',
+        payload: { source: 'pill' },
+      });
+      window.dispatchEvent(
+        new window.KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await flushAsyncWork();
+
+    // Gate remains strictly enforced and non-dismissible!
+    expect(gateShadow.textContent).toContain('准备在 bilibili.com 做什么？');
+    expect(
+      gateShadow.querySelector('button[aria-label="关闭窗口"]'),
+    ).toBeNull();
   });
 });

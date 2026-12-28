@@ -15,6 +15,7 @@ import {
   getSessionLogs,
   getUserSettings,
   normalizeRuntimeState,
+  normalizeUserSettings,
   onRuntimeStateChanged,
   onSessionLogsChanged,
   onUserSettingsChanged,
@@ -153,6 +154,8 @@ describe('chrome.storage.local typed storage wrapper', () => {
         snoozeSec: 120,
         enableWrapUp: true,
         pillCorner: 'bottom-right',
+        pillVisibilityMode: 'always_on',
+        pillCollapsed: false,
         startupPromptMode: 'first_web_page',
       });
       expect(settings.highRiskDomains.map((r) => r.domain)).toEqual([
@@ -390,6 +393,66 @@ describe('chrome.storage.local typed storage wrapper', () => {
       expect((await getUserSettings()).preferences.startupPromptMode).toBe(
         'first_web_page',
       );
+    });
+
+    it('[Phase 8] backfills pillVisibilityMode & pillCollapsed defaults for legacy storage, validates updates, and falls back on invalid values', async () => {
+      // 1. Legacy v1.0 stored settings missing pillVisibilityMode & pillCollapsed
+      mockStorage.setRaw(STORAGE_KEYS.USER_SETTINGS, {
+        api: { apiKey: 'sk-v1-legacy' },
+        preferences: {
+          gracePeriodSec: 50,
+          pillCorner: 'top-left',
+        },
+      });
+
+      const migrated = await getUserSettings();
+      expect(migrated.preferences.pillVisibilityMode).toBe('always_on');
+      expect(migrated.preferences.pillCollapsed).toBe(false);
+      expect(migrated.preferences.pillCorner).toBe('top-left');
+      expect(migrated.preferences.gracePeriodSec).toBe(50);
+
+      // Pure normalizeUserSettings() handles missing/corrupted payloads identically
+      expect(normalizeUserSettings(undefined).preferences).toEqual(
+        DEFAULT_PREFERENCES,
+      );
+      expect(
+        normalizeUserSettings({
+          preferences: {
+            pillVisibilityMode: 'invalid_mode',
+            pillCollapsed: 'not-a-boolean',
+          },
+        }).preferences,
+      ).toEqual(DEFAULT_PREFERENCES);
+
+      // 2. Persist valid pillVisibilityMode and pillCollapsed transitions and preserve across sibling patches
+      const switched = await updateUserSettings({
+        preferences: {
+          pillVisibilityMode: 'focus_only',
+          pillCollapsed: true,
+        },
+      });
+      expect(switched.preferences.pillVisibilityMode).toBe('focus_only');
+      expect(switched.preferences.pillCollapsed).toBe(true);
+
+      const afterSiblingUpdate = await updateUserSettings({
+        preferences: { softNudgeSec: 25 },
+      });
+      expect(afterSiblingUpdate.preferences.pillVisibilityMode).toBe(
+        'focus_only',
+      );
+      expect(afterSiblingUpdate.preferences.pillCollapsed).toBe(true);
+      expect(afterSiblingUpdate.preferences.softNudgeSec).toBe(25);
+
+      // 3. Invalid raw storage values safely fall back to 'always_on' and false
+      mockStorage.setRaw(STORAGE_KEYS.USER_SETTINGS, {
+        preferences: {
+          pillVisibilityMode: 'hover_only_invalid',
+          pillCollapsed: 1,
+        },
+      });
+      const recovered = await getUserSettings();
+      expect(recovered.preferences.pillVisibilityMode).toBe('always_on');
+      expect(recovered.preferences.pillCollapsed).toBe(false);
     });
   });
 

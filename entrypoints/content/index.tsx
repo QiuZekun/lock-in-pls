@@ -19,11 +19,11 @@ import {
   isYoutubeShortsUrl,
 } from '../../src/core/extractor';
 import { sendBackgroundMessage } from '../../src/core/messaging';
+import { extractPageIntentSuggestion } from '../../src/core/page-title';
 import { isPrivacyUrl } from '../../src/core/privacy';
 import {
   onRuntimeStateChanged,
   onUserSettingsChanged,
-  updateUserSettings,
 } from '../../src/core/storage';
 import {
   classifyPage,
@@ -41,6 +41,7 @@ import type {
 } from '../../src/types/messages';
 import type {
   PillCorner,
+  PillVisibilityMode,
   RuntimeState,
   SessionLog,
   SessionState,
@@ -300,6 +301,13 @@ function gentlyFocusPortalSearchBox(): boolean {
   return false;
 }
 
+function readDocumentIsFullscreen(): boolean {
+  const doc = document as Document & {
+    webkitFullscreenElement?: Element | null;
+  };
+  return Boolean(doc.fullscreenElement ?? doc.webkitFullscreenElement);
+}
+
 export default defineContentScript({
   matches: ['http://*/*', 'https://*/*'],
   cssInjectionMode: 'ui',
@@ -307,7 +315,11 @@ export default defineContentScript({
     let runtimeState: RuntimeState = { ...DEFAULT_RUNTIME_STATE };
     let settings: UserSettings = { ...DEFAULT_USER_SETTINGS };
     let pillOverride: StatusPillPayload | null = null;
-    let isCurrentPagePrivacy = false;
+    let isCurrentPagePrivacy = isPrivacyUrl(
+      window.location.href,
+      settings.customPrivacyRules,
+    );
+    let isFullscreen = readDocumentIsFullscreen();
     let intentCard: IntentCardUiState = {
       open: false,
       source: 'high_risk_idle',
@@ -419,10 +431,22 @@ export default defineContentScript({
       graceCompletedRouteKey = null;
     };
 
+    const shouldKeepUrlPollActive = (): boolean => {
+      if (ctx.isInvalid || isCurrentPagePrivacy) {
+        return false;
+      }
+      if (runtimeState.mode === 'focusing' && Boolean(runtimeState.session)) {
+        return true;
+      }
+      const visibilityMode: PillVisibilityMode =
+        settings.preferences.pillVisibilityMode ?? 'always_on';
+      return visibilityMode === 'always_on';
+    };
+
     const ensureUrlPollRunning = () => {
-      if (urlPollTimer !== null || ctx.isInvalid) return;
+      if (urlPollTimer !== null || !shouldKeepUrlPollActive()) return;
       urlPollTimer = window.setInterval(() => {
-        if (ctx.isInvalid || runtimeState.mode !== 'focusing') {
+        if (!shouldKeepUrlPollActive()) {
           clearUrlPoll();
           return;
         }
@@ -1019,6 +1043,7 @@ export default defineContentScript({
       isCurrentPagePrivacy = true;
       pillOverride = null;
       activeIntervention = { kind: 'none' };
+      intentCard = { ...intentCard, open: false };
       wrapUpSession = null;
       stopAllDetection();
       scheduleUiSync();
@@ -1032,10 +1057,15 @@ export default defineContentScript({
       if (ctx.isInvalid) return;
 
       if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
+        if (isPrivacyUrl(window.location.href, settings.customPrivacyRules)) {
+          enterPrivacyPassThrough();
+          return;
+        }
         isCurrentPagePrivacy = false;
         activeIntervention = { kind: 'none' };
         checkedRouteKeys.clear();
         stopAllDetection();
+        ensureUrlPollRunning();
         scheduleUiSync();
         return;
       }
@@ -1142,13 +1172,20 @@ export default defineContentScript({
         lastStableShortsTitle = '';
       }
 
-      if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
-        lastStableTitle = document.title || lastStableTitle;
+      if (isPrivacyUrl(nextRawUrl, settings.customPrivacyRules)) {
+        enterPrivacyPassThrough();
         return;
       }
 
-      if (isPrivacyUrl(nextRawUrl, settings.customPrivacyRules)) {
-        enterPrivacyPassThrough();
+      const wasPrivacy = isCurrentPagePrivacy;
+      isCurrentPagePrivacy = false;
+      ensureUrlPollRunning();
+
+      if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
+        lastStableTitle = document.title || lastStableTitle;
+        if (wasPrivacy || intentCard.open) {
+          scheduleUiSync();
+        }
         return;
       }
 
@@ -1234,14 +1271,87 @@ export default defineContentScript({
           },
         },
       });
-      if (!res.ok) {
-        try {
-          await updateUserSettings({
-            preferences: { pillCorner: nextCorner },
-          });
-        } catch {
-          // Ignore transient storage write errors
-        }
+      if (res.ok && !ctx.isInvalid) {
+        settings = res.data.settings;
+        scheduleUiSync();
+      }
+    };
+
+    const handlePillCollapsedChange = async (nextCollapsed: boolean) => {
+      settings = {
+        ...settings,
+        preferences: {
+          ...settings.preferences,
+          pillCollapsed: nextCollapsed,
+        },
+      };
+      scheduleUiSync();
+      const res = await sendBackgroundMessage({
+        type: 'UPDATE_USER_SETTINGS',
+        payload: {
+          patch: {
+            preferences: { pillCollapsed: nextCollapsed },
+          },
+        },
+      });
+      if (res.ok && !ctx.isInvalid) {
+        settings = res.data.settings;
+        scheduleUiSync();
+      }
+    };
+
+    const handleOpenIntentCardFromPill = () => {
+      if (ctx.isInvalid) return;
+
+      if (
+        isCurrentPagePrivacy ||
+        isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+      ) {
+        enterPrivacyPassThrough();
+        return;
+      }
+
+      if (
+        activeIntervention.kind === 'fullscreen_shield' ||
+        wrapUpSession !== null
+      ) {
+        return;
+      }
+
+      // 严禁降级覆盖已激活的 high_risk_idle 强制门禁
+      if (
+        intentCard.open &&
+        intentCard.source === 'high_risk_idle' &&
+        runtimeState.mode === 'idle'
+      ) {
+        scheduleUiSync();
+        return;
+      }
+
+      intentCard = {
+        open: true,
+        source: 'pill',
+      };
+      scheduleUiSync();
+    };
+
+    const handleEndLeisureToFocus = async () => {
+      const res = await sendBackgroundMessage({ type: 'END_LEISURE' });
+      if (!res.ok || ctx.isInvalid) {
+        return;
+      }
+      applyIncomingRuntimeState(res.data.runtimeState);
+      handleOpenIntentCardFromPill();
+    };
+
+    const handleEndLeisureToIdle = async () => {
+      const res = await sendBackgroundMessage({ type: 'END_LEISURE' });
+      if (!res.ok || ctx.isInvalid) {
+        return;
+      }
+      applyIncomingRuntimeState(res.data.runtimeState);
+      if (res.data.runtimeState.mode === 'idle') {
+        await checkAndOpenIdlePrompt();
       }
     };
 
@@ -1401,7 +1511,9 @@ export default defineContentScript({
 
       if (
         intentCard.open &&
-        (intentCard.source === 'shortcut' || intentCard.source === 'startup')
+        (intentCard.source === 'shortcut' ||
+          intentCard.source === 'startup' ||
+          intentCard.source === 'pill')
       ) {
         const wasStartupPrompt = intentCard.source === 'startup';
         intentCard = { ...intentCard, open: false };
@@ -1569,6 +1681,44 @@ export default defineContentScript({
       }
     };
 
+    const computeShouldShowStatusPill = (): boolean => {
+      if (
+        isCurrentPagePrivacy ||
+        isFullscreen ||
+        wrapUpSession !== null ||
+        intentCard.open ||
+        activeIntervention.kind === 'fullscreen_shield'
+      ) {
+        return false;
+      }
+
+      const visibilityMode: PillVisibilityMode =
+        settings.preferences.pillVisibilityMode ?? 'always_on';
+      if (visibilityMode === 'focus_only') {
+        return (
+          runtimeState.mode === 'focusing' && Boolean(runtimeState.session)
+        );
+      }
+
+      if (runtimeState.mode === 'focusing') {
+        return Boolean(runtimeState.session);
+      }
+      return runtimeState.mode === 'idle' || runtimeState.mode === 'leisure';
+    };
+
+    const computeShouldShowFocusingIntervention = (): boolean =>
+      runtimeState.mode === 'focusing' &&
+      Boolean(runtimeState.session) &&
+      !isCurrentPagePrivacy &&
+      wrapUpSession === null &&
+      activeIntervention.kind !== 'none';
+
+    const computeShouldShowIntentCard = (): boolean =>
+      intentCard.open &&
+      !isCurrentPagePrivacy &&
+      wrapUpSession === null &&
+      activeIntervention.kind !== 'fullscreen_shield';
+
     const renderReactTree = () => {
       if (!reactRoot) return;
 
@@ -1577,35 +1727,44 @@ export default defineContentScript({
         settings.presetIntents,
       );
 
-      const showFocusingUi =
-        runtimeState.mode === 'focusing' &&
-        Boolean(runtimeState.session) &&
-        !isCurrentPagePrivacy &&
-        wrapUpSession === null;
+      const showStatusPill = computeShouldShowStatusPill();
+      const showFocusingIntervention = computeShouldShowFocusingIntervention();
+      const showIntentCard = computeShouldShowIntentCard();
 
       const activePillCorner: PillCorner =
         settings.preferences.pillCorner ?? 'bottom-right';
+      const activePillCollapsed = Boolean(settings.preferences.pillCollapsed);
       const isSwitchShortcut =
         intentCard.source === 'shortcut' &&
         runtimeState.mode === 'focusing' &&
         Boolean(runtimeState.session);
+      const intentCardMode = isSwitchShortcut ? 'switch' : 'start';
+      const currentPageSuggestion =
+        showIntentCard && intentCardMode === 'start'
+          ? extractPageIntentSuggestion(document.title)
+          : undefined;
 
       reactRoot.render(
         <React.StrictMode>
-          {showFocusingUi && runtimeState.session && (
+          {showStatusPill && (
             <StatusPill
-              session={runtimeState.session}
+              runtimeState={runtimeState}
               indicator={pillOverride?.indicator ?? 'on_track'}
               reason={pillOverride?.reason}
               corner={activePillCorner}
+              collapsed={activePillCollapsed}
               onCornerChange={handlePillCornerChange}
+              onCollapsedChange={handlePillCollapsedChange}
+              onOpenIntentCard={handleOpenIntentCardFromPill}
               onSwitchIntent={handleSwitchIntent}
               onCompleteFocus={handleCompleteFocus}
               onCancelFocus={handleCancelFocus}
+              onEndLeisureToFocus={handleEndLeisureToFocus}
+              onEndLeisureToIdle={handleEndLeisureToIdle}
               onTimerExpired={handleTimerExpired}
             />
           )}
-          {showFocusingUi &&
+          {showFocusingIntervention &&
             runtimeState.session &&
             activeIntervention.kind === 'soft_nudge' && (
               <SoftNudgeToast
@@ -1613,7 +1772,9 @@ export default defineContentScript({
                 intent={runtimeState.session.intent}
                 reason={activeIntervention.reason}
                 countdownSec={activeIntervention.countdownSec}
-                offsetBelowTopRightPill={activePillCorner === 'top-right'}
+                offsetBelowTopRightPill={
+                  showStatusPill && activePillCorner === 'top-right'
+                }
                 onBackToWork={handleBackToWork}
                 onWhitelist={handleWhitelistCurrentPage}
                 onExpired={handleSoftNudgeExpired}
@@ -1625,7 +1786,7 @@ export default defineContentScript({
                 }}
               />
             )}
-          {showFocusingUi &&
+          {showFocusingIntervention &&
             runtimeState.session &&
             activeIntervention.kind === 'fullscreen_shield' && (
               <FullscreenShield
@@ -1652,42 +1813,36 @@ export default defineContentScript({
               onClose={handleCloseWrapUp}
             />
           )}
-          {intentCard.open &&
-            wrapUpSession === null &&
-            activeIntervention.kind !== 'fullscreen_shield' && (
-              <IntentCard
-                source={intentCard.source}
-                mode={isSwitchShortcut ? 'switch' : 'start'}
-                matchedDomain={intentCard.matchedDomain}
-                initialIntent={
-                  isSwitchShortcut && runtimeState.session
-                    ? runtimeState.session.intent
-                    : ''
-                }
-                suggestions={suggestions}
-                onStartFocus={handleStartFocus}
-                onSwitchIntent={handleSwitchIntent}
-                onStartLeisure={handleStartLeisure}
-                onDismiss={handleDismissIntentCard}
-                onShortcutToggle={handleShortcutToggle}
-              />
-            )}
+          {showIntentCard && (
+            <IntentCard
+              source={intentCard.source}
+              mode={intentCardMode}
+              matchedDomain={intentCard.matchedDomain}
+              initialIntent={
+                isSwitchShortcut && runtimeState.session
+                  ? runtimeState.session.intent
+                  : ''
+              }
+              currentPageSuggestion={currentPageSuggestion}
+              suggestions={suggestions}
+              onStartFocus={handleStartFocus}
+              onSwitchIntent={handleSwitchIntent}
+              onStartLeisure={handleStartLeisure}
+              onDismiss={handleDismissIntentCard}
+              onShortcutToggle={handleShortcutToggle}
+            />
+          )}
         </React.StrictMode>,
       );
     };
 
     const computeShouldMount = (): boolean => {
-      if (ctx.isInvalid) return false;
-
-      const showFocusingUi =
-        runtimeState.mode === 'focusing' &&
-        Boolean(runtimeState.session) &&
-        !isCurrentPagePrivacy &&
-        wrapUpSession === null;
+      if (ctx.isInvalid || isCurrentPagePrivacy) return false;
 
       return (
-        showFocusingUi ||
-        intentCard.open ||
+        computeShouldShowStatusPill() ||
+        computeShouldShowFocusingIntervention() ||
+        computeShouldShowIntentCard() ||
         (wrapUpSession !== null && !isCurrentPagePrivacy)
       );
     };
@@ -1833,6 +1988,7 @@ export default defineContentScript({
         if (
           intentCard.source === 'high_risk_idle' ||
           intentCard.source === 'startup' ||
+          intentCard.source === 'pill' ||
           previousMode !== nextState.mode ||
           previousIntent !== nextState.session?.intent
         ) {
@@ -1843,9 +1999,14 @@ export default defineContentScript({
       if (nextState.mode !== 'focusing' || !nextState.session) {
         pillOverride = null;
         activeIntervention = { kind: 'none' };
-        isCurrentPagePrivacy = false;
         checkedRouteKeys.clear();
         stopAllDetection();
+        if (isPrivacyUrl(window.location.href, settings.customPrivacyRules)) {
+          enterPrivacyPassThrough();
+          return;
+        }
+        isCurrentPagePrivacy = false;
+        ensureUrlPollRunning();
         scheduleUiSync();
         return;
       }
@@ -1966,6 +2127,15 @@ export default defineContentScript({
       }
     };
 
+    const handleFullscreenChange = () => {
+      const nextFullscreen = readDocumentIsFullscreen();
+      if (nextFullscreen === isFullscreen) {
+        return;
+      }
+      isFullscreen = nextFullscreen;
+      scheduleUiSync();
+    };
+
     const handleShortcutCaptureKeyDown = (event: KeyboardEvent) => {
       if (!isToggleFocusShortcut(event)) {
         return;
@@ -1984,6 +2154,8 @@ export default defineContentScript({
     window.addEventListener('hashchange', handleUrlChangeDetected);
     window.addEventListener('yt-navigate-finish', handleUrlChangeDetected);
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
     document.addEventListener('focusin', handleHostUserInput, true);
     document.addEventListener('input', handleHostUserInput, true);
     document.addEventListener('keydown', handleHostUserInput, true);
@@ -1998,22 +2170,31 @@ export default defineContentScript({
       const prevPrivacyRules = settings.customPrivacyRules;
       settings = next;
 
-      if (runtimeState.mode === 'focusing' && runtimeState.session) {
-        const nextIsPrivacy = isPrivacyUrl(
-          window.location.href,
-          next.customPrivacyRules,
-        );
-        if (nextIsPrivacy) {
-          enterPrivacyPassThrough();
+      const nextIsPrivacy = isPrivacyUrl(
+        window.location.href,
+        next.customPrivacyRules,
+      );
+      if (nextIsPrivacy) {
+        enterPrivacyPassThrough();
+        return;
+      }
+
+      if (isCurrentPagePrivacy && prevPrivacyRules !== next.customPrivacyRules) {
+        isCurrentPagePrivacy = false;
+        if (
+          runtimeState.mode === 'focusing' &&
+          runtimeState.session &&
+          document.visibilityState === 'visible'
+        ) {
+          evaluateFocusingRoute({ trigger: 'settings_change' });
           return;
         }
-        if (isCurrentPagePrivacy && prevPrivacyRules !== next.customPrivacyRules) {
-          isCurrentPagePrivacy = false;
-          if (document.visibilityState === 'visible') {
-            evaluateFocusingRoute({ trigger: 'settings_change' });
-            return;
-          }
-        }
+      }
+
+      if (shouldKeepUrlPollActive()) {
+        ensureUrlPollRunning();
+      } else {
+        clearUrlPoll();
       }
 
       scheduleUiSync();
@@ -2224,6 +2405,11 @@ export default defineContentScript({
       window.removeEventListener('hashchange', handleUrlChangeDetected);
       window.removeEventListener('yt-navigate-finish', handleUrlChangeDetected);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener(
+        'webkitfullscreenchange',
+        handleFullscreenChange,
+      );
       document.removeEventListener('focusin', handleHostUserInput, true);
       document.removeEventListener('input', handleHostUserInput, true);
       document.removeEventListener('keydown', handleHostUserInput, true);
@@ -2253,18 +2439,26 @@ export default defineContentScript({
         settings = stateRes.data.settings;
       }
 
+      // Layer 1 隐私红线前置总开关：命中内置或自定义隐私规则时，无论 always_on 与否均强制零挂载、零正文读取、零检测请求
+      if (isPrivacyUrl(window.location.href, settings.customPrivacyRules)) {
+        enterPrivacyPassThrough();
+        return;
+      }
+
+      isCurrentPagePrivacy = false;
+      isFullscreen = readDocumentIsFullscreen();
+
       if (runtimeState.mode === 'focusing' && runtimeState.session) {
-        if (isPrivacyUrl(window.location.href, settings.customPrivacyRules)) {
-          enterPrivacyPassThrough();
-          return;
-        }
         if (document.visibilityState === 'visible') {
           evaluateFocusingRoute({ trigger: 'init' });
         } else {
+          ensureUrlPollRunning();
           scheduleUiSync();
         }
         return;
       }
+
+      ensureUrlPollRunning();
 
       if (runtimeState.mode === 'idle') {
         await checkAndOpenIdlePrompt();

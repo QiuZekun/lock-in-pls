@@ -592,4 +592,57 @@ describe('Phase 7.0-B & 7.0-D Options Incremental Save, Background Queue Seriali
     expect(container.querySelector('[role="alert"]')).toBeNull();
     expect((await getUserSettings()).preferences.feedRecheckSec).toBe(45);
   });
+
+  it('[Phase 8] integrates pillVisibilityMode ("始终常驻（推荐）" / "仅专注时显示") into field-granular dirty patches and mid-save versioned draft retention', async () => {
+    installSharedChromeStorage();
+
+    const tabA = await renderOptionsTab();
+    const tabB = await renderOptionsTab();
+
+    const pillRadioGroupA = tabA.container.querySelector(
+      '[role="radiogroup"][aria-label="悬浮胶囊显示模式"]',
+    ) as HTMLElement;
+    expect(pillRadioGroupA).not.toBeNull();
+
+    const radiosA = Array.from(
+      pillRadioGroupA.querySelectorAll<HTMLButtonElement>('button[role="radio"]'),
+    );
+    expect(radiosA).toHaveLength(2);
+    expect(radiosA[0]?.textContent).toContain('始终常驻（推荐）');
+    expect(radiosA[0]?.getAttribute('aria-checked')).toBe('true');
+    expect(radiosA[1]?.textContent).toContain('仅专注时显示');
+    expect(radiosA[1]?.getAttribute('aria-checked')).toBe('false');
+
+    // Tab A switches pillVisibilityMode -> 'focus_only'; Tab B edits apiKey and saves first
+    const apiKeyInputB = tabB.container.querySelector(
+      '#api-key',
+    ) as HTMLInputElement;
+    await act(async () => {
+      radiosA[1]!.click();
+      setInputValue(apiKeyInputB, 'sk-phase8-tab-b');
+    });
+    expect(tabA.container.textContent).toContain('有未保存更改');
+
+    await act(async () => {
+      findSaveButton(tabB.container).click();
+    });
+
+    // Tab A keeps its unsaved 'focus_only' selection while syncing Tab B's apiKey
+    expect(radiosA[1]?.getAttribute('aria-checked')).toBe('true');
+    await act(async () => {
+      findSaveButton(tabA.container).click();
+    });
+
+    const persisted = await getUserSettings();
+    expect(persisted.preferences.pillVisibilityMode).toBe('focus_only');
+    expect(persisted.api.apiKey).toBe('sk-phase8-tab-b');
+
+    // Tab B live-syncs the updated pillVisibilityMode from Tab A
+    const radiosB = Array.from(
+      tabB.container
+        .querySelector('[role="radiogroup"][aria-label="悬浮胶囊显示模式"]')!
+        .querySelectorAll('button[role="radio"]'),
+    );
+    expect(radiosB[1]?.getAttribute('aria-checked')).toBe('true');
+  });
 });

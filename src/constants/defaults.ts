@@ -162,7 +162,7 @@ export const DEFAULT_PRIVACY_RULES: BuiltinPrivacyRules = {
   ],
 };
 
-/** 默认行为偏好（45s 宽限 / 60s 信息流重检 / 30s 软提醒 / 120s 再看2分钟 / 开启收尾 / 右下角状态条 / 首次访问网页询问开机意图） */
+/** 默认行为偏好（45s 宽限 / 60s 信息流重检 / 30s 软提醒 / 120s 再看2分钟 / 开启收尾 / 右下角三态常驻状态胶囊 / 首次访问网页询问开机意图） */
 export const DEFAULT_PREFERENCES: UserPreferences = {
   gracePeriodSec: 45,
   feedRecheckSec: 60,
@@ -170,6 +170,8 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
   snoozeSec: 120,
   enableWrapUp: true,
   pillCorner: 'bottom-right',
+  pillVisibilityMode: 'always_on',
+  pillCollapsed: false,
   startupPromptMode: 'first_web_page',
 };
 

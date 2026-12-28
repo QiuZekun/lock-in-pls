@@ -43,7 +43,11 @@ export type ShieldTriggerReason =
   | 'snooze_expired';
 
 /** 意图声明卡片唤起入口来源 */
-export type IntentCardSource = 'shortcut' | 'high_risk_idle' | 'startup';
+export type IntentCardSource =
+  | 'shortcut'
+  | 'high_risk_idle'
+  | 'startup'
+  | 'pill';
 
 /** 智能回退命中策略（对应 PRD 3.3 门户原地刷新重搜 + 情形 A / B / C） */
 export type SmartFallbackStrategy =

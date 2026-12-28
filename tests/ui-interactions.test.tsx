@@ -8,6 +8,7 @@ import {
   App as StartupPromptApp,
   PREVIEW_EXIT_DELAY_MS,
 } from '../entrypoints/startup-prompt/App';
+import { IntentCard } from '../src/components/IntentCard';
 import { StatusPill } from '../src/components/StatusPill';
 import { WrapUpModal } from '../src/components/WrapUpModal';
 import {
@@ -576,7 +577,7 @@ describe('Phase 7.0-B UI Interactions & Preview Sandbox Regression (QA-03 / QA-0
 
       const { container, root } = mountInDom(
         <StatusPill
-          session={createSessionFixture()}
+          runtimeState={{ mode: 'focusing', session: createSessionFixture() }}
           corner="bottom-right"
           onCornerChange={onCornerChange}
           onSwitchIntent={async () => undefined}
@@ -588,7 +589,7 @@ describe('Phase 7.0-B UI Interactions & Preview Sandbox Regression (QA-03 / QA-0
       await act(async () => {
         root.render(
           <StatusPill
-            session={createSessionFixture()}
+            runtimeState={{ mode: 'focusing', session: createSessionFixture() }}
             corner="bottom-right"
             onCornerChange={onCornerChange}
             onSwitchIntent={async () => undefined}
@@ -693,7 +694,7 @@ describe('Phase 7.0-B UI Interactions & Preview Sandbox Regression (QA-03 / QA-0
 
       const { container, root } = mountInDom(
         <StatusPill
-          session={createSessionFixture()}
+          runtimeState={{ mode: 'focusing', session: createSessionFixture() }}
           corner="bottom-right"
           onCornerChange={onCornerChange}
           onSwitchIntent={async () => undefined}
@@ -705,7 +706,7 @@ describe('Phase 7.0-B UI Interactions & Preview Sandbox Regression (QA-03 / QA-0
       await act(async () => {
         root.render(
           <StatusPill
-            session={createSessionFixture()}
+            runtimeState={{ mode: 'focusing', session: createSessionFixture() }}
             corner="bottom-right"
             onCornerChange={onCornerChange}
             onSwitchIntent={async () => undefined}
@@ -1138,6 +1139,396 @@ describe('Phase 7.0-B UI Interactions & Preview Sandbox Regression (QA-03 / QA-0
 
       expect(container.textContent).not.toContain('旧专注会话 A：查电源纹波');
       expect(container.textContent).toContain('开始专注');
+    });
+  });
+
+  describe('[Phase 8] Three-state StatusPill & IntentCard current-page quick chip', () => {
+    it('renders idle StatusPill ("未锁定意图"), shows hover guidance, calls onOpenIntentCard on body click, and persists collapse/expand + collapsed corner drag', async () => {
+      vi.useFakeTimers();
+      Object.defineProperty(window, 'innerWidth', {
+        value: 1280,
+        configurable: true,
+      });
+      Object.defineProperty(window, 'innerHeight', {
+        value: 800,
+        configurable: true,
+      });
+
+      const onOpenIntentCard = vi.fn();
+      const onCollapsedChange = vi.fn();
+      const onCornerChange = vi.fn();
+
+      const { container, root } = mountInDom(
+        <StatusPill
+          runtimeState={{ mode: 'idle' }}
+          collapsed={false}
+          corner="bottom-right"
+          onOpenIntentCard={onOpenIntentCard}
+          onCollapsedChange={onCollapsedChange}
+          onCornerChange={onCornerChange}
+        />,
+      );
+
+      await act(async () => {
+        root.render(
+          <StatusPill
+            runtimeState={{ mode: 'idle' }}
+            collapsed={false}
+            corner="bottom-right"
+            onOpenIntentCard={onOpenIntentCard}
+            onCollapsedChange={onCollapsedChange}
+            onCornerChange={onCornerChange}
+          />,
+        );
+      });
+
+      expect(container.textContent).toContain('未锁定意图');
+
+      // Hover displays exact guidance tooltip (React onMouseEnter synthesizes from bubbling mouseover)
+      const pillWrapper = container.firstElementChild as HTMLElement;
+      await act(async () => {
+        pillWrapper.dispatchEvent(
+          new window.MouseEvent('mouseover', { bubbles: true }),
+        );
+      });
+      expect(container.textContent).toContain(
+        '当前未锁定专注意图 · 点击快速锁定或按 ⌥⇧L',
+      );
+
+      // Clicking main idle capsule body directly triggers onOpenIntentCard
+      const mainBtn = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('未锁定意图'),
+      )!;
+      await act(async () => {
+        mainBtn.click();
+      });
+      expect(onOpenIntentCard).toHaveBeenCalledTimes(1);
+
+      // Clicking right collapse button calls onCollapsedChange(true) without triggering onOpenIntentCard
+      const collapseBtn = container.querySelector(
+        'button[aria-label="收起状态条为圆点"]',
+      ) as HTMLButtonElement;
+      expect(collapseBtn).not.toBeNull();
+      await act(async () => {
+        collapseBtn.click();
+      });
+      expect(onCollapsedChange).toHaveBeenCalledWith(true);
+      expect(onOpenIntentCard).toHaveBeenCalledTimes(1);
+
+      // Re-render in controlled collapsed=true state -> renders 14px amber minimal dot
+      await act(async () => {
+        root.render(
+          <StatusPill
+            runtimeState={{ mode: 'idle' }}
+            collapsed={true}
+            corner="bottom-right"
+            onOpenIntentCard={onOpenIntentCard}
+            onCollapsedChange={onCollapsedChange}
+            onCornerChange={onCornerChange}
+          />,
+        );
+      });
+
+      const dotBtn = container.querySelector(
+        'button[aria-label="展开状态胶囊：未锁定意图"]',
+      ) as HTMLButtonElement;
+      expect(dotBtn).not.toBeNull();
+      expect(dotBtn.className).toContain('h-[14px]');
+      expect(dotBtn.querySelector('span')?.className).toContain('bg-amber-400');
+
+      // Dragging the collapsed 14px dot to top-left snaps corner WITHOUT expanding
+      pillWrapper.getBoundingClientRect = () =>
+        ({
+          left: 1240,
+          top: 760,
+          right: 1254,
+          bottom: 774,
+          width: 14,
+          height: 14,
+          x: 1240,
+          y: 760,
+          toJSON: () => ({}),
+        }) as DOMRect;
+
+      onCollapsedChange.mockClear();
+      await act(async () => {
+        dotBtn.dispatchEvent(
+          new window.PointerEvent('pointerdown', {
+            button: 0,
+            clientX: 1247,
+            clientY: 767,
+            bubbles: true,
+          }),
+        );
+        window.dispatchEvent(
+          new window.PointerEvent('pointermove', {
+            clientX: 36,
+            clientY: 36,
+            bubbles: true,
+          }),
+        );
+        window.dispatchEvent(
+          new window.PointerEvent('pointerup', {
+            clientX: 36,
+            clientY: 36,
+            bubbles: true,
+          }),
+        );
+      });
+      expect(onCornerChange).toHaveBeenCalledWith('top-left');
+      expect(onCollapsedChange).not.toHaveBeenCalled();
+
+      // Advance past 80ms suppressClick window, then single-click collapsed dot -> expands!
+      await act(async () => {
+        vi.advanceTimersByTime(100);
+        dotBtn.click();
+      });
+      expect(onCollapsedChange).toHaveBeenCalledWith(false);
+    });
+
+    it('renders leisure StatusPill countdown & until_end_of_day variants, fires onTimerExpired, and triggers leisure micro-menu actions', async () => {
+      vi.useFakeTimers();
+      const baseNow = 1_700_000_000_000;
+      vi.setSystemTime(baseNow);
+
+      const onEndLeisureToFocus = vi.fn(async () => undefined);
+      const onEndLeisureToIdle = vi.fn(async () => undefined);
+      const onCollapsedChange = vi.fn();
+      const onTimerExpired = vi.fn();
+
+      const { container, root } = mountInDom(
+        <StatusPill
+          runtimeState={{
+            mode: 'leisure',
+            leisureEndAt: baseNow + 3_000,
+          }}
+          collapsed={false}
+          onEndLeisureToFocus={onEndLeisureToFocus}
+          onEndLeisureToIdle={onEndLeisureToIdle}
+          onCollapsedChange={onCollapsedChange}
+          onTimerExpired={onTimerExpired}
+        />,
+      );
+
+      await act(async () => {
+        root.render(
+          <StatusPill
+            runtimeState={{
+              mode: 'leisure',
+              leisureEndAt: baseNow + 3_000,
+            }}
+            collapsed={false}
+            onEndLeisureToFocus={onEndLeisureToFocus}
+            onEndLeisureToIdle={onEndLeisureToIdle}
+            onCollapsedChange={onCollapsedChange}
+            onTimerExpired={onTimerExpired}
+          />,
+        );
+      });
+
+      expect(container.textContent).toContain('休闲中 · 00:03');
+
+      // Open leisure micro-menu and verify all 3 actions
+      const mainPillBtn = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('休闲中 ·'),
+      )!;
+      await act(async () => {
+        mainPillBtn.click();
+      });
+
+      const endToFocusBtn = Array.from(
+        container.querySelectorAll('button'),
+      ).find((b) => b.textContent?.trim() === '结束休闲并开启专注');
+      const endToIdleBtn = Array.from(
+        container.querySelectorAll('button'),
+      ).find((b) => b.textContent?.trim() === '返回空闲');
+      const collapseMenuBtn = Array.from(
+        container.querySelectorAll('button'),
+      ).find((b) => b.textContent?.trim() === '折叠为小圆点');
+
+      expect(endToFocusBtn).toBeDefined();
+      expect(endToIdleBtn).toBeDefined();
+      expect(collapseMenuBtn).toBeDefined();
+
+      await act(async () => {
+        endToFocusBtn!.click();
+      });
+      expect(onEndLeisureToFocus).toHaveBeenCalledTimes(1);
+
+      // Re-open menu and test "返回空闲" and "折叠为小圆点"
+      await act(async () => {
+        mainPillBtn.click();
+      });
+      await act(async () => {
+        Array.from(container.querySelectorAll('button'))
+          .find((b) => b.textContent?.trim() === '返回空闲')!
+          .click();
+      });
+      expect(onEndLeisureToIdle).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        mainPillBtn.click();
+      });
+      await act(async () => {
+        Array.from(container.querySelectorAll('button'))
+          .find((b) => b.textContent?.trim() === '折叠为小圆点')!
+          .click();
+      });
+      expect(onCollapsedChange).toHaveBeenCalledWith(true);
+
+      // Advance countdown past 3 seconds -> fires onTimerExpired once
+      await act(async () => {
+        vi.advanceTimersByTime(3_500);
+      });
+      expect(onTimerExpired).toHaveBeenCalledTimes(1);
+
+      // Verify until_end_of_day display and collapsed three-state dot colors (focusing emerald vs leisure sky)
+      await act(async () => {
+        root.render(
+          <StatusPill
+            runtimeState={{
+              mode: 'leisure',
+              leisureEndAt: baseNow + 7_200_000,
+              leisureLabel: 'until_end_of_day',
+            }}
+            collapsed={false}
+          />,
+        );
+      });
+      expect(container.textContent).toContain('休闲中 · 今日结束前');
+
+      await act(async () => {
+        root.render(
+          <StatusPill
+            runtimeState={{
+              mode: 'leisure',
+              leisureEndAt: baseNow + 7_200_000,
+              leisureLabel: 'until_end_of_day',
+            }}
+            collapsed={true}
+          />,
+        );
+      });
+      expect(container.querySelector('button span')?.className).toContain(
+        'bg-sky-300',
+      );
+
+      await act(async () => {
+        root.render(
+          <StatusPill
+            runtimeState={{
+              mode: 'focusing',
+              session: createSessionFixture(),
+            }}
+            collapsed={true}
+          />,
+        );
+      });
+      expect(container.querySelector('button span')?.className).toContain(
+        'bg-emerald-400',
+      );
+    });
+
+    it('renders IntentCard source="pill" with dismissible controls, leisure exit, and clickable currentPageSuggestion emerald chip for 0.5s focus lock', async () => {
+      const onStartFocus = vi.fn(async () => undefined);
+      const onStartLeisure = vi.fn(async () => undefined);
+      const onDismiss = vi.fn();
+
+      const { container, root } = mountInDom(
+        <IntentCard
+          source="pill"
+          mode="start"
+          currentPageSuggestion="CS101 Week 5 Slides"
+          suggestions={['CS101 Week 5 Slides', '查技术报错', '看课程视频']}
+          onStartFocus={onStartFocus}
+          onStartLeisure={onStartLeisure}
+          onDismiss={onDismiss}
+        />,
+      );
+
+      await act(async () => {
+        root.render(
+          <IntentCard
+            source="pill"
+            mode="start"
+            currentPageSuggestion="CS101 Week 5 Slides"
+            suggestions={['CS101 Week 5 Slides', '查技术报错', '看课程视频']}
+            onStartFocus={onStartFocus}
+            onStartLeisure={onStartLeisure}
+            onDismiss={onDismiss}
+          />,
+        );
+      });
+
+      // 1. Pinned emerald chip renders at top and deduplicates identical historical suggestion
+      const quickChip = container.querySelector(
+        '[data-testid="current-page-intent-chip"]',
+      ) as HTMLButtonElement;
+      expect(quickChip).not.toBeNull();
+      expect(quickChip.textContent).toBe('当前页：CS101 Week 5 Slides');
+
+      const exactDuplicateButtons = Array.from(
+        container.querySelectorAll('button'),
+      ).filter((b) => b.textContent?.trim() === 'CS101 Week 5 Slides');
+      expect(exactDuplicateButtons).toHaveLength(0);
+
+      // 2. Leisure exit is rendered in source="pill"
+      expect(container.textContent).toContain('现在只想休息一下？');
+
+      // 3. Clicking current-page quick chip fills input cleanly and allows immediate Enter submission
+      const input = container.querySelector(
+        'input[name="lock-in-pls-intent-query"]',
+      ) as HTMLInputElement;
+      await act(async () => {
+        quickChip.click();
+      });
+      expect(input.value).toBe('CS101 Week 5 Slides');
+
+      await act(async () => {
+        input.dispatchEvent(
+          new window.KeyboardEvent('keydown', {
+            key: 'Enter',
+            isComposing: false,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      expect(onStartFocus).toHaveBeenCalledWith(
+        'CS101 Week 5 Slides',
+        undefined,
+      );
+
+      // 4. Pressing Escape dismisses source="pill" IntentCard
+      await act(async () => {
+        window.dispatchEvent(
+          new window.KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+
+      // 5. Switch mode or standalone startup mode does NOT render currentPageSuggestion chip
+      await act(async () => {
+        root.render(
+          <IntentCard
+            source="shortcut"
+            mode="switch"
+            currentPageSuggestion="CS101 Week 5 Slides"
+            suggestions={['查技术报错']}
+            onStartFocus={onStartFocus}
+            onSwitchIntent={async () => undefined}
+            onStartLeisure={onStartLeisure}
+            onDismiss={onDismiss}
+          />,
+        );
+      });
+      expect(
+        container.querySelector('[data-testid="current-page-intent-chip"]'),
+      ).toBeNull();
     });
   });
 });

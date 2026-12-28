@@ -290,24 +290,24 @@ lock-in-pls/
 
 **目标**：解决“在 Moodle、GitHub 等非娱乐高危站间发生建设性拖延、因 `idle` 态完全隐身而忘记开启专注”的痛点，将 `StatusPill` 升级为克制优雅的三态常驻环境锚点，并提供当前页标题 0.5 秒一键锁定与全屏自动避让。
 
-- [ ] **8.1 数据模型、默认值与存储兼容（`state.ts` / `messages.ts` / `defaults.ts` / `storage.ts`）**：
+- [x] **8.1 数据模型、默认值与存储兼容（`state.ts` / `messages.ts` / `defaults.ts` / `storage.ts`）**：
   - `UserPreferences` 新增 `pillVisibilityMode: 'always_on' | 'focus_only'`（默认 `'always_on'`）与 `pillCollapsed?: boolean`（默认 `false`）；旧版存储数据读取时平滑补齐默认值；
   - `IntentCardSource` 新增 `'pill'`（由点击 `idle`/`leisure` 常驻胶囊唤起，可关闭且展示纯休闲出口）；
   - 统一确保 Content Script 更新 `pillCorner` 与 `pillCollapsed` 均经由 Background `UPDATE_USER_SETTINGS` 串行写入，杜绝跨进程写覆盖。
-- [ ] **8.2 三态常驻 `StatusPill` 升级（`StatusPill.tsx`）**：
+- [x] **8.2 三态常驻 `StatusPill` 升级（`StatusPill.tsx`）**：
   - 重构 `StatusPill` 接受 `runtimeState: RuntimeState` 与受控 `collapsed` / `onCollapsedChange`；
   - **`idle` 态**：半透明石板暗色胶囊 + 弱琥珀呼吸点，展示 `未锁定意图`（悬停提示 `点击快速锁定当前意图 · ⌥⇧L`），单击直接打开 `IntentCard`（`source: 'pill'`），支持一键折叠为 14px 琥珀圆点及四角拖拽；
   - **`focusing` 态**：保留全部既有交互（状态指示点、意图摘要、实时计时、悬停判定理由、微型操作菜单）；
   - **`leisure` 态**：低饱和石板蓝胶囊展示 `休闲中 · 剩余时间`（或 `休闲 · 今日结束前`），内置实时倒计时归位回调，点击展开微型菜单（**结束休闲并开启专注** / **返回空闲** / **折叠为圆点**）；
   - 折叠圆点形态按三态区分色点（绿/琥珀/蓝灰），悬停提示当前状态，单击展开，拖拽仍可跨角吸附。
-- [ ] **8.3 当前页标题 0.5 秒快选芯片（`url.ts` 或 `page-title.ts` + `IntentCard.tsx`）**：
+- [x] **8.3 当前页标题 0.5 秒快选芯片（`url.ts` 或 `page-title.ts` + `IntentCard.tsx`）**：
   - 实现纯本地标题清洗函数 `extractPageIntentSuggestion(rawTitle: string)`：剔除常见网站后缀（如 ` - YouTube`、`_哔哩哔哩_bilibili`、` | Moodle`、` · GitHub`、` - Google 搜索` 等），合并空白并优雅截断至 28 字符，空标题或纯 URL 返回 `undefined`；
   - `IntentCard` 新增可选 `currentPageSuggestion?: string`，在非独立开机页的 `start` 模式下以柔和翡翠色置顶芯片展示（`当前页：{title}`），点击一键填入意图输入框（同时不消耗任何 AI Token）。
-- [ ] **8.4 全屏视频/PPT 自动隐藏与挂载调度（`entrypoints/content/index.tsx`）**：
+- [x] **8.4 全屏视频/PPT 自动隐藏与挂载调度（`entrypoints/content/index.tsx`）**：
   - 监听 `document` 的 `fullscreenchange` 与 `webkitfullscreenchange`（卸载时清理），全屏状态下自动隐藏 `StatusPill`（当无其他浮层时同步卸载 Shadow DOM），退出全屏立即恢复；
   - 严格守住 **Layer 1 隐私红线**：命中 `isCurrentPagePrivacy === true` 时即便 `pillVisibilityMode === 'always_on'` 也强制零挂载、零正文读取；
   - `IntentCard` / `WrapUpModal` / `FullscreenShield` 打开时隐藏 `StatusPill` 避免视觉叠加；`idle` 态点击胶囊呼出 `IntentCard` 不会干扰或降级已激活的 `high_risk_idle` 强制门禁。
-- [ ] **8.5 Options 设置页与回归单元测试（`options/App.tsx` + `tests/`）**：
+- [x] **8.5 Options 设置页与回归单元测试（`options/App.tsx` + `tests/`）**：
   - Options「行为偏好」区块新增 **「悬浮胶囊显示模式」** 二选一（`始终常驻（推荐）` / `仅专注时显示`），接入字段级 `dirtyPrefFields`、`fieldEditVersionRef` 与 `UPDATE_USER_SETTINGS`；
   - 补齐单测覆盖：`storage.test.ts`（新字段默认值与旧存储兼容）、标题清洗纯函数单测、`ui-interactions.test.tsx`（三态胶囊渲染/点击/折叠/休闲菜单 + 当前页标题芯片）、`content-lifecycle.test.tsx`（`always_on` vs `focus_only`、Layer 1 隐私零挂载、`fullscreenchange` 自动隐藏与恢复）；
   - 勾选 `docs/PLAN.md` Phase 8 复选框。

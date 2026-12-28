@@ -22,6 +22,8 @@ export interface IntentCardProps {
   standalone?: boolean;
   matchedDomain?: string;
   initialIntent?: string;
+  /** 纯本地从当前页 document.title 提取的置顶意图快选建议（零 API 消耗） */
+  currentPageSuggestion?: string;
   suggestions: string[];
   onStartFocus: (intent: string, durationMin?: number) => Promise<void>;
   onSwitchIntent?: (intent: string) => Promise<void>;
@@ -54,6 +56,7 @@ export function IntentCard({
   standalone = false,
   matchedDomain,
   initialIntent = '',
+  currentPageSuggestion,
   suggestions,
   onStartFocus,
   onSwitchIntent,
@@ -82,9 +85,28 @@ export function IntentCard({
 
   const isSwitchMode = mode === 'switch' && source === 'shortcut';
   const isStartupMode = source === 'startup';
-  // high_risk_idle 为强制表态门禁（必须选开启专注或纯休闲，不可点空白/×/Esc 绕过）；shortcut 与 startup 均支持关闭/跳过
-  const isDismissible = source === 'shortcut' || isStartupMode;
-  const showLeisureExit = source === 'high_risk_idle' || isStartupMode;
+  const isPillSource = source === 'pill';
+  // high_risk_idle 为强制表态门禁（必须选开启专注或纯休闲，不可点空白/×/Esc 绕过）；shortcut / startup / pill 均支持关闭
+  const isDismissible =
+    source === 'shortcut' || isStartupMode || isPillSource;
+  const showLeisureExit =
+    source === 'high_risk_idle' || isStartupMode || isPillSource;
+
+  const normalizedPageSuggestion = useMemo(() => {
+    if (standalone || isSwitchMode || mode !== 'start') {
+      return undefined;
+    }
+    const trimmed = currentPageSuggestion?.trim();
+    return trimmed ? trimmed : undefined;
+  }, [currentPageSuggestion, isSwitchMode, mode, standalone]);
+
+  const deduplicatedSuggestions = useMemo(
+    () =>
+      suggestions
+        .filter((tag) => tag !== normalizedPageSuggestion)
+        .slice(0, 8),
+    [normalizedPageSuggestion, suggestions],
+  );
 
   const parsedCustomFocusMin = useMemo(
     () =>
@@ -497,30 +519,60 @@ export function IntentCard({
             />
           </div>
 
-          {/* 高频意图快选标签 */}
-          {suggestions.length > 0 && (
-            <div className="mt-3 flex flex-wrap gap-1.5">
-              {suggestions.slice(0, 8).map((tag) => {
-                const selected = intent.trim() === tag;
-                return (
+          {/* 当前页标题 0.5 秒快选芯片 + 高频意图快选标签 */}
+          {(Boolean(normalizedPageSuggestion) ||
+            deduplicatedSuggestions.length > 0) && (
+            <div className="mt-3 space-y-1.5">
+              {normalizedPageSuggestion && (
+                <div className="flex">
                   <button
-                    key={tag}
                     type="button"
+                    data-testid="current-page-intent-chip"
                     onClick={() => {
-                      setIntent(tag);
+                      setIntent(normalizedPageSuggestion);
                       if (errorMsg) setErrorMsg(null);
                       inputRef.current?.focus();
                     }}
-                    className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors duration-150 ${
-                      selected
-                        ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
-                        : 'border-white/10 bg-slate-900/80 text-slate-300 hover:border-white/20 hover:text-slate-100'
+                    title={`点击填入当前页标题：${normalizedPageSuggestion}`}
+                    className={`inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-left text-xs font-medium transition-colors duration-150 ${
+                      intent.trim() === normalizedPageSuggestion
+                        ? 'border-emerald-400/75 bg-emerald-500/22 text-emerald-200'
+                        : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400/55 hover:bg-emerald-500/18 hover:text-emerald-200'
                     }`}
                   >
-                    {tag}
+                    <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                    <span className="truncate">
+                      当前页：{normalizedPageSuggestion}
+                    </span>
                   </button>
-                );
-              })}
+                </div>
+              )}
+
+              {deduplicatedSuggestions.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {deduplicatedSuggestions.map((tag) => {
+                    const selected = intent.trim() === tag;
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => {
+                          setIntent(tag);
+                          if (errorMsg) setErrorMsg(null);
+                          inputRef.current?.focus();
+                        }}
+                        className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors duration-150 ${
+                          selected
+                            ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                            : 'border-white/10 bg-slate-900/80 text-slate-300 hover:border-white/20 hover:text-slate-100'
+                        }`}
+                      >
+                        {tag}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
