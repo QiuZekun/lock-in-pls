@@ -19,14 +19,15 @@ import {
   isYoutubeShortsUrl,
 } from '../../src/core/extractor';
 import { sendBackgroundMessage } from '../../src/core/messaging';
+import { extractPageIntentSuggestion } from '../../src/core/page-title';
 import { isPrivacyUrl } from '../../src/core/privacy';
 import {
   onRuntimeStateChanged,
   onUserSettingsChanged,
-  updateUserSettings,
 } from '../../src/core/storage';
 import {
   classifyPage,
+  normalizeDomainRule,
   normalizeUrlForCache,
   sanitizeUrlForLlm,
   type PageClassification,
@@ -40,7 +41,9 @@ import type {
   StatusPillPayload,
 } from '../../src/types/messages';
 import type {
+  HighRiskSiteRule,
   PillCorner,
+  PillVisibilityMode,
   RuntimeState,
   SessionLog,
   SessionState,
@@ -70,6 +73,40 @@ const GRACE_EXTEND_THROTTLE_MS = 400;
 
 /** 捕获阶段 ⌥⇧L 与 chrome.commands UI_OPEN_INTENT_CARD 共享防抖窗口（ms），防止双触发抵消 */
 const SHORTCUT_TOGGLE_DEBOUNCE_MS = 200;
+
+/** 空闲态连续 SPA 跳转时在途 CHECK_IDLE_HIGH_RISK 响应递归补查最大深度（防循环保护） */
+const MAX_IDLE_PROMPT_RECHECK_DEPTH = 4;
+
+function matchHighRiskDomain(
+  url: string,
+  rules: readonly HighRiskSiteRule[],
+): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return undefined;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return undefined;
+  }
+
+  const hostname = parsed.hostname.toLowerCase().replace(/\.+$/g, '');
+  if (!hostname) {
+    return undefined;
+  }
+
+  for (const rule of rules) {
+    const cleanDomain = normalizeDomainRule(rule.domain);
+    if (!cleanDomain) continue;
+    if (hostname === cleanDomain || hostname.endsWith(`.${cleanDomain}`)) {
+      return cleanDomain;
+    }
+  }
+
+  return undefined;
+}
 
 /** 门户首页点击「刷新首页去搜正事」跨刷新标记键与有效窗口（ms） */
 const PORTAL_RELOAD_SESSION_KEY = '__lock_in_pls_portal_reload_v1__';
@@ -300,6 +337,13 @@ function gentlyFocusPortalSearchBox(): boolean {
   return false;
 }
 
+function readDocumentIsFullscreen(): boolean {
+  const doc = document as Document & {
+    webkitFullscreenElement?: Element | null;
+  };
+  return Boolean(doc.fullscreenElement ?? doc.webkitFullscreenElement);
+}
+
 export default defineContentScript({
   matches: ['http://*/*', 'https://*/*'],
   cssInjectionMode: 'ui',
@@ -307,7 +351,11 @@ export default defineContentScript({
     let runtimeState: RuntimeState = { ...DEFAULT_RUNTIME_STATE };
     let settings: UserSettings = { ...DEFAULT_USER_SETTINGS };
     let pillOverride: StatusPillPayload | null = null;
-    let isCurrentPagePrivacy = false;
+    let isCurrentPagePrivacy = isPrivacyUrl(
+      window.location.href,
+      settings.customPrivacyRules,
+    );
+    let isFullscreen = readDocumentIsFullscreen();
     let intentCard: IntentCardUiState = {
       open: false,
       source: 'high_risk_idle',
@@ -331,9 +379,10 @@ export default defineContentScript({
     let trackedRawUrl = window.location.href;
     let trackedNormalizedUrl = normalizeUrlForCache(trackedRawUrl);
     let lastStableTitle = document.title;
-    let lastStableShortsTitle = isYoutubeShortsUrl(trackedRawUrl)
-      ? extractYoutubeShortsActiveTitle(document, window)
-      : '';
+    let lastStableShortsTitle =
+      !isCurrentPagePrivacy && isYoutubeShortsUrl(trackedRawUrl)
+        ? extractYoutubeShortsActiveTitle(document, window)
+        : '';
 
     let currentClassification: PageClassification = classifyPage(
       trackedRawUrl,
@@ -348,6 +397,24 @@ export default defineContentScript({
     let graceCompletedRouteKey: string | null = null;
     let lastGraceExtendAt = 0;
     let lastShortcutToggleAt = 0;
+
+    // 空闲态启动询问 / 高危门禁请求递增序号与在途追踪
+    let idlePromptSeq = 0;
+    let inFlightIdlePromptCount = 0;
+    let inFlightIdlePromptUrl: string | null = null;
+
+    // 胶囊换角与折叠写盘序号及已确认持久化回滚基线
+    let cornerSaveSeq = 0;
+    let cornerRenderRevision = 0;
+    let inFlightCornerSeq = 0;
+    let lastConfirmedCornerSaveSeq = 0;
+    let confirmedPillCorner: PillCorner =
+      settings.preferences.pillCorner ?? 'bottom-right';
+
+    let collapsedSaveSeq = 0;
+    let inFlightCollapsedSeq = 0;
+    let lastConfirmedCollapsedSaveSeq = 0;
+    let confirmedPillCollapsed = Boolean(settings.preferences.pillCollapsed);
 
     let settleDebounceTimer: number | null = null;
     let titleWaitTimer: number | null = null;
@@ -414,15 +481,16 @@ export default defineContentScript({
       clearPendingSettle();
       clearGracePeriod();
       clearFeedRecheck();
-      clearUrlPoll();
       inFlightRouteKey = null;
       graceCompletedRouteKey = null;
     };
 
+    const shouldKeepUrlPollActive = (): boolean => !ctx.isInvalid;
+
     const ensureUrlPollRunning = () => {
-      if (urlPollTimer !== null || ctx.isInvalid) return;
+      if (urlPollTimer !== null || !shouldKeepUrlPollActive()) return;
       urlPollTimer = window.setInterval(() => {
-        if (ctx.isInvalid || runtimeState.mode !== 'focusing') {
+        if (!shouldKeepUrlPollActive()) {
           clearUrlPoll();
           return;
         }
@@ -919,6 +987,14 @@ export default defineContentScript({
           return;
         }
 
+        if (
+          isCurrentPagePrivacy ||
+          isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+        ) {
+          enterPrivacyPassThrough();
+          return;
+        }
+
         const prevTitleTrimmed = options.previousTitle?.trim() ?? '';
         const currentTitleTrimmed = document.title.trim();
         const prevShortsTrimmed = options.previousShortsTitle?.trim() ?? '';
@@ -951,8 +1027,15 @@ export default defineContentScript({
             if (
               ctx.isInvalid ||
               seq !== checkSequence ||
-              runtimeState.mode !== 'focusing'
+              runtimeState.mode !== 'focusing' ||
+              isCurrentPagePrivacy ||
+              isPrivacyUrl(window.location.href, settings.customPrivacyRules)
             ) {
+              if (
+                isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+              ) {
+                enterPrivacyPassThrough();
+              }
               return;
             }
             void runCheckPageRequest({
@@ -1017,10 +1100,14 @@ export default defineContentScript({
 
     function enterPrivacyPassThrough() {
       isCurrentPagePrivacy = true;
+      idlePromptSeq += 1;
+      inFlightIdlePromptUrl = null;
       pillOverride = null;
       activeIntervention = { kind: 'none' };
+      intentCard = { ...intentCard, open: false };
       wrapUpSession = null;
       stopAllDetection();
+      ensureUrlPollRunning();
       scheduleUiSync();
     }
 
@@ -1032,10 +1119,15 @@ export default defineContentScript({
       if (ctx.isInvalid) return;
 
       if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
+        if (isPrivacyUrl(window.location.href, settings.customPrivacyRules)) {
+          enterPrivacyPassThrough();
+          return;
+        }
         isCurrentPagePrivacy = false;
         activeIntervention = { kind: 'none' };
         checkedRouteKeys.clear();
         stopAllDetection();
+        ensureUrlPollRunning();
         scheduleUiSync();
         return;
       }
@@ -1142,18 +1234,51 @@ export default defineContentScript({
         lastStableShortsTitle = '';
       }
 
-      if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
-        lastStableTitle = document.title || lastStableTitle;
-        return;
-      }
-
       if (isPrivacyUrl(nextRawUrl, settings.customPrivacyRules)) {
         enterPrivacyPassThrough();
         return;
       }
 
-      // 仅追踪参数或纯锚点 hash 变化时，不重复触发检测
-      if (trackedNormalizedUrl === prevNormalizedUrl && !isCurrentPagePrivacy) {
+      const wasPrivacy = isCurrentPagePrivacy;
+      isCurrentPagePrivacy = false;
+      ensureUrlPollRunning();
+
+      if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
+        lastStableTitle = document.title || lastStableTitle;
+        const hadInFlightIdleCheck = inFlightIdlePromptCount > 0;
+        const alreadyCheckingTargetUrl =
+          hadInFlightIdleCheck && inFlightIdlePromptUrl === nextRawUrl;
+
+        if (!alreadyCheckingTargetUrl) {
+          idlePromptSeq += 1;
+          inFlightIdlePromptUrl = null;
+        }
+
+        if (wasPrivacy || intentCard.open) {
+          scheduleUiSync();
+        }
+
+        if (
+          !alreadyCheckingTargetUrl &&
+          runtimeState.mode === 'idle' &&
+          !isCurrentPagePrivacy &&
+          !intentCard.open &&
+          wrapUpSession === null &&
+          activeIntervention.kind !== 'fullscreen_shield' &&
+          (wasPrivacy ||
+            Boolean(runtimeState.pendingStartupPrompt) ||
+            Boolean(
+              matchHighRiskDomain(nextRawUrl, settings.highRiskDomains),
+            ) ||
+            hadInFlightIdleCheck)
+        ) {
+          void checkAndOpenIdlePrompt();
+        }
+        return;
+      }
+
+      // 仅追踪参数或纯锚点 hash 变化（且并非从隐私路径跳出）时，不重复触发检测
+      if (!wasPrivacy && trackedNormalizedUrl === prevNormalizedUrl) {
         lastStableTitle = document.title || lastStableTitle;
         return;
       }
@@ -1181,6 +1306,7 @@ export default defineContentScript({
         payload: {
           intent,
           ...(durationMin !== undefined ? { durationMin } : {}),
+          originSource: intentCard.source,
         },
       });
       if (!res.ok) {
@@ -1218,6 +1344,10 @@ export default defineContentScript({
     };
 
     const handlePillCornerChange = async (nextCorner: PillCorner) => {
+      const seq = ++cornerSaveSeq;
+      cornerRenderRevision += 1;
+      inFlightCornerSeq = seq;
+
       settings = {
         ...settings,
         preferences: {
@@ -1226,22 +1356,178 @@ export default defineContentScript({
         },
       };
       scheduleUiSync();
-      const res = await sendBackgroundMessage({
-        type: 'UPDATE_USER_SETTINGS',
-        payload: {
-          patch: {
-            preferences: { pillCorner: nextCorner },
+
+      try {
+        const res = await sendBackgroundMessage({
+          type: 'UPDATE_USER_SETTINGS',
+          payload: {
+            patch: {
+              preferences: { pillCorner: nextCorner },
+            },
           },
-        },
-      });
-      if (!res.ok) {
-        try {
-          await updateUserSettings({
-            preferences: { pillCorner: nextCorner },
-          });
-        } catch {
-          // Ignore transient storage write errors
+        });
+        if (ctx.isInvalid) return;
+
+        if (res.ok) {
+          if (seq >= lastConfirmedCornerSaveSeq) {
+            lastConfirmedCornerSaveSeq = seq;
+            confirmedPillCorner =
+              res.data.settings.preferences.pillCorner ?? nextCorner;
+          }
+          if (seq === cornerSaveSeq) {
+            inFlightCornerSeq = 0;
+            cornerRenderRevision += 1;
+            settings = {
+              ...res.data.settings,
+              preferences: {
+                ...res.data.settings.preferences,
+                ...(inFlightCollapsedSeq > 0
+                  ? { pillCollapsed: settings.preferences.pillCollapsed }
+                  : {}),
+              },
+            };
+            scheduleUiSync();
+          }
+          return;
         }
+      } catch {
+        if (ctx.isInvalid) return;
+      }
+
+      if (seq === cornerSaveSeq) {
+        inFlightCornerSeq = 0;
+        cornerRenderRevision += 1;
+        settings = {
+          ...settings,
+          preferences: {
+            ...settings.preferences,
+            pillCorner: confirmedPillCorner,
+          },
+        };
+        scheduleUiSync();
+      }
+    };
+
+    const handlePillCollapsedChange = async (nextCollapsed: boolean) => {
+      const seq = ++collapsedSaveSeq;
+      inFlightCollapsedSeq = seq;
+
+      settings = {
+        ...settings,
+        preferences: {
+          ...settings.preferences,
+          pillCollapsed: nextCollapsed,
+        },
+      };
+      scheduleUiSync();
+
+      try {
+        const res = await sendBackgroundMessage({
+          type: 'UPDATE_USER_SETTINGS',
+          payload: {
+            patch: {
+              preferences: { pillCollapsed: nextCollapsed },
+            },
+          },
+        });
+        if (ctx.isInvalid) return;
+
+        if (res.ok) {
+          if (seq >= lastConfirmedCollapsedSaveSeq) {
+            lastConfirmedCollapsedSaveSeq = seq;
+            confirmedPillCollapsed = Boolean(
+              res.data.settings.preferences.pillCollapsed ?? nextCollapsed,
+            );
+          }
+          if (seq === collapsedSaveSeq) {
+            inFlightCollapsedSeq = 0;
+            settings = {
+              ...res.data.settings,
+              preferences: {
+                ...res.data.settings.preferences,
+                ...(inFlightCornerSeq > 0
+                  ? { pillCorner: settings.preferences.pillCorner }
+                  : {}),
+              },
+            };
+            scheduleUiSync();
+          }
+          return;
+        }
+      } catch {
+        if (ctx.isInvalid) return;
+      }
+
+      if (seq === collapsedSaveSeq) {
+        inFlightCollapsedSeq = 0;
+        settings = {
+          ...settings,
+          preferences: {
+            ...settings.preferences,
+            pillCollapsed: confirmedPillCollapsed,
+          },
+        };
+        scheduleUiSync();
+      }
+    };
+
+    const handleOpenIntentCardFromPill = () => {
+      if (ctx.isInvalid) return;
+
+      if (window.location.href !== trackedRawUrl) {
+        handleUrlChangeDetected();
+      }
+
+      if (
+        isCurrentPagePrivacy ||
+        isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+      ) {
+        enterPrivacyPassThrough();
+        return;
+      }
+
+      if (
+        activeIntervention.kind === 'fullscreen_shield' ||
+        wrapUpSession !== null
+      ) {
+        return;
+      }
+
+      // 严禁降级覆盖已激活的 high_risk_idle 强制门禁或 startup 开机显式表态询问卡
+      if (
+        intentCard.open &&
+        (intentCard.source === 'high_risk_idle' ||
+          intentCard.source === 'startup') &&
+        runtimeState.mode === 'idle'
+      ) {
+        scheduleUiSync();
+        return;
+      }
+
+      intentCard = {
+        open: true,
+        source: 'pill',
+      };
+      scheduleUiSync();
+    };
+
+    const handleEndLeisureToFocus = async () => {
+      const res = await sendBackgroundMessage({ type: 'END_LEISURE' });
+      if (!res.ok || ctx.isInvalid) {
+        return;
+      }
+      applyIncomingRuntimeState(res.data.runtimeState);
+      handleOpenIntentCardFromPill();
+    };
+
+    const handleEndLeisureToIdle = async () => {
+      const res = await sendBackgroundMessage({ type: 'END_LEISURE' });
+      if (!res.ok || ctx.isInvalid) {
+        return;
+      }
+      applyIncomingRuntimeState(res.data.runtimeState);
+      if (res.data.runtimeState.mode === 'idle') {
+        await checkAndOpenIdlePrompt();
       }
     };
 
@@ -1367,6 +1653,10 @@ export default defineContentScript({
     const handleShortcutToggle = () => {
       if (ctx.isInvalid) return;
 
+      if (window.location.href !== trackedRawUrl) {
+        handleUrlChangeDetected();
+      }
+
       // 隐私直通页保持零打扰、零挂载
       if (
         isCurrentPagePrivacy ||
@@ -1383,10 +1673,11 @@ export default defineContentScript({
         return;
       }
 
-      // 高危站空闲门禁开启期间不可被快捷键覆盖或关闭
+      // 高危站空闲门禁与开机/重开窗口首次询问卡开启期间不可被快捷键直接关闭或降级覆盖
       if (
         intentCard.open &&
-        intentCard.source === 'high_risk_idle' &&
+        (intentCard.source === 'high_risk_idle' ||
+          intentCard.source === 'startup') &&
         runtimeState.mode === 'idle'
       ) {
         scheduleUiSync();
@@ -1401,14 +1692,10 @@ export default defineContentScript({
 
       if (
         intentCard.open &&
-        (intentCard.source === 'shortcut' || intentCard.source === 'startup')
+        (intentCard.source === 'shortcut' || intentCard.source === 'pill')
       ) {
-        const wasStartupPrompt = intentCard.source === 'startup';
         intentCard = { ...intentCard, open: false };
         scheduleUiSync();
-        if (wasStartupPrompt) {
-          void sendBackgroundMessage({ type: 'DISMISS_STARTUP_PROMPT' });
-        }
         return;
       }
 
@@ -1422,7 +1709,26 @@ export default defineContentScript({
     const handleTimerExpired = () => {
       void sendBackgroundMessage({ type: 'GET_STATE' }).then((res) => {
         if (res.ok) {
-          settings = res.data.settings;
+          confirmedPillCorner =
+            res.data.settings.preferences.pillCorner ?? 'bottom-right';
+          confirmedPillCollapsed = Boolean(
+            res.data.settings.preferences.pillCollapsed,
+          );
+          if (inFlightCornerSeq === 0) {
+            cornerRenderRevision += 1;
+          }
+          settings = {
+            ...res.data.settings,
+            preferences: {
+              ...res.data.settings.preferences,
+              ...(inFlightCornerSeq > 0
+                ? { pillCorner: settings.preferences.pillCorner }
+                : {}),
+              ...(inFlightCollapsedSeq > 0
+                ? { pillCollapsed: settings.preferences.pillCollapsed }
+                : {}),
+            },
+          };
           applyIncomingRuntimeState(res.data.runtimeState);
         }
       });
@@ -1569,6 +1875,44 @@ export default defineContentScript({
       }
     };
 
+    const computeShouldShowStatusPill = (): boolean => {
+      if (
+        isCurrentPagePrivacy ||
+        isFullscreen ||
+        wrapUpSession !== null ||
+        intentCard.open ||
+        activeIntervention.kind === 'fullscreen_shield'
+      ) {
+        return false;
+      }
+
+      const visibilityMode: PillVisibilityMode =
+        settings.preferences.pillVisibilityMode ?? 'always_on';
+      if (visibilityMode === 'focus_only') {
+        return (
+          runtimeState.mode === 'focusing' && Boolean(runtimeState.session)
+        );
+      }
+
+      if (runtimeState.mode === 'focusing') {
+        return Boolean(runtimeState.session);
+      }
+      return runtimeState.mode === 'idle' || runtimeState.mode === 'leisure';
+    };
+
+    const computeShouldShowFocusingIntervention = (): boolean =>
+      runtimeState.mode === 'focusing' &&
+      Boolean(runtimeState.session) &&
+      !isCurrentPagePrivacy &&
+      wrapUpSession === null &&
+      activeIntervention.kind !== 'none';
+
+    const computeShouldShowIntentCard = (): boolean =>
+      intentCard.open &&
+      !isCurrentPagePrivacy &&
+      wrapUpSession === null &&
+      activeIntervention.kind !== 'fullscreen_shield';
+
     const renderReactTree = () => {
       if (!reactRoot) return;
 
@@ -1577,35 +1921,45 @@ export default defineContentScript({
         settings.presetIntents,
       );
 
-      const showFocusingUi =
-        runtimeState.mode === 'focusing' &&
-        Boolean(runtimeState.session) &&
-        !isCurrentPagePrivacy &&
-        wrapUpSession === null;
+      const showStatusPill = computeShouldShowStatusPill();
+      const showFocusingIntervention = computeShouldShowFocusingIntervention();
+      const showIntentCard = computeShouldShowIntentCard();
 
       const activePillCorner: PillCorner =
         settings.preferences.pillCorner ?? 'bottom-right';
+      const activePillCollapsed = Boolean(settings.preferences.pillCollapsed);
       const isSwitchShortcut =
         intentCard.source === 'shortcut' &&
         runtimeState.mode === 'focusing' &&
         Boolean(runtimeState.session);
+      const intentCardMode = isSwitchShortcut ? 'switch' : 'start';
+      const currentPageSuggestion =
+        showIntentCard && intentCardMode === 'start'
+          ? extractPageIntentSuggestion(document.title)
+          : undefined;
 
       reactRoot.render(
         <React.StrictMode>
-          {showFocusingUi && runtimeState.session && (
+          {showStatusPill && (
             <StatusPill
-              session={runtimeState.session}
+              runtimeState={runtimeState}
               indicator={pillOverride?.indicator ?? 'on_track'}
               reason={pillOverride?.reason}
               corner={activePillCorner}
+              cornerRevision={cornerRenderRevision}
+              collapsed={activePillCollapsed}
               onCornerChange={handlePillCornerChange}
+              onCollapsedChange={handlePillCollapsedChange}
+              onOpenIntentCard={handleOpenIntentCardFromPill}
               onSwitchIntent={handleSwitchIntent}
               onCompleteFocus={handleCompleteFocus}
               onCancelFocus={handleCancelFocus}
+              onEndLeisureToFocus={handleEndLeisureToFocus}
+              onEndLeisureToIdle={handleEndLeisureToIdle}
               onTimerExpired={handleTimerExpired}
             />
           )}
-          {showFocusingUi &&
+          {showFocusingIntervention &&
             runtimeState.session &&
             activeIntervention.kind === 'soft_nudge' && (
               <SoftNudgeToast
@@ -1613,7 +1967,9 @@ export default defineContentScript({
                 intent={runtimeState.session.intent}
                 reason={activeIntervention.reason}
                 countdownSec={activeIntervention.countdownSec}
-                offsetBelowTopRightPill={activePillCorner === 'top-right'}
+                offsetBelowTopRightPill={
+                  showStatusPill && activePillCorner === 'top-right'
+                }
                 onBackToWork={handleBackToWork}
                 onWhitelist={handleWhitelistCurrentPage}
                 onExpired={handleSoftNudgeExpired}
@@ -1625,7 +1981,7 @@ export default defineContentScript({
                 }}
               />
             )}
-          {showFocusingUi &&
+          {showFocusingIntervention &&
             runtimeState.session &&
             activeIntervention.kind === 'fullscreen_shield' && (
               <FullscreenShield
@@ -1652,42 +2008,36 @@ export default defineContentScript({
               onClose={handleCloseWrapUp}
             />
           )}
-          {intentCard.open &&
-            wrapUpSession === null &&
-            activeIntervention.kind !== 'fullscreen_shield' && (
-              <IntentCard
-                source={intentCard.source}
-                mode={isSwitchShortcut ? 'switch' : 'start'}
-                matchedDomain={intentCard.matchedDomain}
-                initialIntent={
-                  isSwitchShortcut && runtimeState.session
-                    ? runtimeState.session.intent
-                    : ''
-                }
-                suggestions={suggestions}
-                onStartFocus={handleStartFocus}
-                onSwitchIntent={handleSwitchIntent}
-                onStartLeisure={handleStartLeisure}
-                onDismiss={handleDismissIntentCard}
-                onShortcutToggle={handleShortcutToggle}
-              />
-            )}
+          {showIntentCard && (
+            <IntentCard
+              source={intentCard.source}
+              mode={intentCardMode}
+              matchedDomain={intentCard.matchedDomain}
+              initialIntent={
+                isSwitchShortcut && runtimeState.session
+                  ? runtimeState.session.intent
+                  : ''
+              }
+              currentPageSuggestion={currentPageSuggestion}
+              suggestions={suggestions}
+              onStartFocus={handleStartFocus}
+              onSwitchIntent={handleSwitchIntent}
+              onStartLeisure={handleStartLeisure}
+              onDismiss={handleDismissIntentCard}
+              onShortcutToggle={handleShortcutToggle}
+            />
+          )}
         </React.StrictMode>,
       );
     };
 
     const computeShouldMount = (): boolean => {
-      if (ctx.isInvalid) return false;
-
-      const showFocusingUi =
-        runtimeState.mode === 'focusing' &&
-        Boolean(runtimeState.session) &&
-        !isCurrentPagePrivacy &&
-        wrapUpSession === null;
+      if (ctx.isInvalid || isCurrentPagePrivacy) return false;
 
       return (
-        showFocusingUi ||
-        intentCard.open ||
+        computeShouldShowStatusPill() ||
+        computeShouldShowFocusingIntervention() ||
+        computeShouldShowIntentCard() ||
         (wrapUpSession !== null && !isCurrentPagePrivacy)
       );
     };
@@ -1829,23 +2179,33 @@ export default defineContentScript({
       }
 
       // 其他标签页或 Popup 已进入专注/休闲态或已切换意图时，自动关闭当前打开的意图声明卡片
-      if (nextState.mode !== 'idle' && intentCard.open) {
-        if (
-          intentCard.source === 'high_risk_idle' ||
-          intentCard.source === 'startup' ||
-          previousMode !== nextState.mode ||
-          previousIntent !== nextState.session?.intent
-        ) {
-          intentCard = { ...intentCard, open: false };
+      if (nextState.mode !== 'idle') {
+        idlePromptSeq += 1;
+        inFlightIdlePromptUrl = null;
+        if (intentCard.open) {
+          if (
+            intentCard.source === 'high_risk_idle' ||
+            intentCard.source === 'startup' ||
+            intentCard.source === 'pill' ||
+            previousMode !== nextState.mode ||
+            previousIntent !== nextState.session?.intent
+          ) {
+            intentCard = { ...intentCard, open: false };
+          }
         }
       }
 
       if (nextState.mode !== 'focusing' || !nextState.session) {
         pillOverride = null;
         activeIntervention = { kind: 'none' };
-        isCurrentPagePrivacy = false;
         checkedRouteKeys.clear();
         stopAllDetection();
+        if (isPrivacyUrl(window.location.href, settings.customPrivacyRules)) {
+          enterPrivacyPassThrough();
+          return;
+        }
+        isCurrentPagePrivacy = false;
+        ensureUrlPollRunning();
         scheduleUiSync();
         return;
       }
@@ -1901,20 +2261,86 @@ export default defineContentScript({
       }
     };
 
-    const checkAndOpenIdlePrompt = async () => {
+    const isIdlePromptBlockedByGate = (): boolean =>
+      wrapUpSession !== null || activeIntervention.kind === 'fullscreen_shield';
+
+    const checkAndOpenIdlePrompt = async (
+      recheckDepth: number = 0,
+    ): Promise<void> => {
+      const requestUrl = window.location.href;
       if (
         ctx.isInvalid ||
         runtimeState.mode !== 'idle' ||
-        wrapUpSession !== null
+        isIdlePromptBlockedByGate() ||
+        isCurrentPagePrivacy ||
+        isPrivacyUrl(requestUrl, settings.customPrivacyRules)
       ) {
         return;
       }
 
-      const checkRes = await sendBackgroundMessage({
-        type: 'CHECK_IDLE_HIGH_RISK',
-        payload: { url: window.location.href },
-      });
-      if (ctx.isInvalid || !checkRes.ok || runtimeState.mode !== 'idle') {
+      if (
+        inFlightIdlePromptCount > 0 &&
+        inFlightIdlePromptUrl === requestUrl
+      ) {
+        return;
+      }
+
+      const seq = ++idlePromptSeq;
+      inFlightIdlePromptCount += 1;
+      inFlightIdlePromptUrl = requestUrl;
+
+      let checkRes: Awaited<
+        ReturnType<typeof sendBackgroundMessage<'CHECK_IDLE_HIGH_RISK'>>
+      >;
+      try {
+        checkRes = await sendBackgroundMessage({
+          type: 'CHECK_IDLE_HIGH_RISK',
+          payload: { url: requestUrl },
+        });
+      } catch {
+        return;
+      } finally {
+        inFlightIdlePromptCount = Math.max(0, inFlightIdlePromptCount - 1);
+        if (seq === idlePromptSeq) {
+          inFlightIdlePromptUrl = null;
+        }
+      }
+
+      if (ctx.isInvalid || seq !== idlePromptSeq) {
+        return;
+      }
+
+      const latestUrl = window.location.href;
+      if (isPrivacyUrl(latestUrl, settings.customPrivacyRules)) {
+        enterPrivacyPassThrough();
+        return;
+      }
+
+      // 在途期间又发生了 SPA 跳转且尚未发起新检查：针对当前最新 URL 递归补查一次（带最大深度保护）
+      if (latestUrl !== requestUrl) {
+        if (
+          recheckDepth < MAX_IDLE_PROMPT_RECHECK_DEPTH &&
+          runtimeState.mode === 'idle' &&
+          !isCurrentPagePrivacy &&
+          !intentCard.open &&
+          !isIdlePromptBlockedByGate()
+        ) {
+          await checkAndOpenIdlePrompt(recheckDepth + 1);
+        }
+        return;
+      }
+
+      if (
+        !checkRes.ok ||
+        runtimeState.mode !== 'idle' ||
+        isIdlePromptBlockedByGate() ||
+        isCurrentPagePrivacy
+      ) {
+        return;
+      }
+
+      // 保持已有 high_risk_idle 强制门禁优先级不被覆盖
+      if (intentCard.open && intentCard.source === 'high_risk_idle') {
         return;
       }
 
@@ -1931,7 +2357,10 @@ export default defineContentScript({
         return;
       }
 
-      if (checkRes.data.shouldPromptIntent) {
+      if (
+        checkRes.data.shouldPromptIntent &&
+        !(intentCard.open && intentCard.source === 'startup')
+      ) {
         intentCard = {
           open: true,
           source: 'high_risk_idle',
@@ -1951,19 +2380,30 @@ export default defineContentScript({
         }
         return;
       }
+      if (window.location.href !== trackedRawUrl) {
+        handleUrlChangeDetected();
+        return;
+      }
       if (runtimeState.mode === 'focusing' && runtimeState.session) {
-        if (window.location.href !== trackedRawUrl) {
-          handleUrlChangeDetected();
-        }
         return;
       }
       if (
+        !isCurrentPagePrivacy &&
         runtimeState.mode === 'idle' &&
         runtimeState.pendingStartupPrompt &&
         !intentCard.open
       ) {
         void checkAndOpenIdlePrompt();
       }
+    };
+
+    const handleFullscreenChange = () => {
+      const nextFullscreen = readDocumentIsFullscreen();
+      if (nextFullscreen === isFullscreen) {
+        return;
+      }
+      isFullscreen = nextFullscreen;
+      scheduleUiSync();
     };
 
     const handleShortcutCaptureKeyDown = (event: KeyboardEvent) => {
@@ -1984,6 +2424,8 @@ export default defineContentScript({
     window.addEventListener('hashchange', handleUrlChangeDetected);
     window.addEventListener('yt-navigate-finish', handleUrlChangeDetected);
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
     document.addEventListener('focusin', handleHostUserInput, true);
     document.addEventListener('input', handleHostUserInput, true);
     document.addEventListener('keydown', handleHostUserInput, true);
@@ -1996,24 +2438,54 @@ export default defineContentScript({
 
     const unsubSettings = onUserSettingsChanged((next) => {
       const prevPrivacyRules = settings.customPrivacyRules;
-      settings = next;
+      // 即便本 Tab 当前存在同字段在途写入，也必须先将已确认持久化基线同步为最新存储值，同时保留当前在途乐观展示
+      confirmedPillCorner = next.preferences.pillCorner ?? 'bottom-right';
+      confirmedPillCollapsed = Boolean(next.preferences.pillCollapsed);
+      if (inFlightCornerSeq === 0) {
+        cornerRenderRevision += 1;
+      }
+      settings = {
+        ...next,
+        preferences: {
+          ...next.preferences,
+          ...(inFlightCornerSeq > 0
+            ? { pillCorner: settings.preferences.pillCorner }
+            : {}),
+          ...(inFlightCollapsedSeq > 0
+            ? { pillCollapsed: settings.preferences.pillCollapsed }
+            : {}),
+        },
+      };
 
-      if (runtimeState.mode === 'focusing' && runtimeState.session) {
-        const nextIsPrivacy = isPrivacyUrl(
-          window.location.href,
-          next.customPrivacyRules,
-        );
-        if (nextIsPrivacy) {
-          enterPrivacyPassThrough();
+      const nextIsPrivacy = isPrivacyUrl(
+        window.location.href,
+        next.customPrivacyRules,
+      );
+      if (nextIsPrivacy) {
+        enterPrivacyPassThrough();
+        return;
+      }
+
+      if (isCurrentPagePrivacy && prevPrivacyRules !== next.customPrivacyRules) {
+        isCurrentPagePrivacy = false;
+        ensureUrlPollRunning();
+        if (
+          runtimeState.mode === 'focusing' &&
+          runtimeState.session &&
+          document.visibilityState === 'visible'
+        ) {
+          evaluateFocusingRoute({ trigger: 'settings_change' });
           return;
         }
-        if (isCurrentPagePrivacy && prevPrivacyRules !== next.customPrivacyRules) {
-          isCurrentPagePrivacy = false;
-          if (document.visibilityState === 'visible') {
-            evaluateFocusingRoute({ trigger: 'settings_change' });
-            return;
-          }
+        if (runtimeState.mode === 'idle') {
+          void checkAndOpenIdlePrompt();
         }
+      }
+
+      if (shouldKeepUrlPollActive()) {
+        ensureUrlPollRunning();
+      } else {
+        clearUrlPoll();
       }
 
       scheduleUiSync();
@@ -2041,6 +2513,9 @@ export default defineContentScript({
           break;
         }
         case 'UI_OPEN_INTENT_CARD': {
+          if (window.location.href !== trackedRawUrl) {
+            handleUrlChangeDetected();
+          }
           if (
             isCurrentPagePrivacy ||
             isPrivacyUrl(window.location.href, settings.customPrivacyRules)
@@ -2060,7 +2535,9 @@ export default defineContentScript({
           }
           if (
             intentCard.open &&
-            intentCard.source === 'high_risk_idle' &&
+            (intentCard.source === 'high_risk_idle' ||
+              (intentCard.source === 'startup' &&
+                message.payload.source !== 'high_risk_idle')) &&
             runtimeState.mode === 'idle'
           ) {
             scheduleUiSync();
@@ -2176,6 +2653,8 @@ export default defineContentScript({
           }
           activeIntervention = { kind: 'none' };
           pillOverride = null;
+          idlePromptSeq += 1;
+          inFlightIdlePromptUrl = null;
           intentCard = { ...intentCard, open: false };
           stopAllDetection();
           if (wrapUpSession?.id !== message.payload.session.id) {
@@ -2187,22 +2666,39 @@ export default defineContentScript({
           return false;
         }
         case 'UI_TRIGGER_PAGE_CHECK': {
-          if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
-            return;
-          }
           if (message.payload.reason === 'history_state_updated') {
             if (window.location.href !== trackedRawUrl) {
               handleUrlChangeDetected();
-            } else if (
+              return;
+            }
+            if (
               isPrivacyUrl(window.location.href, settings.customPrivacyRules)
             ) {
-              enterPrivacyPassThrough();
+              if (!isCurrentPagePrivacy) {
+                enterPrivacyPassThrough();
+              }
+              return;
+            }
+            if (isCurrentPagePrivacy) {
+              isCurrentPagePrivacy = false;
+              ensureUrlPollRunning();
+              if (runtimeState.mode === 'focusing' && runtimeState.session) {
+                evaluateFocusingRoute({ trigger: 'spa_nav' });
+              } else {
+                scheduleUiSync();
+                if (runtimeState.mode === 'idle') {
+                  void checkAndOpenIdlePrompt();
+                }
+              }
             }
             return;
           }
           // reason === 'tab_activated'
           if (window.location.href !== trackedRawUrl) {
             handleUrlChangeDetected();
+            return;
+          }
+          if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
             return;
           }
           evaluateFocusingRoute({ trigger: 'tab_activated' });
@@ -2217,13 +2713,21 @@ export default defineContentScript({
 
     ctx.onInvalidated(() => {
       mountGeneration += 1;
+      idlePromptSeq += 1;
+      inFlightIdlePromptUrl = null;
       checkedRouteKeys.clear();
       stopAllDetection();
+      clearUrlPoll();
       window.removeEventListener('keydown', handleShortcutCaptureKeyDown, true);
       window.removeEventListener('popstate', handleUrlChangeDetected);
       window.removeEventListener('hashchange', handleUrlChangeDetected);
       window.removeEventListener('yt-navigate-finish', handleUrlChangeDetected);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener(
+        'webkitfullscreenchange',
+        handleFullscreenChange,
+      );
       document.removeEventListener('focusin', handleHostUserInput, true);
       document.removeEventListener('input', handleHostUserInput, true);
       document.removeEventListener('keydown', handleHostUserInput, true);
@@ -2251,20 +2755,31 @@ export default defineContentScript({
       if (stateRes.ok) {
         runtimeState = stateRes.data.runtimeState;
         settings = stateRes.data.settings;
+        confirmedPillCorner =
+          settings.preferences.pillCorner ?? 'bottom-right';
+        confirmedPillCollapsed = Boolean(settings.preferences.pillCollapsed);
       }
 
+      // Layer 1 隐私红线前置总开关：命中内置或自定义隐私规则时，无论 always_on 与否均强制零挂载、零正文读取、零检测请求
+      if (isPrivacyUrl(window.location.href, settings.customPrivacyRules)) {
+        enterPrivacyPassThrough();
+        return;
+      }
+
+      isCurrentPagePrivacy = false;
+      isFullscreen = readDocumentIsFullscreen();
+
       if (runtimeState.mode === 'focusing' && runtimeState.session) {
-        if (isPrivacyUrl(window.location.href, settings.customPrivacyRules)) {
-          enterPrivacyPassThrough();
-          return;
-        }
         if (document.visibilityState === 'visible') {
           evaluateFocusingRoute({ trigger: 'init' });
         } else {
+          ensureUrlPollRunning();
           scheduleUiSync();
         }
         return;
       }
+
+      ensureUrlPollRunning();
 
       if (runtimeState.mode === 'idle') {
         await checkAndOpenIdlePrompt();

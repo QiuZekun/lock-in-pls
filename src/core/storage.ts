@@ -12,6 +12,7 @@ import type {
   HighRiskSiteRule,
   OnTrackRef,
   PillCorner,
+  PillVisibilityMode,
   RuntimeMode,
   RuntimeState,
   SessionLog,
@@ -32,6 +33,10 @@ const VALID_PILL_CORNERS = new Set<PillCorner>([
   'top-right',
   'bottom-left',
   'bottom-right',
+]);
+const VALID_PILL_VISIBILITY_MODES = new Set<PillVisibilityMode>([
+  'always_on',
+  'focus_only',
 ]);
 const VALID_STARTUP_PROMPT_MODES = new Set<StartupPromptMode>([
   'off',
@@ -182,16 +187,55 @@ export function mergeUserSettings(
         typeof rawPrefs.enableWrapUp === 'boolean'
           ? rawPrefs.enableWrapUp
           : base.preferences.enableWrapUp,
-      pillCorner: VALID_PILL_CORNERS.has(rawPrefs.pillCorner as PillCorner)
-        ? (rawPrefs.pillCorner as PillCorner)
-        : (base.preferences.pillCorner ?? 'bottom-right'),
-      startupPromptMode: VALID_STARTUP_PROMPT_MODES.has(
-        rawPrefs.startupPromptMode as StartupPromptMode,
-      )
-        ? (rawPrefs.startupPromptMode as StartupPromptMode)
-        : (base.preferences.startupPromptMode ?? 'first_web_page'),
+      pillCorner:
+        rawPrefs.pillCorner === undefined
+          ? VALID_PILL_CORNERS.has(base.preferences.pillCorner as PillCorner)
+            ? (base.preferences.pillCorner as PillCorner)
+            : 'bottom-right'
+          : VALID_PILL_CORNERS.has(rawPrefs.pillCorner as PillCorner)
+            ? (rawPrefs.pillCorner as PillCorner)
+            : 'bottom-right',
+      pillVisibilityMode:
+        rawPrefs.pillVisibilityMode === undefined
+          ? VALID_PILL_VISIBILITY_MODES.has(
+              base.preferences.pillVisibilityMode as PillVisibilityMode,
+            )
+            ? base.preferences.pillVisibilityMode
+            : 'always_on'
+          : VALID_PILL_VISIBILITY_MODES.has(
+                rawPrefs.pillVisibilityMode as PillVisibilityMode,
+              )
+            ? (rawPrefs.pillVisibilityMode as PillVisibilityMode)
+            : 'always_on',
+      pillCollapsed:
+        rawPrefs.pillCollapsed === undefined
+          ? typeof base.preferences.pillCollapsed === 'boolean'
+            ? base.preferences.pillCollapsed
+            : false
+          : typeof rawPrefs.pillCollapsed === 'boolean'
+            ? rawPrefs.pillCollapsed
+            : false,
+      startupPromptMode:
+        rawPrefs.startupPromptMode === undefined
+          ? VALID_STARTUP_PROMPT_MODES.has(
+              base.preferences.startupPromptMode as StartupPromptMode,
+            )
+            ? base.preferences.startupPromptMode
+            : 'first_web_page'
+          : VALID_STARTUP_PROMPT_MODES.has(
+                rawPrefs.startupPromptMode as StartupPromptMode,
+              )
+            ? (rawPrefs.startupPromptMode as StartupPromptMode)
+            : 'first_web_page',
     },
   };
+}
+
+/**
+ * 将原始存储数据标准化为合法完整的 UserSettings（兼容旧版缺省字段与非法值回退默认）
+ */
+export function normalizeUserSettings(raw: unknown): UserSettings {
+  return mergeUserSettings(raw, DEFAULT_USER_SETTINGS);
 }
 
 function cloneSessionState(raw: Record<string, unknown>): SessionState | undefined {

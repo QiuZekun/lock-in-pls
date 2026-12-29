@@ -12,12 +12,16 @@ import {
   enqueuePendingWrapUp,
   evaluatePageCheck,
   getStateSnapshot,
+  HAD_ZERO_NORMAL_WINDOWS_SESSION_KEY,
   handleBrowserStartup,
   handleSessionAlarm,
+  handleWindowCreated,
+  handleWindowRemoved,
   MAX_STARTUP_PAGE_RETRY_ATTEMPTS,
   reconcileExpiredState,
   removePendingWrapUpById,
   retryPendingStartupPageIfNeeded,
+  STARTUP_PAGE_RETRY_COALESCE_MS,
   STARTUP_PAGE_RETRY_SESSION_KEY,
   startFocus,
   startLeisure,
@@ -228,7 +232,28 @@ function installMockChromeEnv() {
     ),
   };
 
+  type MockWindowType = NonNullable<chrome.windows.Window['type']>;
+  let openWindows: Array<{ id: number; type: MockWindowType }> = [
+    { id: 1, type: 'normal' },
+  ];
+
   const windowsApi = {
+    get: vi.fn(async (windowId: number) => {
+      const found = openWindows.find((w) => w.id === windowId);
+      if (!found) {
+        throw new Error(`No window with id: ${windowId}`);
+      }
+      return { ...found };
+    }),
+    getAll: vi.fn(
+      async (getInfo?: { windowTypes?: MockWindowType[] }) => {
+        if (getInfo?.windowTypes && getInfo.windowTypes.length > 0) {
+          const allowed = new Set(getInfo.windowTypes);
+          return openWindows.filter((w) => allowed.has(w.type));
+        }
+        return [...openWindows];
+      },
+    ),
     update: vi.fn(
       async (windowId: number, updateInfo: { focused?: boolean }) => {
         if (updateInfo.focused) {
@@ -263,6 +288,11 @@ function installMockChromeEnv() {
     windowsApi,
     setActiveTabs: (tabs: chrome.tabs.Tab[]) => {
       activeTabs = tabs;
+    },
+    setOpenWindows: (
+      wins: Array<{ id: number; type: MockWindowType }>,
+    ) => {
+      openWindows = wins;
     },
     setCurrentWindowId: (windowId: number) => {
       currentWindowId = windowId;
@@ -2491,6 +2521,570 @@ describe('Phase 1 session-engine & BYOK connection probe', () => {
       const nextColdBoot = await worker4.handleBrowserStartup(t0 + 60_000);
       expect(nextColdBoot.openedStartupPage).toBe(true);
       expect(sessionStore[STARTUP_PAGE_RETRY_SESSION_KEY]).toBe(0);
+    });
+
+    it('[Phase 8.6] treats macOS zero-normal-window reopen as a fresh browser startup (across SW restarts via storage.session & in-memory fallback) while ignoring focusing / leisure / off / popup windows', async () => {
+      const t0 = 1_700_800_000_000;
+
+      const sessionStore: Record<string, unknown> = {};
+      (
+        globalThis.chrome.storage as unknown as {
+          session?: unknown;
+        }
+      ).session = {
+        get: vi.fn(async (keys?: string | string[] | null) => {
+          if (!keys) return structuredClone(sessionStore);
+          const list = Array.isArray(keys) ? keys : [keys];
+          const picked: Record<string, unknown> = {};
+          for (const k of list) {
+            if (k in sessionStore) picked[k] = structuredClone(sessionStore[k]);
+          }
+          return picked;
+        }),
+        set: vi.fn(async (items: Record<string, unknown>) => {
+          for (const [k, v] of Object.entries(items)) {
+            sessionStore[k] = structuredClone(v);
+          }
+        }),
+      };
+
+      // 1. Closing 1st window while another normal window remains -> hadZeroNormalWindows stays false
+      env.setOpenWindows([{ id: 2, type: 'normal' }]);
+      const stillOneWin = await handleWindowRemoved(1);
+      expect(stillOneWin.hadZeroNormalWindows).toBe(false);
+
+      const secondWinOpen = await handleWindowCreated(
+        { type: 'normal' },
+        t0 + 500,
+      );
+      expect(secondWinOpen.triggeredZeroWindowStartup).toBe(false);
+      expect((await getRuntimeState()).pendingStartupPrompt).toBeUndefined();
+
+      // 2. Closing the LAST normal window on macOS (only a devtools/popup window or 0 windows left) -> persists hadZeroNormalWindows = true
+      env.setOpenWindows([{ id: 99, type: 'devtools' }]);
+      const zeroNormalRes = await handleWindowRemoved(2);
+      expect(zeroNormalRes.hadZeroNormalWindows).toBe(true);
+      expect(sessionStore[HAD_ZERO_NORMAL_WINDOWS_SESSION_KEY]).toBe(true);
+
+      // Simulate MV3 Service Worker idle termination while 0 normal windows are open
+      vi.resetModules();
+      const reopenedWorker = await import('../src/core/session-engine');
+
+      // Opening a non-normal popup window MUST NOT consume hadZeroNormalWindows or trigger startup prompt
+      const popupWinRes = await reopenedWorker.handleWindowCreated(
+        { type: 'popup' },
+        t0 + 5_000,
+      );
+      expect(popupWinRes.triggeredZeroWindowStartup).toBe(false);
+      expect(sessionStore[HAD_ZERO_NORMAL_WINDOWS_SESSION_KEY]).toBe(true);
+
+      // Opening a new normal window from macOS Dock consumes hadZeroNormalWindows and sets pendingStartupPrompt = true!
+      env.setOpenWindows([{ id: 3, type: 'normal' }]);
+      env.setActiveTabs([]);
+      const dockReopenRes = await reopenedWorker.handleWindowCreated(
+        { type: 'normal' },
+        t0 + 10_000,
+      );
+      expect(dockReopenRes.triggeredZeroWindowStartup).toBe(true);
+      expect(sessionStore[HAD_ZERO_NORMAL_WINDOWS_SESSION_KEY]).toBe(false);
+      expect((await getRuntimeState()).pendingStartupPrompt).toBe(true);
+
+      // Subsequent Cmd+N normal window while browser already has windows does NOT re-trigger
+      await reopenedWorker.dismissStartupPrompt(t0 + 11_000);
+      expect((await getRuntimeState()).pendingStartupPrompt).toBeUndefined();
+      const cmdNRes = await reopenedWorker.handleWindowCreated(
+        { type: 'normal' },
+        t0 + 12_000,
+      );
+      expect(cmdNRes.triggeredZeroWindowStartup).toBe(false);
+      expect((await getRuntimeState()).pendingStartupPrompt).toBeUndefined();
+
+      // 3. Focusing mode, Leisure mode, and startupPromptMode === 'off' MUST NOT mis-trigger pendingStartupPrompt on zero-window reopen
+      await reopenedWorker.startFocus('专注写论文', 30, t0 + 20_000);
+      env.setOpenWindows([]);
+      await reopenedWorker.handleWindowRemoved(3);
+      env.setOpenWindows([{ id: 4, type: 'normal' }]);
+      const focusingReopen = await reopenedWorker.handleWindowCreated(
+        { type: 'normal' },
+        t0 + 25_000,
+      );
+      expect(focusingReopen.triggeredZeroWindowStartup).toBe(true);
+      expect(focusingReopen.startupResult?.runtimeState.mode).toBe('focusing');
+      expect(
+        focusingReopen.startupResult?.runtimeState.pendingStartupPrompt,
+      ).toBeUndefined();
+
+      await reopenedWorker.startLeisure({ durationMin: 20 }, t0 + 30_000);
+      env.setOpenWindows([]);
+      await reopenedWorker.handleWindowRemoved(4);
+      env.setOpenWindows([{ id: 5, type: 'normal' }]);
+      const leisureReopen = await reopenedWorker.handleWindowCreated(
+        { type: 'normal' },
+        t0 + 35_000,
+      );
+      expect(leisureReopen.triggeredZeroWindowStartup).toBe(true);
+      expect(leisureReopen.startupResult?.runtimeState.mode).toBe('leisure');
+      expect(
+        leisureReopen.startupResult?.runtimeState.pendingStartupPrompt,
+      ).toBeUndefined();
+
+      await reopenedWorker.endLeisure(t0 + 40_000);
+      await updateUserSettings({
+        preferences: { startupPromptMode: 'off' },
+      });
+      env.setOpenWindows([]);
+      await reopenedWorker.handleWindowRemoved(5);
+      env.setOpenWindows([{ id: 6, type: 'normal' }]);
+      const offReopen = await reopenedWorker.handleWindowCreated(
+        { type: 'normal' },
+        t0 + 45_000,
+      );
+      expect(offReopen.triggeredZeroWindowStartup).toBe(true);
+      expect(
+        offReopen.startupResult?.runtimeState.pendingStartupPrompt,
+      ).toBeUndefined();
+
+      // 4. Fallback without chrome.storage.session also works cleanly in startup_page mode
+      delete (
+        globalThis.chrome.storage as unknown as {
+          session?: unknown;
+        }
+      ).session;
+      await updateUserSettings({
+        preferences: { startupPromptMode: 'startup_page' },
+      });
+      env.tabsApi.create.mockClear();
+      env.setOpenWindows([]);
+      await reopenedWorker.handleWindowRemoved(6);
+      env.setOpenWindows([{ id: 7, type: 'normal' }]);
+      const fallbackStartupPageReopen = await reopenedWorker.handleWindowCreated(
+        undefined,
+        t0 + 50_000,
+      );
+      expect(fallbackStartupPageReopen.triggeredZeroWindowStartup).toBe(true);
+      expect(
+        fallbackStartupPageReopen.startupResult?.openedStartupPage,
+      ).toBe(true);
+      expect(env.tabsApi.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('[M2-01 Background] dispatches history_state_updated route notifications across idle, leisure, and focusing modes for top-frame http(s) tabs while ignoring subframes', async () => {
+      let onHistoryStateUpdatedListener:
+        | ((details: { tabId: number; frameId: number; url: string }) => void)
+        | undefined;
+
+      const chromeMock = globalThis.chrome as unknown as {
+        tabs: Record<string, unknown>;
+        webNavigation: Record<string, unknown>;
+        runtime: Record<string, unknown>;
+        alarms: Record<string, unknown>;
+        commands: Record<string, unknown>;
+      };
+      chromeMock.tabs.onUpdated = { addListener: vi.fn() };
+      chromeMock.tabs.onRemoved = { addListener: vi.fn() };
+      chromeMock.tabs.onCreated = { addListener: vi.fn() };
+      chromeMock.tabs.onActivated = { addListener: vi.fn() };
+      chromeMock.webNavigation = {
+        onCommitted: { addListener: vi.fn() },
+        onHistoryStateUpdated: {
+          addListener: vi.fn(
+            (
+              fn: (details: {
+                tabId: number;
+                frameId: number;
+                url: string;
+              }) => void,
+            ) => {
+              onHistoryStateUpdatedListener = fn;
+            },
+          ),
+        },
+      };
+      chromeMock.runtime.onInstalled = { addListener: vi.fn() };
+      chromeMock.runtime.onStartup = { addListener: vi.fn() };
+      chromeMock.runtime.onMessage = { addListener: vi.fn() };
+      chromeMock.alarms.onAlarm = { addListener: vi.fn() };
+      chromeMock.commands = { onCommand: { addListener: vi.fn() } };
+
+      (
+        globalThis as typeof globalThis & {
+          defineBackground?: (fn: () => void) => () => void;
+        }
+      ).defineBackground = (fn) => fn;
+
+      const bgMod = await import('../entrypoints/background');
+      (bgMod.default as unknown as () => void)();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(onHistoryStateUpdatedListener).toBeTypeOf('function');
+      env.tabsApi.sendMessage.mockClear();
+
+      // 1. idle mode: notifies tab on SPA transition into /login AND out of /login
+      expect((await getRuntimeState()).mode).toBe('idle');
+      onHistoryStateUpdatedListener!({
+        tabId: 51,
+        frameId: 0,
+        url: 'https://github.com/login',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(env.tabsApi.sendMessage).toHaveBeenCalledWith(51, {
+        type: 'UI_TRIGGER_PAGE_CHECK',
+        payload: {
+          reason: 'history_state_updated',
+          url: 'https://github.com/login',
+        },
+      });
+
+      // Subframe (frameId !== 0) is strictly ignored
+      env.tabsApi.sendMessage.mockClear();
+      onHistoryStateUpdatedListener!({
+        tabId: 51,
+        frameId: 1,
+        url: 'https://github.com/explore',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(env.tabsApi.sendMessage).not.toHaveBeenCalled();
+
+      // 2. leisure mode: also notifies tab on SPA history state updates
+      await startLeisure(20);
+      env.tabsApi.sendMessage.mockClear();
+      onHistoryStateUpdatedListener!({
+        tabId: 51,
+        frameId: 0,
+        url: 'https://github.com/explore',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(env.tabsApi.sendMessage).toHaveBeenCalledWith(51, {
+        type: 'UI_TRIGGER_PAGE_CHECK',
+        payload: {
+          reason: 'history_state_updated',
+          url: 'https://github.com/explore',
+        },
+      });
+
+      // 3. focusing mode: continues to notify tab as well
+      await startFocus('看 WXT 源码', 25);
+      env.tabsApi.sendMessage.mockClear();
+      onHistoryStateUpdatedListener!({
+        tabId: 51,
+        frameId: 0,
+        url: 'https://github.com/wxt-dev/wxt',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(env.tabsApi.sendMessage).toHaveBeenCalledWith(51, {
+        type: 'UI_TRIGGER_PAGE_CHECK',
+        payload: {
+          reason: 'history_state_updated',
+          url: 'https://github.com/wxt-dev/wxt',
+        },
+      });
+    });
+
+    it('[M2-02] suppresses startup prompt on popup / non-normal windows while preserving pendingStartupPrompt for the next normal window and keeping high-risk idle gate intact', async () => {
+      const t0 = 1_701_000_000_000;
+      await updateUserSettings({
+        preferences: { startupPromptMode: 'first_web_page' },
+      });
+      env.setActiveTabs([]);
+      await handleBrowserStartup(t0);
+      expect((await getRuntimeState()).pendingStartupPrompt).toBe(true);
+
+      // Direct engine test: isNormalWindow === false
+      const popupEngineCheck = await checkIdleHighRisk(
+        'https://www.bilibili.com/video/BV1popup',
+        { isNormalWindow: false, now: t0 + 1_000 },
+      );
+      expect(popupEngineCheck.shouldPromptStartup).toBe(false);
+      expect(popupEngineCheck.shouldPromptIntent).toBe(true);
+      expect(popupEngineCheck.matchedDomain).toBe('bilibili.com');
+      expect((await getRuntimeState()).pendingStartupPrompt).toBe(true);
+
+      // Full Background CHECK_IDLE_HIGH_RISK handler verification via chrome.windows.get
+      const bgMod = await import('../entrypoints/background');
+      env.setOpenWindows([
+        { id: 1, type: 'normal' },
+        { id: 20, type: 'popup' },
+        { id: 21, type: 'app' },
+        { id: 22, type: 'panel' },
+        { id: 23, type: 'devtools' },
+      ]);
+
+      for (const nonNormalWinId of [20, 21, 22, 23]) {
+        const res = (await bgMod.dispatchBackgroundRequest(
+          {
+            type: 'CHECK_IDLE_HIGH_RISK',
+            payload: { url: 'https://developer.mozilla.org/en-US/docs/Web' },
+          },
+          {
+            tab: makeMockTab(
+              200 + nonNormalWinId,
+              'https://developer.mozilla.org/en-US/docs/Web',
+              true,
+            ) && {
+              ...makeMockTab(
+                200 + nonNormalWinId,
+                'https://developer.mozilla.org/en-US/docs/Web',
+                true,
+              ),
+              windowId: nonNormalWinId,
+            },
+          } as chrome.runtime.MessageSender,
+        )) as {
+          shouldPromptIntent: boolean;
+          shouldPromptStartup?: boolean;
+          matchedDomain?: string;
+        };
+
+        expect(res.shouldPromptStartup).toBeUndefined();
+        expect(res.shouldPromptIntent).toBe(false);
+        expect((await getRuntimeState()).pendingStartupPrompt).toBe(true);
+      }
+
+      // High-risk domain opened inside a popup window STILL triggers high-risk idle gate, NOT startup card
+      const popupHighRiskRes = (await bgMod.dispatchBackgroundRequest(
+        {
+          type: 'CHECK_IDLE_HIGH_RISK',
+          payload: { url: 'https://www.youtube.com/watch?v=demo' },
+        },
+        {
+          tab: {
+            ...makeMockTab(299, 'https://www.youtube.com/watch?v=demo', true),
+            windowId: 20,
+          },
+        } as chrome.runtime.MessageSender,
+      )) as {
+        shouldPromptIntent: boolean;
+        shouldPromptStartup?: boolean;
+        matchedDomain?: string;
+      };
+      expect(popupHighRiskRes.shouldPromptStartup).toBeUndefined();
+      expect(popupHighRiskRes.shouldPromptIntent).toBe(true);
+      expect(popupHighRiskRes.matchedDomain).toBe('youtube.com');
+      expect((await getRuntimeState()).pendingStartupPrompt).toBe(true);
+
+      // Next ordinary web page in a NORMAL window (id: 1, type: 'normal') receives shouldPromptStartup: true!
+      const normalWinRes = (await bgMod.dispatchBackgroundRequest(
+        {
+          type: 'CHECK_IDLE_HIGH_RISK',
+          payload: { url: 'https://developer.mozilla.org/en-US/docs/Web' },
+        },
+        {
+          tab: {
+            ...makeMockTab(
+              101,
+              'https://developer.mozilla.org/en-US/docs/Web',
+              true,
+            ),
+            windowId: 1,
+          },
+        } as chrome.runtime.MessageSender,
+      )) as {
+        shouldPromptIntent: boolean;
+        shouldPromptStartup?: boolean;
+      };
+      expect(normalWinRes.shouldPromptStartup).toBe(true);
+    });
+
+    it('[M2-07] ignores popup / non-normal windows for startup page retry budget and coalesces rapid windowCreated + tabCreated + tabActivated bursts on the same normal window within 300ms', async () => {
+      const t0 = 1_702_000_000_000;
+      await updateUserSettings({
+        preferences: { startupPromptMode: 'startup_page' },
+      });
+
+      env.setOpenWindows([
+        { id: 10, type: 'normal' },
+        { id: 11, type: 'normal' },
+        { id: 30, type: 'popup' },
+        { id: 31, type: 'devtools' },
+      ]);
+      env.setActiveTabs([]);
+      env.tabsApi.create.mockRejectedValue(
+        new Error('Window still initializing'),
+      );
+
+      // Cold startup fails initial create (retryAttempts = 0, needsRetry = true)
+      const boot = await handleBrowserStartup(t0);
+      expect(boot.openedStartupPage).toBe(false);
+      expect(env.tabsApi.create).toHaveBeenCalledTimes(1);
+      env.tabsApi.create.mockClear();
+
+      // 1. Popup / non-normal windows firing windowCreated, tabCreated, or tabActivated MUST NOT consume retry budget!
+      const popupWinCreated = await handleWindowCreated(
+        { id: 30, type: 'popup' },
+        t0 + 50,
+      );
+      expect(popupWinCreated.triggeredZeroWindowStartup).toBe(false);
+      expect(popupWinCreated.retryResult).toBeUndefined();
+
+      const popupTabRetry = await retryPendingStartupPageIfNeeded(t0 + 60, {
+        windowId: 30,
+      });
+      expect(popupTabRetry.attempted).toBe(false);
+      expect(popupTabRetry.retryAttempts).toBe(0);
+      expect(popupTabRetry.remainingRetries).toBe(
+        MAX_STARTUP_PAGE_RETRY_ATTEMPTS,
+      );
+
+      const devtoolsTabRetry = await retryPendingStartupPageIfNeeded(t0 + 70, {
+        windowId: 31,
+        windowType: 'devtools',
+      });
+      expect(devtoolsTabRetry.attempted).toBe(false);
+      expect(devtoolsTabRetry.retryAttempts).toBe(0);
+      expect(env.tabsApi.create).not.toHaveBeenCalled();
+
+      // 2. Rapid burst on SAME normal window (id: 10) within < 300ms: windowCreated + tabCreated + tabActivated -> consumes ONLY 1 retry attempt!
+      const burstWinCreated = await handleWindowCreated(
+        { id: 10, type: 'normal' },
+        t0 + 100,
+      );
+      expect(burstWinCreated.retryResult?.attempted).toBe(true);
+      expect(burstWinCreated.retryResult?.retryAttempts).toBe(1);
+
+      const burstTabCreated = await retryPendingStartupPageIfNeeded(t0 + 120, {
+        windowId: 10,
+        windowType: 'normal',
+      });
+      expect(burstTabCreated.attempted).toBe(false);
+      expect(burstTabCreated.retryAttempts).toBe(1);
+
+      const burstTabActivated = await retryPendingStartupPageIfNeeded(
+        t0 + 150,
+        {
+          windowId: 10,
+          windowType: 'normal',
+        },
+      );
+      expect(burstTabActivated.attempted).toBe(false);
+      expect(burstTabActivated.retryAttempts).toBe(1);
+      expect(burstTabActivated.remainingRetries).toBe(2);
+      expect(env.tabsApi.create).toHaveBeenCalledTimes(1);
+
+      // 3. Another normal window (id: 11) within the same 300ms window is NOT blocked by window 10's dedup
+      const otherNormalWin = await retryPendingStartupPageIfNeeded(t0 + 200, {
+        windowId: 11,
+      });
+      expect(otherNormalWin.attempted).toBe(true);
+      expect(otherNormalWin.retryAttempts).toBe(2);
+      expect(env.tabsApi.create).toHaveBeenCalledTimes(2);
+
+      // 4. After >= 300ms (STARTUP_PAGE_RETRY_COALESCE_MS), window 10 can use the remaining 3rd retry and succeed
+      env.tabsApi.create.mockResolvedValueOnce(
+        makeMockTab(
+          801,
+          'chrome-extension://test-ext-id/startup-prompt.html',
+          true,
+        ),
+      );
+      const afterCoalesceWindow = await retryPendingStartupPageIfNeeded(
+        t0 + 100 + STARTUP_PAGE_RETRY_COALESCE_MS + 10,
+        { windowId: 10, windowType: 'normal' },
+      );
+      expect(afterCoalesceWindow.attempted).toBe(true);
+      expect(afterCoalesceWindow.openedStartupPage).toBe(true);
+      expect(afterCoalesceWindow.retryAttempts).toBe(3);
+
+      // 5. Real Background listeners (windows.onCreated + tabs.onCreated + tabs.onActivated):
+      //    popup window events are completely ignored, and normal window simultaneous burst consumes only 1 retry
+      env.tabsApi.create.mockReset();
+      env.tabsApi.create.mockRejectedValue(new Error('No window ready yet'));
+      env.setActiveTabs([]);
+
+      let onWinCreated:
+        | ((win: { id?: number; type?: 'normal' | 'popup' }) => void)
+        | undefined;
+      let onTabCreated: ((tab: { id?: number; windowId?: number }) => void) | undefined;
+      let onTabActivated:
+        | ((info: { tabId: number; windowId: number }) => void)
+        | undefined;
+
+      const chromeMock = globalThis.chrome as unknown as {
+        windows: Record<string, unknown>;
+        tabs: Record<string, unknown>;
+        webNavigation: Record<string, unknown>;
+        runtime: Record<string, unknown>;
+        alarms: Record<string, unknown>;
+        commands: Record<string, unknown>;
+      };
+      chromeMock.windows.onRemoved = { addListener: vi.fn() };
+      chromeMock.windows.onCreated = {
+        addListener: vi.fn(
+          (fn: (win: { id?: number; type?: 'normal' | 'popup' }) => void) => {
+            onWinCreated = fn;
+          },
+        ),
+      };
+      chromeMock.tabs.onCreated = {
+        addListener: vi.fn(
+          (fn: (tab: { id?: number; windowId?: number }) => void) => {
+            onTabCreated = fn;
+          },
+        ),
+      };
+      chromeMock.tabs.onActivated = {
+        addListener: vi.fn(
+          (fn: (info: { tabId: number; windowId: number }) => void) => {
+            onTabActivated = fn;
+          },
+        ),
+      };
+      chromeMock.tabs.onUpdated = { addListener: vi.fn() };
+      chromeMock.tabs.onRemoved = { addListener: vi.fn() };
+      chromeMock.webNavigation = {
+        onCommitted: { addListener: vi.fn() },
+        onHistoryStateUpdated: { addListener: vi.fn() },
+      };
+      chromeMock.runtime.onInstalled = { addListener: vi.fn() };
+      chromeMock.runtime.onStartup = { addListener: vi.fn() };
+      chromeMock.runtime.onMessage = { addListener: vi.fn() };
+      chromeMock.alarms.onAlarm = { addListener: vi.fn() };
+      chromeMock.commands = { onCommand: { addListener: vi.fn() } };
+
+      (
+        globalThis as typeof globalThis & {
+          defineBackground?: (fn: () => void) => () => void;
+        }
+      ).defineBackground = (fn) => fn;
+
+      const bgMod = await import('../entrypoints/background');
+      (bgMod.default as unknown as () => void)();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      await handleBrowserStartup(Date.now());
+      expect(env.tabsApi.create).toHaveBeenCalledTimes(1);
+      env.tabsApi.create.mockClear();
+
+      // Popup window (id: 30) triggers all 3 listeners -> ZERO tabs.create attempts
+      onWinCreated!({ id: 30, type: 'popup' });
+      onTabCreated!({ id: 901, windowId: 30 });
+      onTabActivated!({ tabId: 901, windowId: 30 });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(env.tabsApi.create).not.toHaveBeenCalled();
+
+      // Normal window (id: 10) triggers all 3 listeners simultaneously -> coalesced into ONLY 1 tabs.create attempt!
+      onWinCreated!({ id: 10, type: 'normal' });
+      onTabCreated!({ id: 902, windowId: 10 });
+      onTabActivated!({ tabId: 902, windowId: 10 });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(env.tabsApi.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('[M2-03] keeps package.json and wxt.config.ts manifest version unified at 1.1.0 from a single source of truth', async () => {
+      const pkg = (await import('../package.json')).default;
+      const wxtConfig = (await import('../wxt.config')).default;
+      const manifestObj =
+        typeof wxtConfig.manifest === 'function'
+          ? wxtConfig.manifest({
+              browser: 'chrome',
+              manifestVersion: 3,
+              mode: 'production',
+              command: 'build',
+            })
+          : wxtConfig.manifest;
+
+      expect(pkg.version).toBe('1.1.0');
+      expect((manifestObj as { version?: string })?.version).toBe(pkg.version);
+      expect((manifestObj as { version?: string })?.version).toBe('1.1.0');
     });
   });
 });

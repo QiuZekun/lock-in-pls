@@ -20,6 +20,12 @@ import {
   formatSnoozeButtonLabel,
 } from '../src/utils/time';
 
+(
+  globalThis as typeof globalThis & {
+    defineBackground?: (fn: () => void) => () => void;
+  }
+).defineBackground = (fn) => fn;
+
 type StorageChangeListener = (
   changes: Record<string, chrome.storage.StorageChange>,
   areaName: string,
@@ -1426,6 +1432,162 @@ describe('Phase 3 progressive interventions, smart fallback, whitelist & snooze'
       expect(shieldPullBack.strategy).toBe('switch_to_on_track_tab');
       expect(shieldPullBack.runtimeState.session?.nudgeCount).toBe(2);
       expect((await getRuntimeState()).session?.nudgeCount).toBe(2);
+    });
+  });
+
+  describe('[Phase 8.6] Initial on-track anchor registration on focus start', () => {
+    it('registers normal origin page (Moodle via pill/shortcut/Popup) as initial on-track anchor so immediate New Tab -> YouTube switches back to Moodle & closes YouTube tab without premature CHECK_PAGE', async () => {
+      const { dispatchBackgroundRequest } = await import(
+        '../entrypoints/background'
+      );
+
+      const moodleUrl =
+        'https://moodle.university.edu/course/view.php?id=101';
+      const youtubeEntertainmentUrl =
+        'https://www.youtube.com/watch?v=funnycat999';
+
+      // Case A: Started from Content Script StatusPill on Moodle Tab 10
+      env.seedTab(10, moodleUrl, 1, true);
+
+      const startRes = (await dispatchBackgroundRequest(
+        {
+          type: 'START_FOCUS',
+          payload: {
+            intent: '看 Moodle 第 5 周课件',
+            originSource: 'pill',
+          },
+        },
+        {
+          tab: { id: 10, url: moodleUrl, windowId: 1 } as chrome.tabs.Tab,
+        } as chrome.runtime.MessageSender,
+      )) as { runtimeState: Awaited<ReturnType<typeof getRuntimeState>> };
+
+      // Anchor fields populated immediately; passedUrlCache & onTrackRefs MUST stay empty!
+      expect(startRes.runtimeState.session?.lastOnTrackTabId).toBe(10);
+      expect(startRes.runtimeState.session?.tabLastOnTrackUrl).toEqual({
+        10: moodleUrl,
+      });
+      expect(
+        startRes.runtimeState.session?.tabLastOnTrackAt?.[10],
+      ).toEqual(expect.any(Number));
+      expect(startRes.runtimeState.session?.passedUrlCache).toEqual({});
+      expect(startRes.runtimeState.session?.onTrackRefs).toEqual([]);
+
+      // Before any CHECK_PAGE runs on Moodle Tab 10, user immediately opens New Tab (Tab 20 with chrome://newtab in backStack!) -> YouTube
+      env.seedTab(10, moodleUrl, 1, false);
+      env.seedTab(20, youtubeEntertainmentUrl, 1, true, ['chrome://newtab']);
+
+      stubLlmVerdict('off_track', '搞笑猫咪视频与看课件无关');
+      await evaluatePageCheck(20, {
+        url: youtubeEntertainmentUrl,
+        title: 'Funny Cat Compilation - YouTube',
+        pageType: 'content',
+        snippet: '搞笑宠物合集娱乐视频',
+      });
+
+      // Clicking "回到正事" MUST switch back to Moodle Tab 10 & close YouTube Tab 20 (NOT goBack to chrome://newtab!)
+      const pullBack = await backToWork(20, {
+        currentUrl: youtubeEntertainmentUrl,
+      });
+      expect(pullBack.strategy).toBe('switch_to_on_track_tab');
+      expect(pullBack.targetTabId).toBe(10);
+      expect(pullBack.targetUrl).toBe(moodleUrl);
+      expect(env.tabsApi.update).toHaveBeenCalledWith(10, { active: true });
+      expect(env.tabsApi.remove).toHaveBeenCalledWith(20);
+      expect(env.tabsApi.goBack).not.toHaveBeenCalled();
+
+      // Case B: Started from Toolbar Popup (no sender.tab) while Moodle Tab 10 is the active tab in currentWindow
+      env.seedTab(10, moodleUrl, 1, true);
+      const popupStartRes = (await dispatchBackgroundRequest(
+        {
+          type: 'START_FOCUS',
+          payload: {
+            intent: '复习信号与系统 Lecture 5',
+            originSource: 'popup',
+          },
+        },
+        {} as chrome.runtime.MessageSender,
+      )) as { runtimeState: Awaited<ReturnType<typeof getRuntimeState>> };
+
+      expect(popupStartRes.runtimeState.session?.lastOnTrackTabId).toBe(10);
+      expect(popupStartRes.runtimeState.session?.tabLastOnTrackUrl).toEqual({
+        10: moodleUrl,
+      });
+      expect(popupStartRes.runtimeState.session?.passedUrlCache).toEqual({});
+      expect(popupStartRes.runtimeState.session?.onTrackRefs).toEqual([]);
+    });
+
+    it('never registers high_risk_idle gate pages, portal homepages, infinite feeds, douyin/shorts immersive feeds, or Layer 1 privacy pages as initial on-track anchors', async () => {
+      const t0 = 1_700_600_000_000;
+
+      const ineligibleOrigins = [
+        // 1. high_risk_idle forced gate (even on a content video URL or homepage)
+        {
+          tabId: 31,
+          url: 'https://www.bilibili.com/',
+          originSource: 'high_risk_idle' as const,
+        },
+        {
+          tabId: 32,
+          url: 'https://www.bilibili.com/video/BV1xx411c7mD',
+          originSource: 'high_risk_idle' as const,
+        },
+        // 2. Portal homepages & infinite feeds (even when started from pill / shortcut / popup)
+        {
+          tabId: 33,
+          url: 'https://www.bilibili.com/',
+          originSource: 'pill' as const,
+        },
+        {
+          tabId: 34,
+          url: 'https://x.com/home',
+          originSource: 'popup' as const,
+        },
+        {
+          tabId: 35,
+          url: 'https://www.xiaohongshu.com/explore',
+          originSource: 'shortcut' as const,
+        },
+        // 3. Immersive feeds (douyin.com homepage & video page, YouTube Shorts)
+        {
+          tabId: 36,
+          url: 'https://www.douyin.com/',
+          originSource: 'popup' as const,
+        },
+        {
+          tabId: 37,
+          url: 'https://www.douyin.com/video/7300001',
+          originSource: 'pill' as const,
+        },
+        {
+          tabId: 38,
+          url: 'https://www.youtube.com/shorts/abc123xyz',
+          originSource: 'pill' as const,
+        },
+        // 4. Layer 1 privacy pages & non-http extension/browser pages
+        {
+          tabId: 39,
+          url: 'http://localhost:3000/workspace',
+          originSource: 'popup' as const,
+        },
+        {
+          tabId: 40,
+          url: 'https://mail.google.com/mail/u/0/#inbox',
+          originSource: 'popup' as const,
+        },
+        {
+          tabId: 41,
+          url: 'chrome://newtab',
+          originSource: 'popup' as const,
+        },
+      ];
+
+      for (const origin of ineligibleOrigins) {
+        const state = await startFocus('查技术文档', undefined, t0, origin);
+        expect(state.session?.lastOnTrackTabId).toBeUndefined();
+        expect(state.session?.tabLastOnTrackUrl).toEqual({});
+        expect(state.session?.tabLastOnTrackAt).toBeUndefined();
+      }
     });
   });
 });

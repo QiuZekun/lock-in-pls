@@ -22,6 +22,7 @@ import type {
   ApiConfig,
   HighRiskSitePolicy,
   HighRiskSiteRule,
+  PillVisibilityMode,
   StartupPromptMode,
   UserPreferences,
   UserSettings,
@@ -57,7 +58,8 @@ export type NumericPreferenceKey =
 export type EditablePrefField =
   | NumericPreferenceKey
   | 'enableWrapUp'
-  | 'startupPromptMode';
+  | 'startupPromptMode'
+  | 'pillVisibilityMode';
 
 type VersionedFieldKey =
   | `api.${EditableApiField}`
@@ -74,6 +76,7 @@ function createInitialFieldEditVersions(): Record<VersionedFieldKey, number> {
     'pref.snoozeSec': 0,
     'pref.enableWrapUp': 0,
     'pref.startupPromptMode': 0,
+    'pref.pillVisibilityMode': 0,
   };
 }
 
@@ -225,6 +228,25 @@ const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     label: '自定义（OpenAI 兼容接口）',
     baseUrl: '',
     defaultModel: '',
+  },
+];
+
+const PILL_VISIBILITY_MODE_OPTIONS: ReadonlyArray<{
+  mode: PillVisibilityMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    mode: 'always_on',
+    label: '始终常驻（推荐）',
+    description:
+      '在普通网页角落常驻三态温和胶囊（空闲 / 专注 / 休闲），点击 0.5 秒快速锁定当前页意图；隐私页与全屏时自动隐藏',
+  },
+  {
+    mode: 'focus_only',
+    label: '仅专注时显示',
+    description:
+      '空闲与纯休闲模式下不显示页面胶囊，仅在开启专注会话期间展示',
   },
 ];
 
@@ -481,6 +503,7 @@ export function App() {
       const mergedPrefs: UserPreferences = {
         ...preferencesRef.current,
         pillCorner: next.preferences.pillCorner ?? 'bottom-right',
+        pillCollapsed: next.preferences.pillCollapsed ?? false,
       };
       const mergedDrafts: NumericPreferenceDrafts = {
         ...prefDraftsRef.current,
@@ -530,6 +553,20 @@ export function App() {
           incomingStartupMode
         ) {
           nextDirtyPref.delete('startupPromptMode');
+          dirtyPrefChanged = true;
+        }
+      }
+
+      const incomingPillVisibilityMode: PillVisibilityMode =
+        next.preferences.pillVisibilityMode ?? 'always_on';
+      if (!('pref.pillVisibilityMode' in inFlightFieldVersionsRef.current)) {
+        if (!dirtyPref.has('pillVisibilityMode')) {
+          mergedPrefs.pillVisibilityMode = incomingPillVisibilityMode;
+        } else if (
+          (mergedPrefs.pillVisibilityMode ?? 'always_on') ===
+          incomingPillVisibilityMode
+        ) {
+          nextDirtyPref.delete('pillVisibilityMode');
           dirtyPrefChanged = true;
         }
       }
@@ -703,6 +740,34 @@ export function App() {
     setSaveError(null);
   };
 
+  const handlePillVisibilityModeChange = (nextMode: PillVisibilityMode) => {
+    const nextPrefs: UserPreferences = {
+      ...preferencesRef.current,
+      pillVisibilityMode: nextMode,
+    };
+    preferencesRef.current = nextPrefs;
+    setPreferences(nextPrefs);
+
+    const versionKey: VersionedFieldKey = 'pref.pillVisibilityMode';
+    bumpFieldEditVersion(versionKey);
+    const isSavingThisField = versionKey in inFlightFieldVersionsRef.current;
+
+    const baselineMode =
+      savedBaselineRef.current.preferences.pillVisibilityMode ?? 'always_on';
+    const matchesBaseline = !isSavingThisField && nextMode === baselineMode;
+    commitDirtyPrefFields((prev) => {
+      const next = new Set(prev);
+      if (matchesBaseline) {
+        next.delete('pillVisibilityMode');
+      } else {
+        next.add('pillVisibilityMode');
+      }
+      return next;
+    });
+    setSaveNotice(null);
+    setSaveError(null);
+  };
+
   const handleStartupPromptModeChange = (nextMode: StartupPromptMode) => {
     const nextPrefs: UserPreferences = {
       ...preferencesRef.current,
@@ -850,6 +915,11 @@ export function App() {
           submittedPrefsSnapshot.startupPromptMode ??
           DEFAULT_PREFERENCES.startupPromptMode;
       }
+      if (dirtyPrefSnapshot.has('pillVisibilityMode')) {
+        prefPatch.pillVisibilityMode =
+          submittedPrefsSnapshot.pillVisibilityMode ??
+          DEFAULT_PREFERENCES.pillVisibilityMode;
+      }
 
       const patch: UserSettingsPatch = {
         ...(Object.keys(apiPatch).length > 0 ? { api: apiPatch } : {}),
@@ -899,6 +969,7 @@ export function App() {
           const mergedPrefs: UserPreferences = {
             ...preferencesRef.current,
             pillCorner: nextSettings.preferences.pillCorner ?? 'bottom-right',
+            pillCollapsed: nextSettings.preferences.pillCollapsed ?? false,
           };
           const mergedDrafts: NumericPreferenceDrafts = {
             ...prefDraftsRef.current,
@@ -951,6 +1022,22 @@ export function App() {
           } else if (!remainingDirtyPref.has('startupPromptMode')) {
             mergedPrefs.startupPromptMode =
               nextSettings.preferences.startupPromptMode ?? 'first_web_page';
+          }
+
+          if (dirtyPrefSnapshot.has('pillVisibilityMode')) {
+            if (
+              fieldEditVersionRef.current['pref.pillVisibilityMode'] ===
+              inFlightVersions['pref.pillVisibilityMode']
+            ) {
+              remainingDirtyPref.delete('pillVisibilityMode');
+              mergedPrefs.pillVisibilityMode =
+                nextSettings.preferences.pillVisibilityMode ?? 'always_on';
+            } else {
+              remainingDirtyPref.add('pillVisibilityMode');
+            }
+          } else if (!remainingDirtyPref.has('pillVisibilityMode')) {
+            mergedPrefs.pillVisibilityMode =
+              nextSettings.preferences.pillVisibilityMode ?? 'always_on';
           }
 
           dirtyPrefFieldsRef.current = remainingDirtyPref;
@@ -1652,6 +1739,55 @@ export function App() {
           <p className="mt-1.5 max-w-[65ch] text-sm leading-relaxed text-slate-400">
             调节开机引导、宽限期、信息流重检与提醒节奏，修改后点击保存配置即可生效。
           </p>
+
+          {/* 悬浮胶囊显示模式（二选一：始终常驻 / 仅专注时显示） */}
+          <div className="mt-6 rounded-2xl border border-white/10 bg-slate-900/50 p-4">
+            <div>
+              <p className="text-sm font-medium text-slate-100">
+                悬浮胶囊显示模式
+              </p>
+              <p className="mt-0.5 text-xs leading-relaxed text-slate-400">
+                控制页面角落极简状态胶囊的可见范围。无论何种模式，网银、邮箱、登录页与本地地址均强制零注入，全屏播放时自动隐藏。
+              </p>
+            </div>
+
+            <div
+              role="radiogroup"
+              aria-label="悬浮胶囊显示模式"
+              className="mt-3.5 grid gap-2.5 sm:grid-cols-2"
+            >
+              {PILL_VISIBILITY_MODE_OPTIONS.map((option) => {
+                const selected =
+                  (preferences.pillVisibilityMode ?? 'always_on') ===
+                  option.mode;
+                return (
+                  <button
+                    key={option.mode}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => handlePillVisibilityModeChange(option.mode)}
+                    className={`flex cursor-pointer flex-col items-start rounded-xl border p-3 text-left transition-colors duration-150 ${
+                      selected
+                        ? 'border-emerald-500/60 bg-emerald-500/12 text-slate-50'
+                        : 'border-white/10 bg-slate-950/65 text-slate-300 hover:border-white/20 hover:text-slate-100'
+                    }`}
+                  >
+                    <span
+                      className={`text-xs font-semibold ${
+                        selected ? 'text-emerald-300' : 'text-slate-200'
+                      }`}
+                    >
+                      {option.label}
+                    </span>
+                    <span className="mt-1 text-xs leading-relaxed text-slate-400">
+                      {option.description}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
 
           {/* 浏览器启动时主动询问意图（三选一 + 预览询问页） */}
           <div className="mt-6 rounded-2xl border border-white/10 bg-slate-900/50 p-4">

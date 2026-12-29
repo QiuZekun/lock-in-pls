@@ -35,6 +35,9 @@ export type PillCorner =
   | 'bottom-left'
   | 'bottom-right';
 
+/** 页面悬浮状态胶囊显示策略（始终三态常驻 vs 仅专注时显示） */
+export type PillVisibilityMode = 'always_on' | 'focus_only';
+
 export interface UserPreferences {
   /** 首页/搜索过渡宽限期时长（秒），默认 45 */
   gracePeriodSec: number;
@@ -48,6 +51,10 @@ export interface UserPreferences {
   enableWrapUp: boolean;
   /** 常驻状态条停靠角落，默认 'bottom-right' */
   pillCorner?: PillCorner;
+  /** 常驻状态胶囊显示模式，默认 'always_on' */
+  pillVisibilityMode: PillVisibilityMode;
+  /** 常驻状态胶囊是否收起为 14px 极简圆点，默认 false */
+  pillCollapsed?: boolean;
   /** 浏览器启动时主动询问意图模式，默认 'first_web_page' */
   startupPromptMode: StartupPromptMode;
 }

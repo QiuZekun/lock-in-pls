@@ -373,6 +373,7 @@ export function App() {
         ...(resolvedDuration !== undefined
           ? { durationMin: resolvedDuration }
           : {}),
+        originSource: 'popup',
       },
     });
     setBusy(false);

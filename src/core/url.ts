@@ -1,6 +1,8 @@
 import type { DetectedPageType } from '../types/messages';
 import type { HighRiskSitePolicy, HighRiskSiteRule } from '../types/state';
 
+export { extractPageIntentSuggestion } from './page-title';
+
 /**
  * 清洗域名配置字符串（容错处理带协议、路径或首尾点号的输入）
  */

@@ -1,10 +1,13 @@
 import {
   useCallback,
   useEffect,
+  useImperativeHandle,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type Ref,
 } from 'react';
 import type { IntentCardSource } from '../types/messages';
 import { isToggleFocusShortcut, parseBoundedMinutes } from '../utils/time';
@@ -14,7 +17,12 @@ export interface StartLeisureRequest {
   untilEndOfDay?: boolean;
 }
 
+export interface IntentCardHandle {
+  triggerOutsideShake: () => void;
+}
+
 export interface IntentCardProps {
+  ref?: Ref<IntentCardHandle>;
   source: IntentCardSource;
   /** start: 开启新专注会话；switch: 专注中按 ⌥⇧L 快捷切换意图（保留当前计时） */
   mode?: 'start' | 'switch';
@@ -22,6 +30,8 @@ export interface IntentCardProps {
   standalone?: boolean;
   matchedDomain?: string;
   initialIntent?: string;
+  /** 纯本地从当前页 document.title 提取的置顶意图快选建议（零 API 消耗） */
+  currentPageSuggestion?: string;
   suggestions: string[];
   onStartFocus: (intent: string, durationMin?: number) => Promise<void>;
   onSwitchIntent?: (intent: string) => Promise<void>;
@@ -49,11 +59,13 @@ const MIN_CUSTOM_LEISURE_MIN = 1;
 const MAX_CUSTOM_LEISURE_MIN = 720;
 
 export function IntentCard({
+  ref,
   source,
   mode = 'start',
   standalone = false,
   matchedDomain,
   initialIntent = '',
+  currentPageSuggestion,
   suggestions,
   onStartFocus,
   onSwitchIntent,
@@ -82,9 +94,28 @@ export function IntentCard({
 
   const isSwitchMode = mode === 'switch' && source === 'shortcut';
   const isStartupMode = source === 'startup';
-  // high_risk_idle 为强制表态门禁（必须选开启专注或纯休闲，不可点空白/×/Esc 绕过）；shortcut 与 startup 均支持关闭/跳过
-  const isDismissible = source === 'shortcut' || isStartupMode;
-  const showLeisureExit = source === 'high_risk_idle' || isStartupMode;
+  const isPillSource = source === 'pill';
+  // high_risk_idle 与 startup 均要求显式表态（隐藏右上角 ×，禁止点空白/Esc/⌥⇧L 直接关闭；startup 保留底部显式「这次先跳过」按钮）；
+  // shortcut 与 pill 属于用户主动临时呼出，保持自由关闭
+  const isDismissible = source === 'shortcut' || isPillSource;
+  const showLeisureExit =
+    source === 'high_risk_idle' || isStartupMode || isPillSource;
+
+  const normalizedPageSuggestion = useMemo(() => {
+    if (standalone || isSwitchMode || mode !== 'start') {
+      return undefined;
+    }
+    const trimmed = currentPageSuggestion?.trim();
+    return trimmed ? trimmed : undefined;
+  }, [currentPageSuggestion, isSwitchMode, mode, standalone]);
+
+  const deduplicatedSuggestions = useMemo(
+    () =>
+      suggestions
+        .filter((tag) => tag !== normalizedPageSuggestion)
+        .slice(0, 8),
+    [normalizedPageSuggestion, suggestions],
+  );
 
   const parsedCustomFocusMin = useMemo(
     () =>
@@ -256,20 +287,35 @@ export function IntentCard({
     triggerGateShake,
   ]);
 
+  useImperativeHandle(
+    ref,
+    () => ({
+      triggerOutsideShake: () => {
+        if (isDismissible) {
+          inputRef.current?.focus();
+        } else {
+          triggerGateShake();
+        }
+      },
+    }),
+    [isDismissible, triggerGateShake],
+  );
+
   const stopInputKeyBubble = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     e.stopPropagation();
   };
 
-  const handleBackdropClick = () => {
-    if (standalone) {
-      inputRef.current?.focus();
+  const handleBackdropClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (isDismissible) {
+      if (standalone) {
+        inputRef.current?.focus();
+      } else {
+        onDismiss();
+      }
       return;
     }
-    if (isDismissible) {
-      onDismiss();
-    } else {
-      triggerGateShake();
-    }
+    triggerGateShake();
   };
 
   const resolveDurationMin = (): number | undefined | null => {
@@ -409,12 +455,8 @@ export function IntentCard({
               type="button"
               onClick={onDismiss}
               disabled={busy}
-              aria-label={isStartupMode ? '这次先跳过' : '关闭窗口'}
-              title={
-                isStartupMode
-                  ? '这次先跳过 (Esc)'
-                  : '关闭 (Esc / ⌥⇧L)'
-              }
+              aria-label="关闭窗口"
+              title="关闭 (Esc / ⌥⇧L)"
               className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition-colors duration-150 hover:bg-slate-800 hover:text-slate-200 disabled:opacity-50"
             >
               <svg
@@ -497,30 +539,60 @@ export function IntentCard({
             />
           </div>
 
-          {/* 高频意图快选标签 */}
-          {suggestions.length > 0 && (
-            <div className="mt-3 flex flex-wrap gap-1.5">
-              {suggestions.slice(0, 8).map((tag) => {
-                const selected = intent.trim() === tag;
-                return (
+          {/* 当前页标题 0.5 秒快选芯片 + 高频意图快选标签 */}
+          {(Boolean(normalizedPageSuggestion) ||
+            deduplicatedSuggestions.length > 0) && (
+            <div className="mt-3 space-y-1.5">
+              {normalizedPageSuggestion && (
+                <div className="flex">
                   <button
-                    key={tag}
                     type="button"
+                    data-testid="current-page-intent-chip"
                     onClick={() => {
-                      setIntent(tag);
+                      setIntent(normalizedPageSuggestion);
                       if (errorMsg) setErrorMsg(null);
                       inputRef.current?.focus();
                     }}
-                    className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors duration-150 ${
-                      selected
-                        ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
-                        : 'border-white/10 bg-slate-900/80 text-slate-300 hover:border-white/20 hover:text-slate-100'
+                    title={`点击填入当前页标题：${normalizedPageSuggestion}`}
+                    className={`inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-left text-xs font-medium transition-colors duration-150 ${
+                      intent.trim() === normalizedPageSuggestion
+                        ? 'border-emerald-400/75 bg-emerald-500/22 text-emerald-200'
+                        : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400/55 hover:bg-emerald-500/18 hover:text-emerald-200'
                     }`}
                   >
-                    {tag}
+                    <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                    <span className="truncate">
+                      当前页：{normalizedPageSuggestion}
+                    </span>
                   </button>
-                );
-              })}
+                </div>
+              )}
+
+              {deduplicatedSuggestions.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {deduplicatedSuggestions.map((tag) => {
+                    const selected = intent.trim() === tag;
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => {
+                          setIntent(tag);
+                          if (errorMsg) setErrorMsg(null);
+                          inputRef.current?.focus();
+                        }}
+                        className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors duration-150 ${
+                          selected
+                            ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                            : 'border-white/10 bg-slate-900/80 text-slate-300 hover:border-white/20 hover:text-slate-100'
+                        }`}
+                      >
+                        {tag}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -660,7 +732,9 @@ export function IntentCard({
               role="status"
               className="mt-2.5 text-center text-xs text-amber-300/90"
             >
-              请填写本次目标开启专注，或选择下方纯休闲放行
+              {isStartupMode
+                ? '请填写本次目标开启专注、选择纯休闲，或点击下方「这次先跳过」'
+                : '请填写本次目标开启专注，或选择下方纯休闲放行'}
             </p>
           )}
 
@@ -795,7 +869,7 @@ export function IntentCard({
             </div>
           )}
 
-          {/* 开机主动询问专属弱化第 3 出口：「这次先跳过」（本次启动不再重复弹出） */}
+          {/* 开机主动询问专属弱化第 3 出口：「这次先跳过」（需显式点击，本次启动不再重复弹出） */}
           {isStartupMode && (
             <div className="mt-3 flex justify-center border-t border-white/8 pt-2.5">
               <button
@@ -805,9 +879,6 @@ export function IntentCard({
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium text-slate-500 transition-colors duration-150 hover:bg-slate-900/90 hover:text-slate-300 disabled:opacity-50"
               >
                 <span>这次先跳过</span>
-                <kbd className="rounded border border-white/10 bg-slate-900 px-1.5 py-0.5 font-sans text-[11px] text-slate-500">
-                  Esc
-                </kbd>
               </button>
             </div>
           )}
