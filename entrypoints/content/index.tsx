@@ -27,6 +27,7 @@ import {
 } from '../../src/core/storage';
 import {
   classifyPage,
+  normalizeDomainRule,
   normalizeUrlForCache,
   sanitizeUrlForLlm,
   type PageClassification,
@@ -40,6 +41,7 @@ import type {
   StatusPillPayload,
 } from '../../src/types/messages';
 import type {
+  HighRiskSiteRule,
   PillCorner,
   PillVisibilityMode,
   RuntimeState,
@@ -71,6 +73,40 @@ const GRACE_EXTEND_THROTTLE_MS = 400;
 
 /** 捕获阶段 ⌥⇧L 与 chrome.commands UI_OPEN_INTENT_CARD 共享防抖窗口（ms），防止双触发抵消 */
 const SHORTCUT_TOGGLE_DEBOUNCE_MS = 200;
+
+/** 空闲态连续 SPA 跳转时在途 CHECK_IDLE_HIGH_RISK 响应递归补查最大深度（防循环保护） */
+const MAX_IDLE_PROMPT_RECHECK_DEPTH = 4;
+
+function matchHighRiskDomain(
+  url: string,
+  rules: readonly HighRiskSiteRule[],
+): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return undefined;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return undefined;
+  }
+
+  const hostname = parsed.hostname.toLowerCase().replace(/\.+$/g, '');
+  if (!hostname) {
+    return undefined;
+  }
+
+  for (const rule of rules) {
+    const cleanDomain = normalizeDomainRule(rule.domain);
+    if (!cleanDomain) continue;
+    if (hostname === cleanDomain || hostname.endsWith(`.${cleanDomain}`)) {
+      return cleanDomain;
+    }
+  }
+
+  return undefined;
+}
 
 /** 门户首页点击「刷新首页去搜正事」跨刷新标记键与有效窗口（ms） */
 const PORTAL_RELOAD_SESSION_KEY = '__lock_in_pls_portal_reload_v1__';
@@ -362,17 +398,22 @@ export default defineContentScript({
     let lastGraceExtendAt = 0;
     let lastShortcutToggleAt = 0;
 
-    // 胶囊换角与折叠写盘序号及已确认回滚基线
+    // 空闲态启动询问 / 高危门禁请求递增序号与在途追踪
+    let idlePromptSeq = 0;
+    let inFlightIdlePromptCount = 0;
+    let inFlightIdlePromptUrl: string | null = null;
+
+    // 胶囊换角与折叠写盘序号及已确认持久化回滚基线
     let cornerSaveSeq = 0;
     let cornerRenderRevision = 0;
     let inFlightCornerSeq = 0;
-    let confirmedCornerSeq = 0;
+    let lastConfirmedCornerSaveSeq = 0;
     let confirmedPillCorner: PillCorner =
       settings.preferences.pillCorner ?? 'bottom-right';
 
     let collapsedSaveSeq = 0;
     let inFlightCollapsedSeq = 0;
-    let confirmedCollapsedSeq = 0;
+    let lastConfirmedCollapsedSaveSeq = 0;
     let confirmedPillCollapsed = Boolean(settings.preferences.pillCollapsed);
 
     let settleDebounceTimer: number | null = null;
@@ -1059,6 +1100,8 @@ export default defineContentScript({
 
     function enterPrivacyPassThrough() {
       isCurrentPagePrivacy = true;
+      idlePromptSeq += 1;
+      inFlightIdlePromptUrl = null;
       pillOverride = null;
       activeIntervention = { kind: 'none' };
       intentCard = { ...intentCard, open: false };
@@ -1202,10 +1245,33 @@ export default defineContentScript({
 
       if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
         lastStableTitle = document.title || lastStableTitle;
+        const hadInFlightIdleCheck = inFlightIdlePromptCount > 0;
+        const alreadyCheckingTargetUrl =
+          hadInFlightIdleCheck && inFlightIdlePromptUrl === nextRawUrl;
+
+        if (!alreadyCheckingTargetUrl) {
+          idlePromptSeq += 1;
+          inFlightIdlePromptUrl = null;
+        }
+
         if (wasPrivacy || intentCard.open) {
           scheduleUiSync();
         }
-        if (wasPrivacy && runtimeState.mode === 'idle') {
+
+        if (
+          !alreadyCheckingTargetUrl &&
+          runtimeState.mode === 'idle' &&
+          !isCurrentPagePrivacy &&
+          !intentCard.open &&
+          wrapUpSession === null &&
+          activeIntervention.kind !== 'fullscreen_shield' &&
+          (wasPrivacy ||
+            Boolean(runtimeState.pendingStartupPrompt) ||
+            Boolean(
+              matchHighRiskDomain(nextRawUrl, settings.highRiskDomains),
+            ) ||
+            hadInFlightIdleCheck)
+        ) {
           void checkAndOpenIdlePrompt();
         }
         return;
@@ -1281,7 +1347,6 @@ export default defineContentScript({
       const seq = ++cornerSaveSeq;
       cornerRenderRevision += 1;
       inFlightCornerSeq = seq;
-      const rollbackCorner = confirmedPillCorner;
 
       settings = {
         ...settings,
@@ -1304,8 +1369,8 @@ export default defineContentScript({
         if (ctx.isInvalid) return;
 
         if (res.ok) {
-          if (seq >= confirmedCornerSeq) {
-            confirmedCornerSeq = seq;
+          if (seq >= lastConfirmedCornerSaveSeq) {
+            lastConfirmedCornerSaveSeq = seq;
             confirmedPillCorner =
               res.data.settings.preferences.pillCorner ?? nextCorner;
           }
@@ -1332,13 +1397,11 @@ export default defineContentScript({
       if (seq === cornerSaveSeq) {
         inFlightCornerSeq = 0;
         cornerRenderRevision += 1;
-        const targetCorner =
-          confirmedCornerSeq > 0 ? confirmedPillCorner : rollbackCorner;
         settings = {
           ...settings,
           preferences: {
             ...settings.preferences,
-            pillCorner: targetCorner,
+            pillCorner: confirmedPillCorner,
           },
         };
         scheduleUiSync();
@@ -1348,7 +1411,6 @@ export default defineContentScript({
     const handlePillCollapsedChange = async (nextCollapsed: boolean) => {
       const seq = ++collapsedSaveSeq;
       inFlightCollapsedSeq = seq;
-      const rollbackCollapsed = confirmedPillCollapsed;
 
       settings = {
         ...settings,
@@ -1371,8 +1433,8 @@ export default defineContentScript({
         if (ctx.isInvalid) return;
 
         if (res.ok) {
-          if (seq >= confirmedCollapsedSeq) {
-            confirmedCollapsedSeq = seq;
+          if (seq >= lastConfirmedCollapsedSaveSeq) {
+            lastConfirmedCollapsedSaveSeq = seq;
             confirmedPillCollapsed = Boolean(
               res.data.settings.preferences.pillCollapsed ?? nextCollapsed,
             );
@@ -1398,15 +1460,11 @@ export default defineContentScript({
 
       if (seq === collapsedSaveSeq) {
         inFlightCollapsedSeq = 0;
-        const targetCollapsed =
-          confirmedCollapsedSeq > 0
-            ? confirmedPillCollapsed
-            : rollbackCollapsed;
         settings = {
           ...settings,
           preferences: {
             ...settings.preferences,
-            pillCollapsed: targetCollapsed,
+            pillCollapsed: confirmedPillCollapsed,
           },
         };
         scheduleUiSync();
@@ -1651,14 +1709,13 @@ export default defineContentScript({
     const handleTimerExpired = () => {
       void sendBackgroundMessage({ type: 'GET_STATE' }).then((res) => {
         if (res.ok) {
+          confirmedPillCorner =
+            res.data.settings.preferences.pillCorner ?? 'bottom-right';
+          confirmedPillCollapsed = Boolean(
+            res.data.settings.preferences.pillCollapsed,
+          );
           if (inFlightCornerSeq === 0) {
-            confirmedPillCorner =
-              res.data.settings.preferences.pillCorner ?? 'bottom-right';
-          }
-          if (inFlightCollapsedSeq === 0) {
-            confirmedPillCollapsed = Boolean(
-              res.data.settings.preferences.pillCollapsed,
-            );
+            cornerRenderRevision += 1;
           }
           settings = {
             ...res.data.settings,
@@ -2122,15 +2179,19 @@ export default defineContentScript({
       }
 
       // 其他标签页或 Popup 已进入专注/休闲态或已切换意图时，自动关闭当前打开的意图声明卡片
-      if (nextState.mode !== 'idle' && intentCard.open) {
-        if (
-          intentCard.source === 'high_risk_idle' ||
-          intentCard.source === 'startup' ||
-          intentCard.source === 'pill' ||
-          previousMode !== nextState.mode ||
-          previousIntent !== nextState.session?.intent
-        ) {
-          intentCard = { ...intentCard, open: false };
+      if (nextState.mode !== 'idle') {
+        idlePromptSeq += 1;
+        inFlightIdlePromptUrl = null;
+        if (intentCard.open) {
+          if (
+            intentCard.source === 'high_risk_idle' ||
+            intentCard.source === 'startup' ||
+            intentCard.source === 'pill' ||
+            previousMode !== nextState.mode ||
+            previousIntent !== nextState.session?.intent
+          ) {
+            intentCard = { ...intentCard, open: false };
+          }
         }
       }
 
@@ -2200,32 +2261,86 @@ export default defineContentScript({
       }
     };
 
-    const checkAndOpenIdlePrompt = async () => {
-      const targetUrl = window.location.href;
+    const isIdlePromptBlockedByGate = (): boolean =>
+      wrapUpSession !== null || activeIntervention.kind === 'fullscreen_shield';
+
+    const checkAndOpenIdlePrompt = async (
+      recheckDepth: number = 0,
+    ): Promise<void> => {
+      const requestUrl = window.location.href;
       if (
         ctx.isInvalid ||
         runtimeState.mode !== 'idle' ||
-        wrapUpSession !== null ||
+        isIdlePromptBlockedByGate() ||
         isCurrentPagePrivacy ||
-        isPrivacyUrl(targetUrl, settings.customPrivacyRules)
+        isPrivacyUrl(requestUrl, settings.customPrivacyRules)
       ) {
         return;
       }
 
-      const requestNormalizedUrl = normalizeUrlForCache(targetUrl);
-      const checkRes = await sendBackgroundMessage({
-        type: 'CHECK_IDLE_HIGH_RISK',
-        payload: { url: targetUrl },
-      });
       if (
-        ctx.isInvalid ||
+        inFlightIdlePromptCount > 0 &&
+        inFlightIdlePromptUrl === requestUrl
+      ) {
+        return;
+      }
+
+      const seq = ++idlePromptSeq;
+      inFlightIdlePromptCount += 1;
+      inFlightIdlePromptUrl = requestUrl;
+
+      let checkRes: Awaited<
+        ReturnType<typeof sendBackgroundMessage<'CHECK_IDLE_HIGH_RISK'>>
+      >;
+      try {
+        checkRes = await sendBackgroundMessage({
+          type: 'CHECK_IDLE_HIGH_RISK',
+          payload: { url: requestUrl },
+        });
+      } catch {
+        return;
+      } finally {
+        inFlightIdlePromptCount = Math.max(0, inFlightIdlePromptCount - 1);
+        if (seq === idlePromptSeq) {
+          inFlightIdlePromptUrl = null;
+        }
+      }
+
+      if (ctx.isInvalid || seq !== idlePromptSeq) {
+        return;
+      }
+
+      const latestUrl = window.location.href;
+      if (isPrivacyUrl(latestUrl, settings.customPrivacyRules)) {
+        enterPrivacyPassThrough();
+        return;
+      }
+
+      // 在途期间又发生了 SPA 跳转且尚未发起新检查：针对当前最新 URL 递归补查一次（带最大深度保护）
+      if (latestUrl !== requestUrl) {
+        if (
+          recheckDepth < MAX_IDLE_PROMPT_RECHECK_DEPTH &&
+          runtimeState.mode === 'idle' &&
+          !isCurrentPagePrivacy &&
+          !intentCard.open &&
+          !isIdlePromptBlockedByGate()
+        ) {
+          await checkAndOpenIdlePrompt(recheckDepth + 1);
+        }
+        return;
+      }
+
+      if (
         !checkRes.ok ||
         runtimeState.mode !== 'idle' ||
-        wrapUpSession !== null ||
-        isCurrentPagePrivacy ||
-        isPrivacyUrl(window.location.href, settings.customPrivacyRules) ||
-        normalizeUrlForCache(window.location.href) !== requestNormalizedUrl
+        isIdlePromptBlockedByGate() ||
+        isCurrentPagePrivacy
       ) {
+        return;
+      }
+
+      // 保持已有 high_risk_idle 强制门禁优先级不被覆盖
+      if (intentCard.open && intentCard.source === 'high_risk_idle') {
         return;
       }
 
@@ -2242,7 +2357,10 @@ export default defineContentScript({
         return;
       }
 
-      if (checkRes.data.shouldPromptIntent) {
+      if (
+        checkRes.data.shouldPromptIntent &&
+        !(intentCard.open && intentCard.source === 'startup')
+      ) {
         intentCard = {
           open: true,
           source: 'high_risk_idle',
@@ -2320,11 +2438,11 @@ export default defineContentScript({
 
     const unsubSettings = onUserSettingsChanged((next) => {
       const prevPrivacyRules = settings.customPrivacyRules;
+      // 即便本 Tab 当前存在同字段在途写入，也必须先将已确认持久化基线同步为最新存储值，同时保留当前在途乐观展示
+      confirmedPillCorner = next.preferences.pillCorner ?? 'bottom-right';
+      confirmedPillCollapsed = Boolean(next.preferences.pillCollapsed);
       if (inFlightCornerSeq === 0) {
-        confirmedPillCorner = next.preferences.pillCorner ?? 'bottom-right';
-      }
-      if (inFlightCollapsedSeq === 0) {
-        confirmedPillCollapsed = Boolean(next.preferences.pillCollapsed);
+        cornerRenderRevision += 1;
       }
       settings = {
         ...next,
@@ -2535,6 +2653,8 @@ export default defineContentScript({
           }
           activeIntervention = { kind: 'none' };
           pillOverride = null;
+          idlePromptSeq += 1;
+          inFlightIdlePromptUrl = null;
           intentCard = { ...intentCard, open: false };
           stopAllDetection();
           if (wrapUpSession?.id !== message.payload.session.id) {
@@ -2593,6 +2713,8 @@ export default defineContentScript({
 
     ctx.onInvalidated(() => {
       mountGeneration += 1;
+      idlePromptSeq += 1;
+      inFlightIdlePromptUrl = null;
       checkedRouteKeys.clear();
       stopAllDetection();
       clearUrlPoll();

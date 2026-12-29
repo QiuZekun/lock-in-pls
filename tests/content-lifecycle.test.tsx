@@ -1886,4 +1886,289 @@ describe('Phase 7.0-B Content Script Detection & Lifecycle Regression (QA-07 / Q
     await flushAsyncWork();
     expect(getPillRoot().className).toContain('top-4 right-4');
   });
+
+  it('[M2-01 Edge] recovers startup prompt and high-risk idle gate on rapid back-to-back SPA jumps (/login -> /work/0 -> /work/1) when the first CHECK_IDLE_HIGH_RISK returns 75ms late', async () => {
+    // Sub-case A: pendingStartupPrompt = true, /login -> /work/0 -> /work/1 via rapid SPA history_state_updated while /work/0 check is delayed 75ms
+    const checkedStartupUrls: string[] = [];
+    const startupHarness = setupContentTestHarness({
+      url: 'https://portal.example.com/login',
+      runtimeState: { mode: 'idle', pendingStartupPrompt: true },
+      checkIdleHighRiskHandler: (url) => {
+        checkedStartupUrls.push(url);
+        const delayMs = url.endsWith('/work/0') ? 75 : 15;
+        return new Promise((resolve) => {
+          window.setTimeout(() => {
+            resolve({
+              shouldPromptIntent: false,
+              shouldPromptStartup: true,
+            });
+          }, delayMs);
+        });
+      },
+    });
+
+    const startupCtx = await bootContentScript();
+    expect(checkedStartupUrls).toEqual([]);
+    expect(
+      document.documentElement.querySelector('lock-in-pls-ui'),
+    ).toBeNull();
+
+    // Jump #1 at t=0ms: /login -> /work/0 (initiates 75ms delayed CHECK_IDLE_HIGH_RISK for /work/0)
+    await act(async () => {
+      window.location.href = 'https://portal.example.com/work/0';
+      startupHarness.sendUiCommand({
+        type: 'UI_TRIGGER_PAGE_CHECK',
+        payload: {
+          reason: 'history_state_updated',
+          url: 'https://portal.example.com/work/0',
+        },
+      });
+    });
+    await flushAsyncWork();
+    expect(checkedStartupUrls).toEqual(['https://portal.example.com/work/0']);
+
+    // Jump #2 at t=20ms (BEFORE /work/0's 75ms response arrives!): /work/0 -> /work/1
+    await act(async () => {
+      vi.advanceTimersByTime(20);
+      window.location.href = 'https://portal.example.com/work/1';
+      startupHarness.sendUiCommand({
+        type: 'UI_TRIGGER_PAGE_CHECK',
+        payload: {
+          reason: 'history_state_updated',
+          url: 'https://portal.example.com/work/1',
+        },
+      });
+    });
+    await flushAsyncWork();
+    expect(checkedStartupUrls).toEqual([
+      'https://portal.example.com/work/0',
+      'https://portal.example.com/work/1',
+    ]);
+
+    // Advance past 75ms so both /work/1 and stale /work/0 settle -> startup card MUST reliably open on /work/1!
+    await act(async () => {
+      vi.advanceTimersByTime(80);
+    });
+    await flushAsyncWork();
+
+    const startupShadow = startupHarness.createdShadowUis[0]!.shadow;
+    expect(startupShadow.textContent).toContain(
+      '刚打开浏览器，现在准备做什么？',
+    );
+
+    await act(async () => {
+      startupCtx.notifyInvalidated();
+    });
+
+    // Sub-case B: High-risk site + silent pushState (/login -> /work/0 -> silent location mutation to /work/1 before route event arrives)
+    //             verifies recursive recheck when /work/0's 75ms delayed response resolves and sees window.location.href === /work/1!
+    const checkedHighRiskUrls: string[] = [];
+    const highRiskHarness = setupContentTestHarness({
+      url: 'https://www.bilibili.com/login',
+      runtimeState: { mode: 'idle' },
+      checkIdleHighRiskHandler: (url) => {
+        checkedHighRiskUrls.push(url);
+        const delayMs = url.endsWith('/work/0') ? 75 : 10;
+        return new Promise((resolve) => {
+          window.setTimeout(() => {
+            resolve({
+              shouldPromptIntent: true,
+              matchedDomain: 'bilibili.com',
+              shouldPromptStartup: false,
+            });
+          }, delayMs);
+        });
+      },
+    });
+
+    const highRiskCtx = await bootContentScript();
+    expect(checkedHighRiskUrls).toEqual([]);
+
+    // Jump #1: /login -> /work/0
+    await act(async () => {
+      window.location.href = 'https://www.bilibili.com/work/0';
+      window.dispatchEvent(new Event('popstate'));
+    });
+    await flushAsyncWork();
+    expect(checkedHighRiskUrls).toEqual(['https://www.bilibili.com/work/0']);
+
+    // At t=25ms, SPA silently mutates location to /work/1 (before any popstate / history_state_updated / 1000ms urlPoll fires)
+    await act(async () => {
+      vi.advanceTimersByTime(25);
+      window.location.href = 'https://www.bilibili.com/work/1';
+    });
+
+    // At t=75ms, /work/0's response arrives, detects window.location.href !== requestUrl, and immediately recursively re-checks /work/1!
+    await act(async () => {
+      vi.advanceTimersByTime(55);
+    });
+    await flushAsyncWork();
+    expect(checkedHighRiskUrls).toEqual([
+      'https://www.bilibili.com/work/0',
+      'https://www.bilibili.com/work/1',
+    ]);
+
+    await act(async () => {
+      vi.advanceTimersByTime(15);
+    });
+    await flushAsyncWork();
+
+    const highRiskShadow = highRiskHarness.createdShadowUis[0]!.shadow;
+    expect(highRiskShadow.textContent).toContain(
+      '准备在 bilibili.com 做什么？',
+    );
+
+    await act(async () => {
+      highRiskCtx.notifyInvalidated();
+    });
+  });
+
+  it('[M2-05 Edge] rolls back failed in-flight pillCorner and pillCollapsed saves to the latest cross-tab confirmed baseline pushed by onUserSettingsChanged', async () => {
+    type SettingsSaveOutcome =
+      | { ok: true; data: { settings: UserSettings } }
+      | { ok: false; error: string };
+
+    const pendingSaves: Array<{
+      patch: Extract<
+        BackgroundRequestMessage,
+        { type: 'UPDATE_USER_SETTINGS' }
+      >['payload']['patch'];
+      resolve: (res: SettingsSaveOutcome) => void;
+    }> = [];
+
+    const harness = setupContentTestHarness({
+      url: 'https://docs.example.com/multi-tab-sync',
+      runtimeState: { mode: 'idle' },
+      updateUserSettingsHandler: (patch) =>
+        new Promise<SettingsSaveOutcome>((resolve) => {
+          pendingSaves.push({ patch, resolve });
+        }),
+    });
+
+    await bootContentScript();
+    const shadowRoot = harness.createdShadowUis[0]!.shadow;
+    const getPillRoot = () =>
+      shadowRoot.querySelector(
+        '[data-lock-in-pls-root] > div',
+      ) as HTMLDivElement;
+
+    // Initial baseline: 'bottom-right' & expanded (pillCollapsed = false)
+    expect(getPillRoot().className).toContain('bottom-4 right-4');
+    expect(
+      shadowRoot.querySelector('button[aria-label="收起状态条为圆点"]'),
+    ).not.toBeNull();
+
+    // 1. Corner overlap: Tab A optimistically drags from 'bottom-right' -> 'top-right' (save #1 in flight)
+    getPillRoot().getBoundingClientRect = () =>
+      ({
+        left: 1050,
+        top: 740,
+        right: 1260,
+        bottom: 772,
+        width: 210,
+        height: 32,
+        x: 1050,
+        y: 740,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    await act(async () => {
+      const dragHandle = getPillRoot().querySelector('div') as HTMLElement;
+      dragHandle.dispatchEvent(
+        new window.PointerEvent('pointerdown', {
+          button: 0,
+          clientX: 1150,
+          clientY: 755,
+          bubbles: true,
+        }),
+      );
+      window.dispatchEvent(
+        new window.PointerEvent('pointermove', {
+          clientX: 1200,
+          clientY: 30,
+          bubbles: true,
+        }),
+      );
+      window.dispatchEvent(
+        new window.PointerEvent('pointerup', {
+          clientX: 1200,
+          clientY: 30,
+          bubbles: true,
+        }),
+      );
+    });
+    await flushAsyncWork();
+    expect(pendingSaves).toHaveLength(1);
+    expect(pendingSaves[0]?.patch.preferences?.pillCorner).toBe('top-right');
+    expect(getPillRoot().className).toContain('top-4 right-4');
+
+    // While Tab A's 'top-right' save is still in flight, Tab B persists 'top-left' via onUserSettingsChanged!
+    await act(async () => {
+      harness.emitUserSettings({
+        ...DEFAULT_USER_SETTINGS,
+        preferences: {
+          ...DEFAULT_USER_SETTINGS.preferences,
+          pillCorner: 'top-left',
+          pillCollapsed: false,
+        },
+      });
+    });
+    await flushAsyncWork();
+
+    // Tab A keeps its optimistic in-flight 'top-right' display while waiting for its own save
+    expect(getPillRoot().className).toContain('top-4 right-4');
+
+    // Tab A's write fails with QUOTA_BYTES -> MUST roll back to Tab B's confirmed 'top-left' (NOT stale 'bottom-right')!
+    await act(async () => {
+      pendingSaves[0]!.resolve({
+        ok: false,
+        error: 'QUOTA_BYTES quota exceeded',
+      });
+    });
+    await flushAsyncWork();
+    expect(getPillRoot().className).toContain('top-4 left-4');
+    expect(getPillRoot().className).not.toContain('bottom-4 right-4');
+
+    // 2. Collapsed overlap: advance past 80ms post-drag suppressClick window, then Tab A clicks collapse (false -> true, save #2 in flight),
+    //    Tab B persists collapsed = true via onUserSettingsChanged, then Tab A fails with QUOTA_BYTES -> stays converged at Tab B's true!
+    const collapseBtn = shadowRoot.querySelector(
+      'button[aria-label="收起状态条为圆点"]',
+    ) as HTMLButtonElement;
+    expect(collapseBtn).not.toBeNull();
+
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+      collapseBtn.click();
+    });
+    await flushAsyncWork();
+    expect(pendingSaves).toHaveLength(2);
+    expect(
+      shadowRoot.querySelector('button[aria-label^="展开状态胶囊"]'),
+    ).not.toBeNull();
+
+    await act(async () => {
+      harness.emitUserSettings({
+        ...DEFAULT_USER_SETTINGS,
+        preferences: {
+          ...DEFAULT_USER_SETTINGS.preferences,
+          pillCorner: 'top-left',
+          pillCollapsed: true,
+        },
+      });
+    });
+    await flushAsyncWork();
+
+    await act(async () => {
+      pendingSaves[1]!.resolve({
+        ok: false,
+        error: 'QUOTA_BYTES quota exceeded',
+      });
+    });
+    await flushAsyncWork();
+
+    // Converged to Tab B's confirmed pillCollapsed = true (collapsed dot), NOT rolled back to stale initial false!
+    expect(
+      shadowRoot.querySelector('button[aria-label^="展开状态胶囊"]'),
+    ).not.toBeNull();
+  });
 });
