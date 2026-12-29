@@ -1218,6 +1218,7 @@ export default defineContentScript({
         payload: {
           intent,
           ...(durationMin !== undefined ? { durationMin } : {}),
+          originSource: intentCard.source,
         },
       });
       if (!res.ok) {
@@ -1318,10 +1319,11 @@ export default defineContentScript({
         return;
       }
 
-      // 严禁降级覆盖已激活的 high_risk_idle 强制门禁
+      // 严禁降级覆盖已激活的 high_risk_idle 强制门禁或 startup 开机显式表态询问卡
       if (
         intentCard.open &&
-        intentCard.source === 'high_risk_idle' &&
+        (intentCard.source === 'high_risk_idle' ||
+          intentCard.source === 'startup') &&
         runtimeState.mode === 'idle'
       ) {
         scheduleUiSync();
@@ -1493,10 +1495,11 @@ export default defineContentScript({
         return;
       }
 
-      // 高危站空闲门禁开启期间不可被快捷键覆盖或关闭
+      // 高危站空闲门禁与开机/重开窗口首次询问卡开启期间不可被快捷键直接关闭或降级覆盖
       if (
         intentCard.open &&
-        intentCard.source === 'high_risk_idle' &&
+        (intentCard.source === 'high_risk_idle' ||
+          intentCard.source === 'startup') &&
         runtimeState.mode === 'idle'
       ) {
         scheduleUiSync();
@@ -1511,16 +1514,10 @@ export default defineContentScript({
 
       if (
         intentCard.open &&
-        (intentCard.source === 'shortcut' ||
-          intentCard.source === 'startup' ||
-          intentCard.source === 'pill')
+        (intentCard.source === 'shortcut' || intentCard.source === 'pill')
       ) {
-        const wasStartupPrompt = intentCard.source === 'startup';
         intentCard = { ...intentCard, open: false };
         scheduleUiSync();
-        if (wasStartupPrompt) {
-          void sendBackgroundMessage({ type: 'DISMISS_STARTUP_PROMPT' });
-        }
         return;
       }
 
@@ -2241,7 +2238,9 @@ export default defineContentScript({
           }
           if (
             intentCard.open &&
-            intentCard.source === 'high_risk_idle' &&
+            (intentCard.source === 'high_risk_idle' ||
+              (intentCard.source === 'startup' &&
+                message.payload.source !== 'high_risk_idle')) &&
             runtimeState.mode === 'idle'
           ) {
             scheduleUiSync();

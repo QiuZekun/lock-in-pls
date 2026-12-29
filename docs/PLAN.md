@@ -311,6 +311,10 @@ lock-in-pls/
   - Options「行为偏好」区块新增 **「悬浮胶囊显示模式」** 二选一（`始终常驻（推荐）` / `仅专注时显示`），接入字段级 `dirtyPrefFields`、`fieldEditVersionRef` 与 `UPDATE_USER_SETTINGS`；
   - 补齐单测覆盖：`storage.test.ts`（新字段默认值与旧存储兼容）、标题清洗纯函数单测、`ui-interactions.test.tsx`（三态胶囊渲染/点击/折叠/休闲菜单 + 当前页标题芯片）、`content-lifecycle.test.tsx`（`always_on` vs `focus_only`、Layer 1 隐私零挂载、`fullscreenchange` 自动隐藏与恢复）；
   - 勾选 `docs/PLAN.md` Phase 8 复选框。
+- [x] **8.6 初始正事锚点与 macOS 零窗口重开首屏询问强化（`messages.ts` / `session-engine.ts` / `background.ts` / `IntentCard.tsx` / `content/index.tsx` / `popup/App.tsx`）**：
+  - **发起专注初始正事锚点**：`START_FOCUS` 携带 `originSource`，后台解析源页面 Tab（优先 `sender.tab` 合法 `http(s)`，Popup 查询当前窗口活跃 Tab）传入 `startFocus()`；对满足「非 `high_risk_idle`、合法 `http(s)`、非 Layer 1 隐私页、非门户首页/信息流/沉浸刷屏流」的源页面即刻登记 `lastOnTrackTabId` / `tabLastOnTrackUrl` / `tabLastOnTrackAt`（不预写 `passedUrlCache` 与 `onTrackRefs`），消除源页面首检返回前立刻 `Cmd+T` 跑偏回退至空白新标签页的问题；
+  - **macOS 零窗口重开视作新启动**：监听 `windows.onRemoved` 检测普通窗口（`normal`）归零并经 `chrome.storage.session`（含内存回退）持久化 `hadZeroNormalWindows = true`；下次 `windows.onCreated` 新建普通窗口时自动清零并复用 `handleBrowserStartup()` 激活开机意图引导；
+  - **开机首次意图卡防误触关闭**：`IntentCard` 在 `source === 'startup'` 下隐藏右上角 `×`、禁用点击遮罩空白/`Esc`/`⌥⇧L` 直接关闭（误触触发轻抖引导并重聚焦输入框），要求用户显式点击「开始专注」「纯休闲」或底部「这次先跳过」表态。
 
 **Phase 8 验收标准（DoD）**：
 - `idle` 态打开 Moodle、GitHub、任意普通文档页，角落常驻温和的 `未锁定意图` 胶囊，点一下即可看到当前页标题快选芯片，1 秒锁定「看 Moodle 课件」；随后切到 GitHub 写个人项目，30 秒内正常触发 AI 跑偏提醒并拉回 Moodle；

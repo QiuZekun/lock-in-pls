@@ -12,8 +12,11 @@ import {
   enqueuePendingWrapUp,
   evaluatePageCheck,
   getStateSnapshot,
+  HAD_ZERO_NORMAL_WINDOWS_SESSION_KEY,
   handleBrowserStartup,
   handleSessionAlarm,
+  handleWindowCreated,
+  handleWindowRemoved,
   MAX_STARTUP_PAGE_RETRY_ATTEMPTS,
   reconcileExpiredState,
   removePendingWrapUpById,
@@ -228,7 +231,21 @@ function installMockChromeEnv() {
     ),
   };
 
+  type MockWindowType = NonNullable<chrome.windows.Window['type']>;
+  let openWindows: Array<{ id: number; type: MockWindowType }> = [
+    { id: 1, type: 'normal' },
+  ];
+
   const windowsApi = {
+    getAll: vi.fn(
+      async (getInfo?: { windowTypes?: MockWindowType[] }) => {
+        if (getInfo?.windowTypes && getInfo.windowTypes.length > 0) {
+          const allowed = new Set(getInfo.windowTypes);
+          return openWindows.filter((w) => allowed.has(w.type));
+        }
+        return [...openWindows];
+      },
+    ),
     update: vi.fn(
       async (windowId: number, updateInfo: { focused?: boolean }) => {
         if (updateInfo.focused) {
@@ -263,6 +280,11 @@ function installMockChromeEnv() {
     windowsApi,
     setActiveTabs: (tabs: chrome.tabs.Tab[]) => {
       activeTabs = tabs;
+    },
+    setOpenWindows: (
+      wins: Array<{ id: number; type: MockWindowType }>,
+    ) => {
+      openWindows = wins;
     },
     setCurrentWindowId: (windowId: number) => {
       currentWindowId = windowId;
@@ -2491,6 +2513,151 @@ describe('Phase 1 session-engine & BYOK connection probe', () => {
       const nextColdBoot = await worker4.handleBrowserStartup(t0 + 60_000);
       expect(nextColdBoot.openedStartupPage).toBe(true);
       expect(sessionStore[STARTUP_PAGE_RETRY_SESSION_KEY]).toBe(0);
+    });
+
+    it('[Phase 8.6] treats macOS zero-normal-window reopen as a fresh browser startup (across SW restarts via storage.session & in-memory fallback) while ignoring focusing / leisure / off / popup windows', async () => {
+      const t0 = 1_700_800_000_000;
+
+      const sessionStore: Record<string, unknown> = {};
+      (
+        globalThis.chrome.storage as unknown as {
+          session?: unknown;
+        }
+      ).session = {
+        get: vi.fn(async (keys?: string | string[] | null) => {
+          if (!keys) return structuredClone(sessionStore);
+          const list = Array.isArray(keys) ? keys : [keys];
+          const picked: Record<string, unknown> = {};
+          for (const k of list) {
+            if (k in sessionStore) picked[k] = structuredClone(sessionStore[k]);
+          }
+          return picked;
+        }),
+        set: vi.fn(async (items: Record<string, unknown>) => {
+          for (const [k, v] of Object.entries(items)) {
+            sessionStore[k] = structuredClone(v);
+          }
+        }),
+      };
+
+      // 1. Closing 1st window while another normal window remains -> hadZeroNormalWindows stays false
+      env.setOpenWindows([{ id: 2, type: 'normal' }]);
+      const stillOneWin = await handleWindowRemoved(1);
+      expect(stillOneWin.hadZeroNormalWindows).toBe(false);
+
+      const secondWinOpen = await handleWindowCreated(
+        { type: 'normal' },
+        t0 + 500,
+      );
+      expect(secondWinOpen.triggeredZeroWindowStartup).toBe(false);
+      expect((await getRuntimeState()).pendingStartupPrompt).toBeUndefined();
+
+      // 2. Closing the LAST normal window on macOS (only a devtools/popup window or 0 windows left) -> persists hadZeroNormalWindows = true
+      env.setOpenWindows([{ id: 99, type: 'devtools' }]);
+      const zeroNormalRes = await handleWindowRemoved(2);
+      expect(zeroNormalRes.hadZeroNormalWindows).toBe(true);
+      expect(sessionStore[HAD_ZERO_NORMAL_WINDOWS_SESSION_KEY]).toBe(true);
+
+      // Simulate MV3 Service Worker idle termination while 0 normal windows are open
+      vi.resetModules();
+      const reopenedWorker = await import('../src/core/session-engine');
+
+      // Opening a non-normal popup window MUST NOT consume hadZeroNormalWindows or trigger startup prompt
+      const popupWinRes = await reopenedWorker.handleWindowCreated(
+        { type: 'popup' },
+        t0 + 5_000,
+      );
+      expect(popupWinRes.triggeredZeroWindowStartup).toBe(false);
+      expect(sessionStore[HAD_ZERO_NORMAL_WINDOWS_SESSION_KEY]).toBe(true);
+
+      // Opening a new normal window from macOS Dock consumes hadZeroNormalWindows and sets pendingStartupPrompt = true!
+      env.setOpenWindows([{ id: 3, type: 'normal' }]);
+      env.setActiveTabs([]);
+      const dockReopenRes = await reopenedWorker.handleWindowCreated(
+        { type: 'normal' },
+        t0 + 10_000,
+      );
+      expect(dockReopenRes.triggeredZeroWindowStartup).toBe(true);
+      expect(sessionStore[HAD_ZERO_NORMAL_WINDOWS_SESSION_KEY]).toBe(false);
+      expect((await getRuntimeState()).pendingStartupPrompt).toBe(true);
+
+      // Subsequent Cmd+N normal window while browser already has windows does NOT re-trigger
+      await reopenedWorker.dismissStartupPrompt(t0 + 11_000);
+      expect((await getRuntimeState()).pendingStartupPrompt).toBeUndefined();
+      const cmdNRes = await reopenedWorker.handleWindowCreated(
+        { type: 'normal' },
+        t0 + 12_000,
+      );
+      expect(cmdNRes.triggeredZeroWindowStartup).toBe(false);
+      expect((await getRuntimeState()).pendingStartupPrompt).toBeUndefined();
+
+      // 3. Focusing mode, Leisure mode, and startupPromptMode === 'off' MUST NOT mis-trigger pendingStartupPrompt on zero-window reopen
+      await reopenedWorker.startFocus('专注写论文', 30, t0 + 20_000);
+      env.setOpenWindows([]);
+      await reopenedWorker.handleWindowRemoved(3);
+      env.setOpenWindows([{ id: 4, type: 'normal' }]);
+      const focusingReopen = await reopenedWorker.handleWindowCreated(
+        { type: 'normal' },
+        t0 + 25_000,
+      );
+      expect(focusingReopen.triggeredZeroWindowStartup).toBe(true);
+      expect(focusingReopen.startupResult?.runtimeState.mode).toBe('focusing');
+      expect(
+        focusingReopen.startupResult?.runtimeState.pendingStartupPrompt,
+      ).toBeUndefined();
+
+      await reopenedWorker.startLeisure({ durationMin: 20 }, t0 + 30_000);
+      env.setOpenWindows([]);
+      await reopenedWorker.handleWindowRemoved(4);
+      env.setOpenWindows([{ id: 5, type: 'normal' }]);
+      const leisureReopen = await reopenedWorker.handleWindowCreated(
+        { type: 'normal' },
+        t0 + 35_000,
+      );
+      expect(leisureReopen.triggeredZeroWindowStartup).toBe(true);
+      expect(leisureReopen.startupResult?.runtimeState.mode).toBe('leisure');
+      expect(
+        leisureReopen.startupResult?.runtimeState.pendingStartupPrompt,
+      ).toBeUndefined();
+
+      await reopenedWorker.endLeisure(t0 + 40_000);
+      await updateUserSettings({
+        preferences: { startupPromptMode: 'off' },
+      });
+      env.setOpenWindows([]);
+      await reopenedWorker.handleWindowRemoved(5);
+      env.setOpenWindows([{ id: 6, type: 'normal' }]);
+      const offReopen = await reopenedWorker.handleWindowCreated(
+        { type: 'normal' },
+        t0 + 45_000,
+      );
+      expect(offReopen.triggeredZeroWindowStartup).toBe(true);
+      expect(
+        offReopen.startupResult?.runtimeState.pendingStartupPrompt,
+      ).toBeUndefined();
+
+      // 4. Fallback without chrome.storage.session also works cleanly in startup_page mode
+      delete (
+        globalThis.chrome.storage as unknown as {
+          session?: unknown;
+        }
+      ).session;
+      await updateUserSettings({
+        preferences: { startupPromptMode: 'startup_page' },
+      });
+      env.tabsApi.create.mockClear();
+      env.setOpenWindows([]);
+      await reopenedWorker.handleWindowRemoved(6);
+      env.setOpenWindows([{ id: 7, type: 'normal' }]);
+      const fallbackStartupPageReopen = await reopenedWorker.handleWindowCreated(
+        undefined,
+        t0 + 50_000,
+      );
+      expect(fallbackStartupPageReopen.triggeredZeroWindowStartup).toBe(true);
+      expect(
+        fallbackStartupPageReopen.startupResult?.openedStartupPage,
+      ).toBe(true);
+      expect(env.tabsApi.create).toHaveBeenCalledTimes(1);
     });
   });
 });

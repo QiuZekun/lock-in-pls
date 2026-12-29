@@ -1275,7 +1275,8 @@ describe('Phase 7.0-B Content Script Detection & Lifecycle Regression (QA-07 / Q
       harness.allMessages.some(
         (m) =>
           m.type === 'START_FOCUS' &&
-          m.payload.intent === 'CS101 Week 5 Slides',
+          m.payload.intent === 'CS101 Week 5 Slides' &&
+          m.payload.originSource === 'pill',
       ),
     ).toBe(true);
 
@@ -1342,5 +1343,68 @@ describe('Phase 7.0-B Content Script Detection & Lifecycle Regression (QA-07 / Q
     expect(
       gateShadow.querySelector('button[aria-label="关闭窗口"]'),
     ).toBeNull();
+
+    // 5. Startup prompt protection in Content Script: cannot be closed or downgraded via ⌥⇧L, Escape, or backdrop click; only explicit "这次先跳过" dismisses it
+    const startupHarness = setupContentTestHarness({
+      url: 'https://moodle.university.edu/course/view.php?id=88',
+      runtimeState: { mode: 'idle', pendingStartupPrompt: true },
+      checkIdleHighRiskHandler: async () => ({
+        shouldPromptIntent: false,
+        shouldPromptStartup: true,
+      }),
+    });
+    await bootContentScript();
+    const startupShadow = startupHarness.createdShadowUis[0]!.shadow;
+    expect(startupShadow.textContent).toContain(
+      '刚打开浏览器，现在准备做什么？',
+    );
+
+    await act(async () => {
+      startupHarness.sendUiCommand({
+        type: 'UI_OPEN_INTENT_CARD',
+        payload: { source: 'shortcut' },
+      });
+      window.dispatchEvent(
+        new window.KeyboardEvent('keydown', {
+          key: 'Ò',
+          code: 'KeyL',
+          altKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      window.dispatchEvent(
+        new window.KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await flushAsyncWork();
+
+    // Startup card MUST still be open and non-downgraded!
+    expect(startupShadow.textContent).toContain(
+      '刚打开浏览器，现在准备做什么？',
+    );
+    expect(
+      startupHarness.allMessages.some(
+        (m) => m.type === 'DISMISS_STARTUP_PROMPT',
+      ),
+    ).toBe(false);
+
+    const skipBtn = Array.from(startupShadow.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '这次先跳过',
+    )!;
+    await act(async () => {
+      skipBtn.click();
+    });
+    await flushAsyncWork();
+    expect(
+      startupHarness.allMessages.some(
+        (m) => m.type === 'DISMISS_STARTUP_PROMPT',
+      ),
+    ).toBe(true);
   });
 });

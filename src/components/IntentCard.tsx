@@ -86,9 +86,9 @@ export function IntentCard({
   const isSwitchMode = mode === 'switch' && source === 'shortcut';
   const isStartupMode = source === 'startup';
   const isPillSource = source === 'pill';
-  // high_risk_idle 为强制表态门禁（必须选开启专注或纯休闲，不可点空白/×/Esc 绕过）；shortcut / startup / pill 均支持关闭
-  const isDismissible =
-    source === 'shortcut' || isStartupMode || isPillSource;
+  // high_risk_idle 与 startup 均要求显式表态（隐藏右上角 ×，禁止点空白/Esc/⌥⇧L 直接关闭；startup 保留底部显式「这次先跳过」按钮）；
+  // shortcut 与 pill 属于用户主动临时呼出，保持自由关闭
+  const isDismissible = source === 'shortcut' || isPillSource;
   const showLeisureExit =
     source === 'high_risk_idle' || isStartupMode || isPillSource;
 
@@ -431,12 +431,8 @@ export function IntentCard({
               type="button"
               onClick={onDismiss}
               disabled={busy}
-              aria-label={isStartupMode ? '这次先跳过' : '关闭窗口'}
-              title={
-                isStartupMode
-                  ? '这次先跳过 (Esc)'
-                  : '关闭 (Esc / ⌥⇧L)'
-              }
+              aria-label="关闭窗口"
+              title="关闭 (Esc / ⌥⇧L)"
               className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition-colors duration-150 hover:bg-slate-800 hover:text-slate-200 disabled:opacity-50"
             >
               <svg
@@ -712,7 +708,9 @@ export function IntentCard({
               role="status"
               className="mt-2.5 text-center text-xs text-amber-300/90"
             >
-              请填写本次目标开启专注，或选择下方纯休闲放行
+              {isStartupMode
+                ? '请填写本次目标开启专注、选择纯休闲，或点击下方「这次先跳过」'
+                : '请填写本次目标开启专注，或选择下方纯休闲放行'}
             </p>
           )}
 
@@ -847,7 +845,7 @@ export function IntentCard({
             </div>
           )}
 
-          {/* 开机主动询问专属弱化第 3 出口：「这次先跳过」（本次启动不再重复弹出） */}
+          {/* 开机主动询问专属弱化第 3 出口：「这次先跳过」（需显式点击，本次启动不再重复弹出） */}
           {isStartupMode && (
             <div className="mt-3 flex justify-center border-t border-white/8 pt-2.5">
               <button
@@ -857,9 +855,6 @@ export function IntentCard({
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium text-slate-500 transition-colors duration-150 hover:bg-slate-900/90 hover:text-slate-300 disabled:opacity-50"
               >
                 <span>这次先跳过</span>
-                <kbd className="rounded border border-white/10 bg-slate-900 px-1.5 py-0.5 font-sans text-[11px] text-slate-500">
-                  Esc
-                </kbd>
               </button>
             </div>
           )}

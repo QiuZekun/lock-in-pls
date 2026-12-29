@@ -329,6 +329,7 @@ export function App() {
       payload: {
         intent,
         ...(durationMin !== undefined ? { durationMin } : {}),
+        originSource: 'startup',
       },
     });
     if (!res.ok) {

@@ -1530,5 +1530,102 @@ describe('Phase 7.0-B UI Interactions & Preview Sandbox Regression (QA-03 / QA-0
         container.querySelector('[data-testid="current-page-intent-chip"]'),
       ).toBeNull();
     });
+
+    it('[Phase 8.6] hides × button and blocks backdrop click, Escape, and ⌥⇧L dismiss on source="startup" IntentCard (showing gentle shake hint), while exiting cleanly on explicit "这次先跳过" click', async () => {
+      const onStartFocus = vi.fn(async () => undefined);
+      const onStartLeisure = vi.fn(async () => undefined);
+      const onDismiss = vi.fn();
+      const onShortcutToggle = vi.fn();
+
+      const { container, root } = mountInDom(
+        <IntentCard
+          source="startup"
+          mode="start"
+          currentPageSuggestion="CS101 Week 5 Slides"
+          suggestions={['查技术报错']}
+          onStartFocus={onStartFocus}
+          onStartLeisure={onStartLeisure}
+          onDismiss={onDismiss}
+          onShortcutToggle={onShortcutToggle}
+        />,
+      );
+
+      await act(async () => {
+        root.render(
+          <IntentCard
+            source="startup"
+            mode="start"
+            currentPageSuggestion="CS101 Week 5 Slides"
+            suggestions={['查技术报错']}
+            onStartFocus={onStartFocus}
+            onStartLeisure={onStartLeisure}
+            onDismiss={onDismiss}
+            onShortcutToggle={onShortcutToggle}
+          />,
+        );
+      });
+
+      // 1. Top-right × close button MUST NOT render on source="startup"
+      expect(
+        container.querySelector('button[aria-label="关闭窗口"]'),
+      ).toBeNull();
+      expect(
+        container.querySelector('button[aria-label="这次先跳过"]'),
+      ).toBeNull();
+
+      const dialogBackdrop = container.querySelector(
+        '[role="dialog"]',
+      ) as HTMLElement;
+      const input = container.querySelector(
+        'input[name="lock-in-pls-intent-query"]',
+      ) as HTMLInputElement;
+      expect(dialogBackdrop).not.toBeNull();
+      expect(input).not.toBeNull();
+
+      // 2. Clicking backdrop blank area MUST NOT dismiss; triggers shake guidance & refocuses input
+      input.blur();
+      await act(async () => {
+        dialogBackdrop.click();
+      });
+      expect(onDismiss).not.toHaveBeenCalled();
+      expect(container.querySelector('[role="status"]')?.textContent).toContain(
+        '这次先跳过',
+      );
+      expect(document.activeElement).toBe(input);
+
+      // 3. Pressing Escape or ⌥⇧L MUST NOT dismiss or trigger shortcut close
+      await act(async () => {
+        window.dispatchEvent(
+          new window.KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        window.dispatchEvent(
+          new window.KeyboardEvent('keydown', {
+            key: 'Ò',
+            code: 'KeyL',
+            altKey: true,
+            shiftKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      expect(onDismiss).not.toHaveBeenCalled();
+      expect(onShortcutToggle).not.toHaveBeenCalled();
+
+      // 4. Clicking explicit bottom "这次先跳过" button cleanly triggers onDismiss
+      const explicitSkipBtn = Array.from(
+        container.querySelectorAll('button'),
+      ).find((b) => b.textContent?.trim() === '这次先跳过');
+      expect(explicitSkipBtn).toBeDefined();
+
+      await act(async () => {
+        explicitSkipBtn!.click();
+      });
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+    });
   });
 });

@@ -8,6 +8,7 @@ import type {
   CheckPageResponsePayload,
   ContentUiCommandMessage,
   DetectedPageType,
+  FocusOriginSource,
   InterventionAction,
   SmartFallbackStrategy,
   StateSnapshot,
@@ -441,13 +442,36 @@ export async function getStateSnapshot(
   };
 }
 
+export interface StartFocusOriginContext {
+  tabId?: number;
+  url?: string;
+  originSource?: FocusOriginSource;
+}
+
+function isValidHttpAnchorUrl(url: string | undefined): url is string {
+  if (!isHttpUrl(url)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 开启专注模式
+ * - 若发起专注的源页面满足初始正事锚点条件（非 high_risk_idle、合法 http/https、非 Layer 1 隐私页、
+ *   非门户首页/信息流/纯沉浸刷屏流），创建会话时即刻登记 lastOnTrackTabId / tabLastOnTrackUrl / tabLastOnTrackAt，
+ *   防止用户在源页面 700ms 语义检测返回前立即新开 Tab 跑偏导致回退落入空白新标签页；
+ * - 不提前写入 passedUrlCache 或 onTrackRefs，仍由正常语义检测流负责缓存与收尾链接沉淀。
  */
 export async function startFocus(
   intent: string,
   durationMin?: number,
   now: number = Date.now(),
+  origin?: StartFocusOriginContext,
 ): Promise<RuntimeState> {
   const trimmedIntent = intent.trim();
   if (!trimmedIntent) {
@@ -466,6 +490,29 @@ export async function startFocus(
       ? now + Math.round(durationMin * 60_000)
       : undefined;
 
+  const settings = await getUserSettings();
+  let initialAnchorTabId: number | undefined;
+  let initialAnchorUrl: string | undefined;
+
+  if (
+    origin &&
+    origin.originSource !== 'high_risk_idle' &&
+    typeof origin.tabId === 'number' &&
+    Number.isInteger(origin.tabId) &&
+    isValidHttpAnchorUrl(origin.url) &&
+    !isPrivacyUrl(origin.url, settings.customPrivacyRules)
+  ) {
+    const classification = classifyPage(origin.url, settings.highRiskDomains);
+    if (
+      !classification.isFeed &&
+      !classification.isPortalHome &&
+      classification.homePolicy !== 'immersive_feed'
+    ) {
+      initialAnchorTabId = origin.tabId;
+      initialAnchorUrl = origin.url;
+    }
+  }
+
   const session: SessionState = {
     id: createSessionId(now),
     intent: trimmedIntent,
@@ -473,7 +520,16 @@ export async function startFocus(
     ...(endAt !== undefined ? { endAt } : {}),
     consecutiveOffTrackCount: 0,
     nudgeCount: 0,
-    tabLastOnTrackUrl: {},
+    ...(initialAnchorTabId !== undefined
+      ? { lastOnTrackTabId: initialAnchorTabId }
+      : {}),
+    tabLastOnTrackUrl:
+      initialAnchorTabId !== undefined && initialAnchorUrl !== undefined
+        ? { [initialAnchorTabId]: initialAnchorUrl }
+        : {},
+    ...(initialAnchorTabId !== undefined
+      ? { tabLastOnTrackAt: { [initialAnchorTabId]: now } }
+      : {}),
     passedUrlCache: {},
     whitelistUrls: [],
     snoozedTabs: {},
@@ -818,6 +874,90 @@ export async function dismissStartupPrompt(
 export const MAX_STARTUP_PAGE_RETRY_ATTEMPTS = 3;
 export const STARTUP_PAGE_RETRY_SESSION_KEY = 'startupPageRetryCount';
 export const STARTUP_PAGE_NEEDS_RETRY_SESSION_KEY = 'startupPageNeedsRetry';
+/** macOS 关闭全部普通窗口（未 Cmd+Q 退出进程）后重开新窗口视作新启动的会话存储键 */
+export const HAD_ZERO_NORMAL_WINDOWS_SESSION_KEY = 'hadZeroNormalWindows';
+
+interface ZeroWindowReopenTracker {
+  initialized: boolean;
+  hadZeroNormalWindows: boolean;
+  queue: Promise<void>;
+}
+
+const zeroWindowByStorage = new WeakMap<object, ZeroWindowReopenTracker>();
+const fallbackZeroWindowTracker: ZeroWindowReopenTracker = {
+  initialized: false,
+  hadZeroNormalWindows: false,
+  queue: Promise.resolve(),
+};
+
+function getZeroWindowReopenTracker(): ZeroWindowReopenTracker {
+  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+    let scoped = zeroWindowByStorage.get(chrome.storage.local);
+    if (!scoped) {
+      scoped = {
+        initialized: false,
+        hadZeroNormalWindows: false,
+        queue: Promise.resolve(),
+      };
+      zeroWindowByStorage.set(chrome.storage.local, scoped);
+    }
+    return scoped;
+  }
+  return fallbackZeroWindowTracker;
+}
+
+function runInZeroWindowQueue<T>(
+  tracker: ZeroWindowReopenTracker,
+  task: () => Promise<T>,
+): Promise<T> {
+  const next = tracker.queue.catch(() => undefined).then(task);
+  tracker.queue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+async function persistHadZeroNormalWindows(
+  tracker: ZeroWindowReopenTracker,
+  hadZeroNormalWindows: boolean,
+): Promise<void> {
+  tracker.initialized = true;
+  tracker.hadZeroNormalWindows = hadZeroNormalWindows;
+
+  const sessionArea = getChromeSessionStorage();
+  if (!sessionArea) {
+    return;
+  }
+  try {
+    await sessionArea.set({
+      [HAD_ZERO_NORMAL_WINDOWS_SESSION_KEY]: hadZeroNormalWindows,
+    });
+  } catch {
+    // Fall back gracefully to in-memory tracker when storage.session write is unavailable
+  }
+}
+
+async function loadHadZeroNormalWindows(
+  tracker: ZeroWindowReopenTracker,
+): Promise<boolean> {
+  const sessionArea = getChromeSessionStorage();
+  if (!sessionArea) {
+    return tracker.initialized ? tracker.hadZeroNormalWindows : false;
+  }
+  try {
+    const data = await sessionArea.get([HAD_ZERO_NORMAL_WINDOWS_SESSION_KEY]);
+    const raw = data?.[HAD_ZERO_NORMAL_WINDOWS_SESSION_KEY];
+    if (typeof raw === 'boolean') {
+      tracker.initialized = true;
+      tracker.hadZeroNormalWindows = raw;
+      return raw;
+    }
+    return tracker.initialized ? tracker.hadZeroNormalWindows : false;
+  } catch {
+    return tracker.initialized ? tracker.hadZeroNormalWindows : false;
+  }
+}
 
 interface StartupPageRetryTracker {
   initialized: boolean;
@@ -1267,6 +1407,7 @@ export interface HandleBrowserStartupResult {
 export async function handleBrowserStartup(
   now: number = Date.now(),
 ): Promise<HandleBrowserStartupResult> {
+  await persistHadZeroNormalWindows(getZeroWindowReopenTracker(), false);
   const [{ runtimeState: reconciledState, expired, expiredFocusSession }, settings] =
     await Promise.all([reconcileExpiredState(now), getUserSettings()]);
 
@@ -1397,6 +1538,96 @@ export async function handleBrowserStartup(
     ...(expiredFocusSession ? { expiredFocusSession } : {}),
     startupMode,
     ...(promptedTabId !== undefined ? { promptedTabId } : {}),
+  };
+}
+
+export interface HandleWindowCreatedResult {
+  triggeredZeroWindowStartup: boolean;
+  startupResult?: HandleBrowserStartupResult;
+  retryResult?: RetryPendingStartupPageResult;
+}
+
+/**
+ * macOS 零窗口检测（监听 chrome.windows.onRemoved）：
+ * 查询剩余普通浏览器窗口（windowTypes: ['normal']），当普通窗口归零时持久化标记 hadZeroNormalWindows = true，
+ * 使下次从 Dock 重开窗口时同样触发启动意图引导。
+ */
+export async function handleWindowRemoved(
+  _removedWindowId?: number,
+): Promise<{ hadZeroNormalWindows: boolean }> {
+  const tracker = getZeroWindowReopenTracker();
+
+  return runInZeroWindowQueue(tracker, async () => {
+    if (
+      typeof chrome === 'undefined' ||
+      typeof chrome.windows?.getAll !== 'function'
+    ) {
+      return {
+        hadZeroNormalWindows: await loadHadZeroNormalWindows(tracker),
+      };
+    }
+
+    try {
+      const remaining = await chrome.windows.getAll({
+        windowTypes: ['normal'],
+      });
+      const normalCount = Array.isArray(remaining)
+        ? remaining.filter((win) => !win.type || win.type === 'normal').length
+        : 0;
+
+      if (normalCount === 0) {
+        await persistHadZeroNormalWindows(tracker, true);
+        return { hadZeroNormalWindows: true };
+      }
+
+      return {
+        hadZeroNormalWindows: await loadHadZeroNormalWindows(tracker),
+      };
+    } catch {
+      return {
+        hadZeroNormalWindows: await loadHadZeroNormalWindows(tracker),
+      };
+    }
+  });
+}
+
+/**
+ * 窗口新建调度（监听 chrome.windows.onCreated）：
+ * - 若新建的是普通窗口（win.type === 'normal' 或未指定）且先前普通窗口曾归零（hadZeroNormalWindows === true），
+ *   立即清零标记并复用 handleBrowserStartup() 启动意图引导；
+ * - 否则保持既有 N-07 retryPendingStartupPageIfNeeded() 有界重试逻辑不变。
+ */
+export async function handleWindowCreated(
+  win?: Pick<chrome.windows.Window, 'type'>,
+  now: number = Date.now(),
+): Promise<HandleWindowCreatedResult> {
+  const tracker = getZeroWindowReopenTracker();
+  const isNormalWindow = !win || win.type === undefined || win.type === 'normal';
+
+  const shouldTriggerStartup = await runInZeroWindowQueue(tracker, async () => {
+    if (!isNormalWindow) {
+      return false;
+    }
+    const hadZero = await loadHadZeroNormalWindows(tracker);
+    if (!hadZero) {
+      return false;
+    }
+    await persistHadZeroNormalWindows(tracker, false);
+    return true;
+  });
+
+  if (shouldTriggerStartup) {
+    const startupResult = await handleBrowserStartup(now);
+    return {
+      triggeredZeroWindowStartup: true,
+      startupResult,
+    };
+  }
+
+  const retryResult = await retryPendingStartupPageIfNeeded(now);
+  return {
+    triggeredZeroWindowStartup: false,
+    retryResult,
   };
 }
 

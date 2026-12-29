@@ -14,6 +14,8 @@ import {
   handleSessionAlarm,
   handleSoftNudgeExpired,
   handleTabRemoved,
+  handleWindowCreated,
+  handleWindowRemoved,
   reconcileExpiredState,
   retryPendingStartupPageIfNeeded,
   snoozeCurrentPage,
@@ -129,9 +131,46 @@ export async function dispatchBackgroundRequest(
     }
 
     case 'START_FOCUS': {
+      let originTabId: number | undefined;
+      let originUrl: string | undefined;
+
+      if (
+        typeof sender.tab?.id === 'number' &&
+        isHttpTabUrl(sender.tab.url)
+      ) {
+        originTabId = sender.tab.id;
+        originUrl = sender.tab.url;
+      } else if (
+        (!sender.tab || !sender.tab.url) &&
+        typeof chrome.tabs?.query === 'function'
+      ) {
+        try {
+          const [activeTab] = await chrome.tabs.query({
+            active: true,
+            currentWindow: true,
+          });
+          if (
+            activeTab &&
+            typeof activeTab.id === 'number' &&
+            isHttpTabUrl(activeTab.url)
+          ) {
+            originTabId = activeTab.id;
+            originUrl = activeTab.url;
+          }
+        } catch {
+          // Ignore tab query errors and proceed without initial anchor
+        }
+      }
+
       const runtimeState = await startFocus(
         message.payload.intent,
         message.payload.durationMin,
+        Date.now(),
+        {
+          tabId: originTabId,
+          url: originUrl,
+          originSource: message.payload.originSource,
+        },
       );
       void broadcastRuntimeState(runtimeState);
       return { runtimeState };
@@ -324,10 +363,32 @@ export default defineBackground(() => {
     }
   });
 
-  // 冷启动窗口尚未就绪导致 startup-prompt.html 未能创建时，在首个窗口/标签页创建时执行有界重试
+  // macOS 关闭全部普通窗口后重开窗口视作新启动；非零窗口新建保持 N-07 询问页有界重试
+  if (chrome.windows?.onRemoved) {
+    chrome.windows.onRemoved.addListener((windowId) => {
+      void handleWindowRemoved(windowId);
+    });
+  }
+
   if (chrome.windows?.onCreated) {
-    chrome.windows.onCreated.addListener(() => {
-      void retryPendingStartupPageIfNeeded();
+    chrome.windows.onCreated.addListener((win) => {
+      void (async () => {
+        const res = await handleWindowCreated(win);
+        if (res.triggeredZeroWindowStartup && res.startupResult) {
+          const { runtimeState, expired, expiredFocusSession } =
+            res.startupResult;
+          if (expired || runtimeState.pendingWrapUpSession) {
+            await syncExpiredStateAndPendingWrapUp(
+              runtimeState,
+              expired,
+              expiredFocusSession,
+            );
+          }
+          if (!expired && runtimeState.pendingStartupPrompt) {
+            await broadcastRuntimeState(runtimeState);
+          }
+        }
+      })();
     });
   }
 

@@ -49,6 +49,9 @@ export type IntentCardSource =
   | 'startup'
   | 'pill';
 
+/** 开启专注动作的发起入口来源 */
+export type FocusOriginSource = IntentCardSource | 'popup';
+
 /** 智能回退命中策略（对应 PRD 3.3 门户原地刷新重搜 + 情形 A / B / C） */
 export type SmartFallbackStrategy =
   | 'reload_portal_home'
@@ -120,7 +123,11 @@ export interface BackgroundRequestMap {
 
   /** 2. 会话控制（专注 / 切换意图 / 收尾完成 / 放弃结束 / 休闲模式） */
   START_FOCUS: {
-    request: { intent: string; durationMin?: number };
+    request: {
+      intent: string;
+      durationMin?: number;
+      originSource?: FocusOriginSource;
+    };
     response: { runtimeState: RuntimeState };
   };
   SWITCH_INTENT: {
