@@ -128,4 +128,26 @@ describe('extractPageIntentSuggestion pure local document.title cleaner', () => 
       extractPageIntentSuggestion('github.com/wxt-dev/wxt/issues/12'),
     ).toBeUndefined();
   });
+
+  it('[M2-06] strips full-width bracket and space-free leading unread badges only when valid title content follows, preserving "(1)" and "CS(101)"', () => {
+    expect(extractPageIntentSuggestion('(3)课件')).toBe('课件');
+    expect(extractPageIntentSuggestion('（3） 课件')).toBe('课件');
+    expect(extractPageIntentSuggestion('（12+）课件')).toBe('课件');
+    expect(extractPageIntentSuggestion('(12+)课件')).toBe('课件');
+    expect(
+      extractPageIntentSuggestion('（99+） 模电期末复习串讲_哔哩哔哩'),
+    ).toBe('模电期末复习串讲');
+    expect(
+      extractPageIntentSuggestion('（12 条消息）嵌入式学习路线 - 知乎'),
+    ).toBe('嵌入式学习路线');
+
+    // Must NOT strip when no valid title content follows, and must NOT damage legitimate strings
+    expect(extractPageIntentSuggestion('(1)')).toBe('(1)');
+    expect(extractPageIntentSuggestion('（1）')).toBe('（1）');
+    expect(extractPageIntentSuggestion('CS(101)')).toBe('CS(101)');
+    expect(extractPageIntentSuggestion('CS（101）')).toBe('CS（101）');
+    expect(extractPageIntentSuggestion('(2026)期末真题解析')).toBe(
+      '(2026)期末真题解析',
+    );
+  });
 });

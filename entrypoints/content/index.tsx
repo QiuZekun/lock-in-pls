@@ -343,9 +343,10 @@ export default defineContentScript({
     let trackedRawUrl = window.location.href;
     let trackedNormalizedUrl = normalizeUrlForCache(trackedRawUrl);
     let lastStableTitle = document.title;
-    let lastStableShortsTitle = isYoutubeShortsUrl(trackedRawUrl)
-      ? extractYoutubeShortsActiveTitle(document, window)
-      : '';
+    let lastStableShortsTitle =
+      !isCurrentPagePrivacy && isYoutubeShortsUrl(trackedRawUrl)
+        ? extractYoutubeShortsActiveTitle(document, window)
+        : '';
 
     let currentClassification: PageClassification = classifyPage(
       trackedRawUrl,
@@ -360,6 +361,19 @@ export default defineContentScript({
     let graceCompletedRouteKey: string | null = null;
     let lastGraceExtendAt = 0;
     let lastShortcutToggleAt = 0;
+
+    // 胶囊换角与折叠写盘序号及已确认回滚基线
+    let cornerSaveSeq = 0;
+    let cornerRenderRevision = 0;
+    let inFlightCornerSeq = 0;
+    let confirmedCornerSeq = 0;
+    let confirmedPillCorner: PillCorner =
+      settings.preferences.pillCorner ?? 'bottom-right';
+
+    let collapsedSaveSeq = 0;
+    let inFlightCollapsedSeq = 0;
+    let confirmedCollapsedSeq = 0;
+    let confirmedPillCollapsed = Boolean(settings.preferences.pillCollapsed);
 
     let settleDebounceTimer: number | null = null;
     let titleWaitTimer: number | null = null;
@@ -426,22 +440,11 @@ export default defineContentScript({
       clearPendingSettle();
       clearGracePeriod();
       clearFeedRecheck();
-      clearUrlPoll();
       inFlightRouteKey = null;
       graceCompletedRouteKey = null;
     };
 
-    const shouldKeepUrlPollActive = (): boolean => {
-      if (ctx.isInvalid || isCurrentPagePrivacy) {
-        return false;
-      }
-      if (runtimeState.mode === 'focusing' && Boolean(runtimeState.session)) {
-        return true;
-      }
-      const visibilityMode: PillVisibilityMode =
-        settings.preferences.pillVisibilityMode ?? 'always_on';
-      return visibilityMode === 'always_on';
-    };
+    const shouldKeepUrlPollActive = (): boolean => !ctx.isInvalid;
 
     const ensureUrlPollRunning = () => {
       if (urlPollTimer !== null || !shouldKeepUrlPollActive()) return;
@@ -943,6 +946,14 @@ export default defineContentScript({
           return;
         }
 
+        if (
+          isCurrentPagePrivacy ||
+          isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+        ) {
+          enterPrivacyPassThrough();
+          return;
+        }
+
         const prevTitleTrimmed = options.previousTitle?.trim() ?? '';
         const currentTitleTrimmed = document.title.trim();
         const prevShortsTrimmed = options.previousShortsTitle?.trim() ?? '';
@@ -975,8 +986,15 @@ export default defineContentScript({
             if (
               ctx.isInvalid ||
               seq !== checkSequence ||
-              runtimeState.mode !== 'focusing'
+              runtimeState.mode !== 'focusing' ||
+              isCurrentPagePrivacy ||
+              isPrivacyUrl(window.location.href, settings.customPrivacyRules)
             ) {
+              if (
+                isPrivacyUrl(window.location.href, settings.customPrivacyRules)
+              ) {
+                enterPrivacyPassThrough();
+              }
               return;
             }
             void runCheckPageRequest({
@@ -1046,6 +1064,7 @@ export default defineContentScript({
       intentCard = { ...intentCard, open: false };
       wrapUpSession = null;
       stopAllDetection();
+      ensureUrlPollRunning();
       scheduleUiSync();
     }
 
@@ -1186,11 +1205,14 @@ export default defineContentScript({
         if (wasPrivacy || intentCard.open) {
           scheduleUiSync();
         }
+        if (wasPrivacy && runtimeState.mode === 'idle') {
+          void checkAndOpenIdlePrompt();
+        }
         return;
       }
 
-      // 仅追踪参数或纯锚点 hash 变化时，不重复触发检测
-      if (trackedNormalizedUrl === prevNormalizedUrl && !isCurrentPagePrivacy) {
+      // 仅追踪参数或纯锚点 hash 变化（且并非从隐私路径跳出）时，不重复触发检测
+      if (!wasPrivacy && trackedNormalizedUrl === prevNormalizedUrl) {
         lastStableTitle = document.title || lastStableTitle;
         return;
       }
@@ -1256,6 +1278,11 @@ export default defineContentScript({
     };
 
     const handlePillCornerChange = async (nextCorner: PillCorner) => {
+      const seq = ++cornerSaveSeq;
+      cornerRenderRevision += 1;
+      inFlightCornerSeq = seq;
+      const rollbackCorner = confirmedPillCorner;
+
       settings = {
         ...settings,
         preferences: {
@@ -1264,21 +1291,65 @@ export default defineContentScript({
         },
       };
       scheduleUiSync();
-      const res = await sendBackgroundMessage({
-        type: 'UPDATE_USER_SETTINGS',
-        payload: {
-          patch: {
-            preferences: { pillCorner: nextCorner },
+
+      try {
+        const res = await sendBackgroundMessage({
+          type: 'UPDATE_USER_SETTINGS',
+          payload: {
+            patch: {
+              preferences: { pillCorner: nextCorner },
+            },
           },
-        },
-      });
-      if (res.ok && !ctx.isInvalid) {
-        settings = res.data.settings;
+        });
+        if (ctx.isInvalid) return;
+
+        if (res.ok) {
+          if (seq >= confirmedCornerSeq) {
+            confirmedCornerSeq = seq;
+            confirmedPillCorner =
+              res.data.settings.preferences.pillCorner ?? nextCorner;
+          }
+          if (seq === cornerSaveSeq) {
+            inFlightCornerSeq = 0;
+            cornerRenderRevision += 1;
+            settings = {
+              ...res.data.settings,
+              preferences: {
+                ...res.data.settings.preferences,
+                ...(inFlightCollapsedSeq > 0
+                  ? { pillCollapsed: settings.preferences.pillCollapsed }
+                  : {}),
+              },
+            };
+            scheduleUiSync();
+          }
+          return;
+        }
+      } catch {
+        if (ctx.isInvalid) return;
+      }
+
+      if (seq === cornerSaveSeq) {
+        inFlightCornerSeq = 0;
+        cornerRenderRevision += 1;
+        const targetCorner =
+          confirmedCornerSeq > 0 ? confirmedPillCorner : rollbackCorner;
+        settings = {
+          ...settings,
+          preferences: {
+            ...settings.preferences,
+            pillCorner: targetCorner,
+          },
+        };
         scheduleUiSync();
       }
     };
 
     const handlePillCollapsedChange = async (nextCollapsed: boolean) => {
+      const seq = ++collapsedSaveSeq;
+      inFlightCollapsedSeq = seq;
+      const rollbackCollapsed = confirmedPillCollapsed;
+
       settings = {
         ...settings,
         preferences: {
@@ -1287,22 +1358,67 @@ export default defineContentScript({
         },
       };
       scheduleUiSync();
-      const res = await sendBackgroundMessage({
-        type: 'UPDATE_USER_SETTINGS',
-        payload: {
-          patch: {
-            preferences: { pillCollapsed: nextCollapsed },
+
+      try {
+        const res = await sendBackgroundMessage({
+          type: 'UPDATE_USER_SETTINGS',
+          payload: {
+            patch: {
+              preferences: { pillCollapsed: nextCollapsed },
+            },
           },
-        },
-      });
-      if (res.ok && !ctx.isInvalid) {
-        settings = res.data.settings;
+        });
+        if (ctx.isInvalid) return;
+
+        if (res.ok) {
+          if (seq >= confirmedCollapsedSeq) {
+            confirmedCollapsedSeq = seq;
+            confirmedPillCollapsed = Boolean(
+              res.data.settings.preferences.pillCollapsed ?? nextCollapsed,
+            );
+          }
+          if (seq === collapsedSaveSeq) {
+            inFlightCollapsedSeq = 0;
+            settings = {
+              ...res.data.settings,
+              preferences: {
+                ...res.data.settings.preferences,
+                ...(inFlightCornerSeq > 0
+                  ? { pillCorner: settings.preferences.pillCorner }
+                  : {}),
+              },
+            };
+            scheduleUiSync();
+          }
+          return;
+        }
+      } catch {
+        if (ctx.isInvalid) return;
+      }
+
+      if (seq === collapsedSaveSeq) {
+        inFlightCollapsedSeq = 0;
+        const targetCollapsed =
+          confirmedCollapsedSeq > 0
+            ? confirmedPillCollapsed
+            : rollbackCollapsed;
+        settings = {
+          ...settings,
+          preferences: {
+            ...settings.preferences,
+            pillCollapsed: targetCollapsed,
+          },
+        };
         scheduleUiSync();
       }
     };
 
     const handleOpenIntentCardFromPill = () => {
       if (ctx.isInvalid) return;
+
+      if (window.location.href !== trackedRawUrl) {
+        handleUrlChangeDetected();
+      }
 
       if (
         isCurrentPagePrivacy ||
@@ -1479,6 +1595,10 @@ export default defineContentScript({
     const handleShortcutToggle = () => {
       if (ctx.isInvalid) return;
 
+      if (window.location.href !== trackedRawUrl) {
+        handleUrlChangeDetected();
+      }
+
       // 隐私直通页保持零打扰、零挂载
       if (
         isCurrentPagePrivacy ||
@@ -1531,7 +1651,27 @@ export default defineContentScript({
     const handleTimerExpired = () => {
       void sendBackgroundMessage({ type: 'GET_STATE' }).then((res) => {
         if (res.ok) {
-          settings = res.data.settings;
+          if (inFlightCornerSeq === 0) {
+            confirmedPillCorner =
+              res.data.settings.preferences.pillCorner ?? 'bottom-right';
+          }
+          if (inFlightCollapsedSeq === 0) {
+            confirmedPillCollapsed = Boolean(
+              res.data.settings.preferences.pillCollapsed,
+            );
+          }
+          settings = {
+            ...res.data.settings,
+            preferences: {
+              ...res.data.settings.preferences,
+              ...(inFlightCornerSeq > 0
+                ? { pillCorner: settings.preferences.pillCorner }
+                : {}),
+              ...(inFlightCollapsedSeq > 0
+                ? { pillCollapsed: settings.preferences.pillCollapsed }
+                : {}),
+            },
+          };
           applyIncomingRuntimeState(res.data.runtimeState);
         }
       });
@@ -1749,6 +1889,7 @@ export default defineContentScript({
               indicator={pillOverride?.indicator ?? 'on_track'}
               reason={pillOverride?.reason}
               corner={activePillCorner}
+              cornerRevision={cornerRenderRevision}
               collapsed={activePillCollapsed}
               onCornerChange={handlePillCornerChange}
               onCollapsedChange={handlePillCollapsedChange}
@@ -2060,19 +2201,31 @@ export default defineContentScript({
     };
 
     const checkAndOpenIdlePrompt = async () => {
+      const targetUrl = window.location.href;
       if (
         ctx.isInvalid ||
         runtimeState.mode !== 'idle' ||
-        wrapUpSession !== null
+        wrapUpSession !== null ||
+        isCurrentPagePrivacy ||
+        isPrivacyUrl(targetUrl, settings.customPrivacyRules)
       ) {
         return;
       }
 
+      const requestNormalizedUrl = normalizeUrlForCache(targetUrl);
       const checkRes = await sendBackgroundMessage({
         type: 'CHECK_IDLE_HIGH_RISK',
-        payload: { url: window.location.href },
+        payload: { url: targetUrl },
       });
-      if (ctx.isInvalid || !checkRes.ok || runtimeState.mode !== 'idle') {
+      if (
+        ctx.isInvalid ||
+        !checkRes.ok ||
+        runtimeState.mode !== 'idle' ||
+        wrapUpSession !== null ||
+        isCurrentPagePrivacy ||
+        isPrivacyUrl(window.location.href, settings.customPrivacyRules) ||
+        normalizeUrlForCache(window.location.href) !== requestNormalizedUrl
+      ) {
         return;
       }
 
@@ -2109,13 +2262,15 @@ export default defineContentScript({
         }
         return;
       }
+      if (window.location.href !== trackedRawUrl) {
+        handleUrlChangeDetected();
+        return;
+      }
       if (runtimeState.mode === 'focusing' && runtimeState.session) {
-        if (window.location.href !== trackedRawUrl) {
-          handleUrlChangeDetected();
-        }
         return;
       }
       if (
+        !isCurrentPagePrivacy &&
         runtimeState.mode === 'idle' &&
         runtimeState.pendingStartupPrompt &&
         !intentCard.open
@@ -2165,7 +2320,24 @@ export default defineContentScript({
 
     const unsubSettings = onUserSettingsChanged((next) => {
       const prevPrivacyRules = settings.customPrivacyRules;
-      settings = next;
+      if (inFlightCornerSeq === 0) {
+        confirmedPillCorner = next.preferences.pillCorner ?? 'bottom-right';
+      }
+      if (inFlightCollapsedSeq === 0) {
+        confirmedPillCollapsed = Boolean(next.preferences.pillCollapsed);
+      }
+      settings = {
+        ...next,
+        preferences: {
+          ...next.preferences,
+          ...(inFlightCornerSeq > 0
+            ? { pillCorner: settings.preferences.pillCorner }
+            : {}),
+          ...(inFlightCollapsedSeq > 0
+            ? { pillCollapsed: settings.preferences.pillCollapsed }
+            : {}),
+        },
+      };
 
       const nextIsPrivacy = isPrivacyUrl(
         window.location.href,
@@ -2178,6 +2350,7 @@ export default defineContentScript({
 
       if (isCurrentPagePrivacy && prevPrivacyRules !== next.customPrivacyRules) {
         isCurrentPagePrivacy = false;
+        ensureUrlPollRunning();
         if (
           runtimeState.mode === 'focusing' &&
           runtimeState.session &&
@@ -2185,6 +2358,9 @@ export default defineContentScript({
         ) {
           evaluateFocusingRoute({ trigger: 'settings_change' });
           return;
+        }
+        if (runtimeState.mode === 'idle') {
+          void checkAndOpenIdlePrompt();
         }
       }
 
@@ -2219,6 +2395,9 @@ export default defineContentScript({
           break;
         }
         case 'UI_OPEN_INTENT_CARD': {
+          if (window.location.href !== trackedRawUrl) {
+            handleUrlChangeDetected();
+          }
           if (
             isCurrentPagePrivacy ||
             isPrivacyUrl(window.location.href, settings.customPrivacyRules)
@@ -2367,22 +2546,39 @@ export default defineContentScript({
           return false;
         }
         case 'UI_TRIGGER_PAGE_CHECK': {
-          if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
-            return;
-          }
           if (message.payload.reason === 'history_state_updated') {
             if (window.location.href !== trackedRawUrl) {
               handleUrlChangeDetected();
-            } else if (
+              return;
+            }
+            if (
               isPrivacyUrl(window.location.href, settings.customPrivacyRules)
             ) {
-              enterPrivacyPassThrough();
+              if (!isCurrentPagePrivacy) {
+                enterPrivacyPassThrough();
+              }
+              return;
+            }
+            if (isCurrentPagePrivacy) {
+              isCurrentPagePrivacy = false;
+              ensureUrlPollRunning();
+              if (runtimeState.mode === 'focusing' && runtimeState.session) {
+                evaluateFocusingRoute({ trigger: 'spa_nav' });
+              } else {
+                scheduleUiSync();
+                if (runtimeState.mode === 'idle') {
+                  void checkAndOpenIdlePrompt();
+                }
+              }
             }
             return;
           }
           // reason === 'tab_activated'
           if (window.location.href !== trackedRawUrl) {
             handleUrlChangeDetected();
+            return;
+          }
+          if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
             return;
           }
           evaluateFocusingRoute({ trigger: 'tab_activated' });
@@ -2399,6 +2595,7 @@ export default defineContentScript({
       mountGeneration += 1;
       checkedRouteKeys.clear();
       stopAllDetection();
+      clearUrlPoll();
       window.removeEventListener('keydown', handleShortcutCaptureKeyDown, true);
       window.removeEventListener('popstate', handleUrlChangeDetected);
       window.removeEventListener('hashchange', handleUrlChangeDetected);
@@ -2436,6 +2633,9 @@ export default defineContentScript({
       if (stateRes.ok) {
         runtimeState = stateRes.data.runtimeState;
         settings = stateRes.data.settings;
+        confirmedPillCorner =
+          settings.preferences.pillCorner ?? 'bottom-right';
+        confirmedPillCollapsed = Boolean(settings.preferences.pillCollapsed);
       }
 
       // Layer 1 隐私红线前置总开关：命中内置或自定义隐私规则时，无论 always_on 与否均强制零挂载、零正文读取、零检测请求

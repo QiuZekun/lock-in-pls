@@ -17,6 +17,7 @@ import {
   handleWindowCreated,
   handleWindowRemoved,
   reconcileExpiredState,
+  resolveIsNormalWindow,
   retryPendingStartupPageIfNeeded,
   snoozeCurrentPage,
   startFocus,
@@ -221,6 +222,7 @@ export async function dispatchBackgroundRequest(
     }
 
     case 'CHECK_IDLE_HIGH_RISK': {
+      const isNormalWindow = await resolveIsNormalWindow(sender.tab?.windowId);
       const {
         shouldPromptIntent,
         matchedDomain,
@@ -228,7 +230,7 @@ export async function dispatchBackgroundRequest(
         expired,
         runtimeState,
         expiredFocusSession,
-      } = await checkIdleHighRisk(message.payload.url);
+      } = await checkIdleHighRisk(message.payload.url, { isNormalWindow });
       void syncExpiredStateAndPendingWrapUp(
         runtimeState,
         expired,
@@ -393,8 +395,18 @@ export default defineBackground(() => {
   }
 
   if (chrome.tabs?.onCreated) {
-    chrome.tabs.onCreated.addListener(() => {
-      void retryPendingStartupPageIfNeeded();
+    chrome.tabs.onCreated.addListener((tab) => {
+      void (async () => {
+        if (!(await resolveIsNormalWindow(tab?.windowId))) {
+          return;
+        }
+        await retryPendingStartupPageIfNeeded(undefined, {
+          ...(typeof tab?.windowId === 'number'
+            ? { windowId: tab.windowId }
+            : {}),
+          windowType: 'normal',
+        });
+      })();
     });
   }
 
@@ -426,7 +438,12 @@ export default defineBackground(() => {
             (settings.preferences.startupPromptMode ?? 'first_web_page') ===
               'startup_page'
           ) {
-            await retryPendingStartupPageIfNeeded();
+            if (await resolveIsNormalWindow(activeInfo.windowId)) {
+              await retryPendingStartupPageIfNeeded(undefined, {
+                windowId: activeInfo.windowId,
+                windowType: 'normal',
+              });
+            }
             return;
           }
 
@@ -485,15 +502,10 @@ export default defineBackground(() => {
             expiredFocusSession,
             details.tabId,
           );
-          if (expired) {
-            return;
-          }
         }
 
-        if (runtimeState.mode !== 'focusing' || !runtimeState.session) {
-          return;
-        }
-
+        // 三态（idle / focusing / leisure）下均向主框架 Tab 下发路由变更通知，
+        // 确保 SPA 进出隐私路径可秒级卸载与自动恢复（正文采样与 CHECK_PAGE 仍由前端严格限定在 focusing && !isPrivacy）
         await sendTabUiCommand(details.tabId, {
           type: 'UI_TRIGGER_PAGE_CHECK',
           payload: {

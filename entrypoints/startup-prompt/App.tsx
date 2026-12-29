@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   IntentCard,
+  type IntentCardHandle,
   type StartLeisureRequest,
 } from '../../src/components/IntentCard';
 import {
@@ -98,6 +99,7 @@ export function App() {
   const wrapUpSessionRef = useRef<SessionState | null>(null);
   const localSavedWrapUpIdRef = useRef<string | null>(null);
   const previewExitTimerRef = useRef<number | null>(null);
+  const intentCardRef = useRef<IntentCardHandle>(null);
 
   const finishAndExit = useCallback(async () => {
     if (exitingRef.current) return;
@@ -372,8 +374,17 @@ export function App() {
 
   const activeWrapUp = !isPreview ? wrapUpSession : null;
 
+  const handlePageBlankClick = () => {
+    if (loaded && activeWrapUp === null) {
+      intentCardRef.current?.triggerOutsideShake();
+    }
+  };
+
   return (
-    <main className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-slate-950 px-4 py-10 text-slate-100">
+    <main
+      onClick={handlePageBlankClick}
+      className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-slate-950 px-4 py-10 text-slate-100"
+    >
       {/* 顶部克制的翡翠绿深空氛围柔光 */}
       <div
         aria-hidden="true"
@@ -428,6 +439,7 @@ export function App() {
           />
         ) : (
           <IntentCard
+            ref={intentCardRef}
             source="startup"
             standalone
             suggestions={suggestions}

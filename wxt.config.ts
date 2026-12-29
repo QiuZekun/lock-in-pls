@@ -1,12 +1,13 @@
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'wxt';
+import pkg from './package.json';
 
 export default defineConfig({
   modules: ['@wxt-dev/module-react'],
   manifestVersion: 3,
   manifest: {
     name: 'lock-in-pls',
-    version: '1.0.0',
+    version: pkg.version,
     description:
       '基于意图与页面语义的 AI 专注浏览器扩展，温和防跑偏，顺手沉淀结论',
     icons: {

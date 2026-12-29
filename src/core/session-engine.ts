@@ -872,10 +872,47 @@ export async function dismissStartupPrompt(
 
 /** 冷启动窗口未就绪时补开 startup-prompt.html 的最大有界重试次数 */
 export const MAX_STARTUP_PAGE_RETRY_ATTEMPTS = 3;
+/** 同一普通窗口短时间内连续触发 windowCreated / tabCreated / tabActivated 的重试合并窗口（ms） */
+export const STARTUP_PAGE_RETRY_COALESCE_MS = 300;
 export const STARTUP_PAGE_RETRY_SESSION_KEY = 'startupPageRetryCount';
 export const STARTUP_PAGE_NEEDS_RETRY_SESSION_KEY = 'startupPageNeedsRetry';
 /** macOS 关闭全部普通窗口（未 Cmd+Q 退出进程）后重开新窗口视作新启动的会话存储键 */
 export const HAD_ZERO_NORMAL_WINDOWS_SESSION_KEY = 'hadZeroNormalWindows';
+
+export function isNormalWindowType(
+  type: chrome.windows.Window['type'] | undefined,
+): boolean {
+  return type === undefined || type === 'normal';
+}
+
+/**
+ * 判断指定 windowId 是否属于普通浏览器窗口（normal）：
+ * - 当 windowId 为数值且 chrome.windows.get 可用时，仅 win.type === 'normal'（或未返回 type）返回 true；
+ * - popup / app / panel / devtools 或已关闭/无效窗口一律返回 false；
+ * - 未提供 windowId 或当前运行环境未暴露 chrome.windows.get 时默认返回 true。
+ */
+export async function resolveIsNormalWindow(
+  windowId: number | undefined,
+): Promise<boolean> {
+  if (typeof windowId !== 'number') {
+    return true;
+  }
+  if (windowId < 0) {
+    return false;
+  }
+  if (
+    typeof chrome === 'undefined' ||
+    typeof chrome.windows?.get !== 'function'
+  ) {
+    return true;
+  }
+  try {
+    const win = await chrome.windows.get(windowId);
+    return Boolean(win) && isNormalWindowType(win.type);
+  } catch {
+    return false;
+  }
+}
 
 interface ZeroWindowReopenTracker {
   initialized: boolean;
@@ -963,6 +1000,7 @@ interface StartupPageRetryTracker {
   initialized: boolean;
   needsRetry: boolean;
   retryAttempts: number;
+  lastRetryAtByWindow: Map<number, number>;
   queue: Promise<void>;
 }
 
@@ -971,6 +1009,7 @@ let fallbackStartupRetryTracker: StartupPageRetryTracker = {
   initialized: false,
   needsRetry: false,
   retryAttempts: 0,
+  lastRetryAtByWindow: new Map(),
   queue: Promise.resolve(),
 };
 
@@ -982,6 +1021,7 @@ function getStartupPageRetryTracker(): StartupPageRetryTracker {
         initialized: false,
         needsRetry: false,
         retryAttempts: 0,
+        lastRetryAtByWindow: new Map(),
         queue: Promise.resolve(),
       };
       startupRetryByStorage.set(chrome.storage.local, scoped);
@@ -1094,6 +1134,7 @@ async function loadStartupPageRetryState(
 
 async function resetStartupPageRetryTracker(): Promise<void> {
   const tracker = getStartupPageRetryTracker();
+  tracker.lastRetryAtByWindow.clear();
   await persistStartupPageRetryState(tracker, {
     retryAttempts: 0,
     needsRetry: false,
@@ -1230,6 +1271,11 @@ async function openOrFocusStartupPromptPage(): Promise<{
   return { openedStartupPage: false, failedCreate: false };
 }
 
+export interface RetryPendingStartupPageOptions {
+  windowId?: number;
+  windowType?: chrome.windows.Window['type'];
+}
+
 export interface RetryPendingStartupPageResult {
   attempted: boolean;
   openedStartupPage: boolean;
@@ -1242,16 +1288,63 @@ export interface RetryPendingStartupPageResult {
 /**
  * 冷启动窗口未就绪时的有界重试恢复（最多 MAX_STARTUP_PAGE_RETRY_ATTEMPTS 次）：
  * 当监听到 windows.onCreated / tabs.onCreated / tabs.onActivated 时调用，
+ * 仅对普通窗口（normal）生效，对同一普通窗口 300ms 内连续事件合并去重，
  * 仍处于 idle + pendingStartupPrompt === true + startup_page 模式时复用全窗口去重补开询问页
  */
 export async function retryPendingStartupPageIfNeeded(
-  now: number = Date.now(),
+  now?: number,
+  options?: RetryPendingStartupPageOptions,
 ): Promise<RetryPendingStartupPageResult> {
   const tracker = getStartupPageRetryTracker();
 
   return runInStartupRetryQueue(tracker, async () => {
+    const effectiveNow = now ?? Date.now();
+
+    if (
+      options?.windowType !== undefined &&
+      !isNormalWindowType(options.windowType)
+    ) {
+      const [{ runtimeState }, loaded] = await Promise.all([
+        reconcileExpiredState(effectiveNow),
+        loadStartupPageRetryState(tracker),
+      ]);
+      return {
+        attempted: false,
+        openedStartupPage: false,
+        retryAttempts: loaded.retryAttempts,
+        remainingRetries: Math.max(
+          0,
+          MAX_STARTUP_PAGE_RETRY_ATTEMPTS - loaded.retryAttempts,
+        ),
+        runtimeState,
+      };
+    }
+
+    if (
+      typeof options?.windowId === 'number' &&
+      options.windowType === undefined
+    ) {
+      const isNormal = await resolveIsNormalWindow(options.windowId);
+      if (!isNormal) {
+        const [{ runtimeState }, loaded] = await Promise.all([
+          reconcileExpiredState(effectiveNow),
+          loadStartupPageRetryState(tracker),
+        ]);
+        return {
+          attempted: false,
+          openedStartupPage: false,
+          retryAttempts: loaded.retryAttempts,
+          remainingRetries: Math.max(
+            0,
+            MAX_STARTUP_PAGE_RETRY_ATTEMPTS - loaded.retryAttempts,
+          ),
+          runtimeState,
+        };
+      }
+    }
+
     const [{ runtimeState: reconciled }, settings] = await Promise.all([
-      reconcileExpiredState(now),
+      reconcileExpiredState(effectiveNow),
       getUserSettings(),
     ]);
 
@@ -1259,6 +1352,7 @@ export async function retryPendingStartupPageIfNeeded(
       settings.preferences.startupPromptMode ?? 'first_web_page';
 
     if (startupMode === 'off') {
+      tracker.lastRetryAtByWindow.clear();
       await persistStartupPageRetryState(tracker, {
         retryAttempts: 0,
         needsRetry: false,
@@ -1284,6 +1378,7 @@ export async function retryPendingStartupPageIfNeeded(
       !reconciled.pendingStartupPrompt ||
       startupMode !== 'startup_page'
     ) {
+      tracker.lastRetryAtByWindow.clear();
       await persistStartupPageRetryState(tracker, {
         retryAttempts: 0,
         needsRetry: false,
@@ -1357,6 +1452,37 @@ export async function retryPendingStartupPageIfNeeded(
         ),
         runtimeState: reconciled,
       };
+    }
+
+    if (typeof options?.windowId === 'number') {
+      const lastAttemptAt = tracker.lastRetryAtByWindow.get(options.windowId);
+      if (
+        lastAttemptAt !== undefined &&
+        Math.abs(effectiveNow - lastAttemptAt) < STARTUP_PAGE_RETRY_COALESCE_MS
+      ) {
+        return {
+          attempted: false,
+          openedStartupPage: false,
+          retryAttempts,
+          remainingRetries: Math.max(
+            0,
+            MAX_STARTUP_PAGE_RETRY_ATTEMPTS - retryAttempts,
+          ),
+          runtimeState: reconciled,
+        };
+      }
+      tracker.lastRetryAtByWindow.set(
+        options.windowId,
+        lastAttemptAt !== undefined
+          ? Math.max(lastAttemptAt, effectiveNow)
+          : effectiveNow,
+      );
+      if (tracker.lastRetryAtByWindow.size > 50) {
+        const oldestKey = tracker.lastRetryAtByWindow.keys().next().value;
+        if (oldestKey !== undefined) {
+          tracker.lastRetryAtByWindow.delete(oldestKey);
+        }
+      }
     }
 
     retryAttempts += 1;
@@ -1553,8 +1679,11 @@ export interface HandleWindowCreatedResult {
  * 使下次从 Dock 重开窗口时同样触发启动意图引导。
  */
 export async function handleWindowRemoved(
-  _removedWindowId?: number,
+  removedWindowId?: number,
 ): Promise<{ hadZeroNormalWindows: boolean }> {
+  if (typeof removedWindowId === 'number') {
+    getStartupPageRetryTracker().lastRetryAtByWindow.delete(removedWindowId);
+  }
   const tracker = getZeroWindowReopenTracker();
 
   return runInZeroWindowQueue(tracker, async () => {
@@ -1598,16 +1727,19 @@ export async function handleWindowRemoved(
  * - 否则保持既有 N-07 retryPendingStartupPageIfNeeded() 有界重试逻辑不变。
  */
 export async function handleWindowCreated(
-  win?: Pick<chrome.windows.Window, 'type'>,
-  now: number = Date.now(),
+  win?: Pick<chrome.windows.Window, 'id' | 'type'>,
+  now?: number,
 ): Promise<HandleWindowCreatedResult> {
   const tracker = getZeroWindowReopenTracker();
-  const isNormalWindow = !win || win.type === undefined || win.type === 'normal';
+  const isNormalWindow = !win || isNormalWindowType(win.type);
+
+  if (!isNormalWindow) {
+    return {
+      triggeredZeroWindowStartup: false,
+    };
+  }
 
   const shouldTriggerStartup = await runInZeroWindowQueue(tracker, async () => {
-    if (!isNormalWindow) {
-      return false;
-    }
     const hadZero = await loadHadZeroNormalWindows(tracker);
     if (!hadZero) {
       return false;
@@ -1617,14 +1749,17 @@ export async function handleWindowCreated(
   });
 
   if (shouldTriggerStartup) {
-    const startupResult = await handleBrowserStartup(now);
+    const startupResult = await handleBrowserStartup(now ?? Date.now());
     return {
       triggeredZeroWindowStartup: true,
       startupResult,
     };
   }
 
-  const retryResult = await retryPendingStartupPageIfNeeded(now);
+  const retryResult = await retryPendingStartupPageIfNeeded(now, {
+    ...(typeof win?.id === 'number' ? { windowId: win.id } : {}),
+    windowType: 'normal',
+  });
   return {
     triggeredZeroWindowStartup: false,
     retryResult,
@@ -2969,12 +3104,21 @@ export async function snoozeCurrentPage(
   return { runtimeState, snoozeUntil };
 }
 
+export interface CheckIdleHighRiskOptions {
+  isNormalWindow?: boolean;
+  now?: number;
+}
+
 /**
  * 仅在 idle 态下检查 URL 是否需要弹出高危站点意图卡或冷启动首个网页询问卡
+ * - shouldPromptStartup 仅在普通窗口（isNormalWindow === true，默认 true）中返回 true，
+ *   非普通窗口（如 popup）不弹启动卡并保留 pendingStartupPrompt 给下一个普通窗口；
+ * - 高危站点空闲门禁 shouldPromptIntent 保持独立运行不受影响。
  */
 export async function checkIdleHighRisk(
   url: string,
-  now: number = Date.now(),
+  optionsOrNow?: CheckIdleHighRiskOptions | number,
+  nowArg?: number,
 ): Promise<{
   shouldPromptIntent: boolean;
   matchedDomain?: string;
@@ -2983,6 +3127,13 @@ export async function checkIdleHighRisk(
   runtimeState: RuntimeState;
   expiredFocusSession?: SessionState;
 }> {
+  const options =
+    typeof optionsOrNow === 'number'
+      ? { now: optionsOrNow }
+      : (optionsOrNow ?? {});
+  const now = nowArg ?? options.now ?? Date.now();
+  const isNormalWindow = options.isNormalWindow ?? true;
+
   const { runtimeState, expired, expiredFocusSession } =
     await reconcileExpiredState(now);
   if (runtimeState.mode !== 'idle') {
@@ -3021,7 +3172,9 @@ export async function checkIdleHighRisk(
 
   const matchedDomain = matchHighRiskDomain(url, settings.highRiskDomains);
   const shouldPromptStartup = Boolean(
-    effectiveState.pendingStartupPrompt && startupMode === 'first_web_page',
+    isNormalWindow === true &&
+      effectiveState.pendingStartupPrompt &&
+      startupMode === 'first_web_page',
   );
 
   return {

@@ -1627,5 +1627,81 @@ describe('Phase 7.0-B UI Interactions & Preview Sandbox Regression (QA-03 / QA-0
       });
       expect(onDismiss).toHaveBeenCalledTimes(1);
     });
+
+    it('[M2-04] clicking outer full-page blank area on formal startup-prompt.html triggers gentle shake hint and refocuses intent input without dismissing', async () => {
+      const env = installMockChromeEnv({
+        initialRuntimeState: {
+          mode: 'idle',
+          pendingStartupPrompt: true,
+        },
+      });
+      window.location.href =
+        'chrome-extension://test-ext-id/startup-prompt.html';
+
+      const { container, root } = mountInDom(<StartupPromptApp />);
+      await act(async () => {
+        root.render(<StartupPromptApp />);
+      });
+
+      const mainEl = container.querySelector('main') as HTMLElement;
+      const dialogEl = container.querySelector(
+        '[role="dialog"]',
+      ) as HTMLElement;
+      const cardSurface = container.querySelector(
+        '.lip-surface-card',
+      ) as HTMLElement;
+      const input = container.querySelector(
+        'input[name="lock-in-pls-intent-query"]',
+      ) as HTMLInputElement;
+
+      expect(mainEl).not.toBeNull();
+      expect(dialogEl).not.toBeNull();
+      expect(cardSurface).not.toBeNull();
+      expect(input).not.toBeNull();
+      expect(container.querySelector('[role="status"]')).toBeNull();
+
+      // 1. Clicking inside the card (e.g. "30m" duration option) must NOT trigger gate shake hint
+      const duration30Btn = Array.from(
+        cardSurface.querySelectorAll('button[role="radio"]'),
+      ).find((b) => b.textContent?.trim() === '30m') as HTMLButtonElement;
+      expect(duration30Btn).toBeDefined();
+      await act(async () => {
+        duration30Btn.click();
+      });
+      expect(container.querySelector('[role="status"]')).toBeNull();
+
+      // 2. Blur input, then click outer <main> full-page blank area outside the 444px card -> shakes, shows status hint, and refocuses input!
+      input.blur();
+      expect(document.activeElement).not.toBe(input);
+
+      await act(async () => {
+        mainEl.click();
+      });
+
+      expect(document.activeElement).toBe(input);
+      expect(container.querySelector('[role="status"]')?.textContent).toContain(
+        '这次先跳过',
+      );
+      expect(
+        env.sentMessages.some((m) => m.type === 'DISMISS_STARTUP_PROMPT'),
+      ).toBe(false);
+      expect(env.tabsRemove).not.toHaveBeenCalled();
+
+      // 3. Blur input again, then click standalone [role="dialog"] wrapper directly -> also refocuses input & keeps hint without dismissing
+      input.blur();
+      expect(document.activeElement).not.toBe(input);
+
+      await act(async () => {
+        dialogEl.click();
+      });
+
+      expect(document.activeElement).toBe(input);
+      expect(container.querySelector('[role="status"]')?.textContent).toContain(
+        '这次先跳过',
+      );
+      expect(
+        env.sentMessages.some((m) => m.type === 'DISMISS_STARTUP_PROMPT'),
+      ).toBe(false);
+    });
   });
 });

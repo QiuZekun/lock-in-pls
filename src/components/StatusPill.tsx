@@ -15,6 +15,7 @@ export interface StatusPillProps {
   indicator?: StatusPillIndicator;
   reason?: string;
   corner?: PillCorner;
+  cornerRevision?: number;
   collapsed?: boolean;
   onCornerChange?: (corner: PillCorner) => void | Promise<void>;
   onCollapsedChange?: (collapsed: boolean) => void | Promise<void>;
@@ -96,6 +97,7 @@ export function StatusPill({
   indicator = 'on_track',
   reason,
   corner = 'bottom-right',
+  cornerRevision,
   collapsed,
   onCornerChange,
   onCollapsedChange,
@@ -147,10 +149,10 @@ export function StatusPill({
     }
   };
 
-  // 同步外部存储变更的角落位置与折叠状态
+  // 同步外部存储变更或保存失败回滚后的角落位置与折叠状态
   useEffect(() => {
     setActiveCorner(corner);
-  }, [corner]);
+  }, [corner, cornerRevision]);
 
   useEffect(() => {
     if (collapsed !== undefined) {

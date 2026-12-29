@@ -1,10 +1,13 @@
 import {
   useCallback,
   useEffect,
+  useImperativeHandle,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type Ref,
 } from 'react';
 import type { IntentCardSource } from '../types/messages';
 import { isToggleFocusShortcut, parseBoundedMinutes } from '../utils/time';
@@ -14,7 +17,12 @@ export interface StartLeisureRequest {
   untilEndOfDay?: boolean;
 }
 
+export interface IntentCardHandle {
+  triggerOutsideShake: () => void;
+}
+
 export interface IntentCardProps {
+  ref?: Ref<IntentCardHandle>;
   source: IntentCardSource;
   /** start: 开启新专注会话；switch: 专注中按 ⌥⇧L 快捷切换意图（保留当前计时） */
   mode?: 'start' | 'switch';
@@ -51,6 +59,7 @@ const MIN_CUSTOM_LEISURE_MIN = 1;
 const MAX_CUSTOM_LEISURE_MIN = 720;
 
 export function IntentCard({
+  ref,
   source,
   mode = 'start',
   standalone = false,
@@ -278,20 +287,35 @@ export function IntentCard({
     triggerGateShake,
   ]);
 
+  useImperativeHandle(
+    ref,
+    () => ({
+      triggerOutsideShake: () => {
+        if (isDismissible) {
+          inputRef.current?.focus();
+        } else {
+          triggerGateShake();
+        }
+      },
+    }),
+    [isDismissible, triggerGateShake],
+  );
+
   const stopInputKeyBubble = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     e.stopPropagation();
   };
 
-  const handleBackdropClick = () => {
-    if (standalone) {
-      inputRef.current?.focus();
+  const handleBackdropClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (isDismissible) {
+      if (standalone) {
+        inputRef.current?.focus();
+      } else {
+        onDismiss();
+      }
       return;
     }
-    if (isDismissible) {
-      onDismiss();
-    } else {
-      triggerGateShake();
-    }
+    triggerGateShake();
   };
 
   const resolveDurationMin = (): number | undefined | null => {

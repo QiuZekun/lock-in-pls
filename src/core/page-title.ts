@@ -36,10 +36,10 @@ const CODE_LIKE_DOT_SUFFIXES = new Set<string>([
   'sql',
 ]);
 
-/** 常见头部未读消息角标前缀（如 "(3) Lecture 5"、"(12 条消息) 如何理解..."） */
+/** 常见头部未读消息角标前缀（如 "(3) Lecture 5"、"(3)课件"、"（3） 课件"、"（12+）课件"、"(12 条消息) 如何理解..."；仅当角标后仍有有效标题内容时剥离） */
 const LEADING_NOTIFICATION_PATTERNS: readonly RegExp[] = [
-  /^\(\d{1,3}\+?\)\s+/u,
-  /^[(\uff08]\s*\d+[^)\uff09]{0,20}(?:消息|私信|通知|提醒|未读|unread|notifications?)[^)\uff09]{0,8}[)\uff09]\s*/iu,
+  /^(?:\(\s*\d{1,3}\+?\s*\)|\uff08\s*\d{1,3}\+?\s*\uff09)\s*(?=.*[\p{L}\p{N}])/u,
+  /^[(\uff08]\s*\d+[^)\uff09]{0,20}(?:消息|私信|通知|提醒|未读|unread|notifications?)[^)\uff09]{0,8}[)\uff09]\s*(?=.*[\p{L}\p{N}])/iu,
 ];
 
 /**
