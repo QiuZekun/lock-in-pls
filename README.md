@@ -33,8 +33,11 @@ Tell it what you're locking in on (e.g., *"Debug React hydration issue"* or *"Wa
 
 ## Key Features
 
+- **Always-On 3-State Ambient Pill & 0.5s Quick Lock**
+  - Stays gently visible across **`Idle`**, **`Focusing`**, and **`Leisure`** states on normal pages (configurable in Settings to *Focus Only*), helping catch *"productive procrastination"* (e.g., drifting from Moodle slides to a GitHub side project) before you forget to lock in.
+  - Clicking the pill opens the intent card with a **local current-page title chip** (zero API cost) for 0.5-second locking, supports collapsing into a **14px dot** and dragging to any screen corner (synced across tabs), and **auto-hides during fullscreen video/slides**.
 - **Intent-First Focus & Flexible Timing**
-  - Start or switch focus anytime via Popup, shortcut **`Alt+Shift+L`** (`⌥⇧L` on macOS), high-risk site entry gate, or an optional **browser cold-start prompt** (`First Web Page` / `Dedicated Startup Page` / `Off`, without hijacking `Cmd+T` New Tab).
+  - Start or switch focus anytime via the ambient pill, Popup, shortcut **`Alt+Shift+L`** (`⌥⇧L` on macOS), high-risk site entry gate, or a **browser startup / macOS zero-window reopen prompt** (`First Web Page` / `Dedicated Startup Page` / `Off`, without hijacking `Cmd+T` New Tab).
   - Supports **Unlimited**, **15 / 30 / 60 min**, or **custom focus durations (1–480 min)**, plus guilt-free **Leisure Mode** (**15 / 30 min**, **Until End of Day**, or custom **1–720 min**).
 - **3-Layer Semantic Funnel (Fast, Cheap & Fail-Open)**
   1. **Layer 1 — Privacy Passthrough**: Banking, email, SSO/login, payment, `localhost`, private LAN, and custom rules are skipped with **zero text read, zero upload, zero UI injection**.
@@ -46,7 +49,7 @@ Tell it what you're locking in on (e.g., *"Debug React hydration issue"* or *"Wa
 - **Progressive Pull-Back & Smart Fallback**
   - First drift triggers a subtle **30s Soft Nudge** in the top-right corner (pauses when switching tabs).
   - Ignoring the nudge or drifting twice in a row raises a **Fullscreen Frosted Shield** that auto-pauses host `<video>` / `<audio>` and offers **Back to Work**, **This Page Counts**, **Snooze 2m**, or inline **Switch Intent**.
-  - **Smart Fallback** returns to your previous on-track page, jumps back to your last on-track tab (closing the distraction tab), or steps back cleanly in history.
+  - **Smart Fallback** remembers the page where you started focusing as your initial anchor, returning to your previous on-track page or jumping straight back to your on-track tab (closing the distraction tab).
 - **20-Word Wrap-Up & Obsidian Markdown Export**
   - Finishing a session pops a lightweight wrap-up card with your visited on-track links pre-selected.
   - Jot down a one-line conclusion and **one-click copy Markdown** or **download `.md`**, with local history (up to 100 sessions) accessible right in the Popup.
