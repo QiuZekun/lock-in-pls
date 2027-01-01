@@ -6,8 +6,11 @@
     <strong>English</strong> · <a href="./README_ZH.md">简体中文</a>
   </p>
   <p>
+    <a href="https://chromewebstore.google.com/detail/lock-in-pls/oppmkepfbnlklgjgjghkakpjineabhho">
+      <img src="https://img.shields.io/badge/Chrome%20Web%20Store-Install%20Now-10B981?logo=googlechrome&logoColor=white" alt="Install on Chrome Web Store" />
+    </a>
     <a href="https://github.com/QiuZekun/lock-in-pls/releases/latest">
-      <img src="https://img.shields.io/github/v/release/QiuZekun/lock-in-pls?color=10B981&label=Release" alt="Latest Release" />
+      <img src="https://img.shields.io/github/v/release/QiuZekun/lock-in-pls?color=0ea5e9&label=Release" alt="Latest Release" />
     </a>
     <a href="./LICENSE">
       <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License" />
@@ -60,16 +63,20 @@ Tell it what you're locking in on (e.g., *"Debug React hydration issue"* or *"Wa
 
 ## Quick Install
 
-### Option 1: Install Pre-Built Release (Recommended)
+### Option 1: Install from Chrome Web Store (Recommended)
 
-1. Download the latest **`lock-in-pls-x.y.z-chrome.zip`** from [**GitHub Releases**](https://github.com/QiuZekun/lock-in-pls/releases/latest).
-2. Unzip the archive to a permanent folder on your computer.
-3. Open `chrome://extensions/` (works on Chrome, Arc, Edge, and Brave) → enable **Developer mode** (top right) → click **Load unpacked** → select the unzipped folder.
-4. Click the `lock-in-pls` icon → **Settings** → enter your OpenAI-compatible API Base URL, API Key, and Model → click **Test Connection** and **Save**.
+1. Open [**lock-in-pls on Chrome Web Store**](https://chromewebstore.google.com/detail/lock-in-pls/oppmkepfbnlklgjgjghkakpjineabhho) and click **Add to Chrome** (works on Chrome, Arc, Edge, and Brave).
+2. Click the `lock-in-pls` toolbar icon → **Settings** → enter your OpenAI-compatible API Base URL, API Key, and Model → click **Test Connection** and **Save**.
 
 > **Supported BYOK Providers**: Built-in presets for **OpenAI**, **Gemini (OpenAI-compatible)**, **DeepSeek**, **OpenRouter**, or any custom OpenAI-compatible `/chat/completions` endpoint (including local Ollama / vLLM proxies).
 
-### Option 2: Build from Source
+### Option 2: Install Pre-Built Release ZIP
+
+1. Download the latest **`lock-in-pls-x.y.z-chrome.zip`** from [**GitHub Releases**](https://github.com/QiuZekun/lock-in-pls/releases/latest).
+2. Unzip the archive to a permanent folder on your computer.
+3. Open `chrome://extensions/` → enable **Developer mode** (top right) → click **Load unpacked** → select the unzipped folder.
+
+### Option 3: Build from Source
 
 Requires **Node.js ≥ 20** and **pnpm**.
 

@@ -6,8 +6,11 @@
     <a href="./README.md">English</a> · <strong>简体中文</strong>
   </p>
   <p>
+    <a href="https://chromewebstore.google.com/detail/lock-in-pls/oppmkepfbnlklgjgjghkakpjineabhho">
+      <img src="https://img.shields.io/badge/Chrome%20Web%20Store-%E4%B8%80%E9%94%AE%E5%AE%89%E8%A3%85-10B981?logo=googlechrome&logoColor=white" alt="Chrome 应用商店一键安装" />
+    </a>
     <a href="https://github.com/QiuZekun/lock-in-pls/releases/latest">
-      <img src="https://img.shields.io/github/v/release/QiuZekun/lock-in-pls?color=10B981&label=Release" alt="Latest Release" />
+      <img src="https://img.shields.io/github/v/release/QiuZekun/lock-in-pls?color=0ea5e9&label=Release" alt="Latest Release" />
     </a>
     <a href="./LICENSE">
       <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License" />
@@ -60,16 +63,20 @@
 
 ## 快速安装
 
-### 方式一：直接下载安装包（推荐）
+### 方式一：从 Chrome 应用商店一键安装（推荐）
 
-1. 前往 [**GitHub Releases**](https://github.com/QiuZekun/lock-in-pls/releases/latest) 下载最新的 **`lock-in-pls-x.y.z-chrome.zip`**；
-2. 解压到本地任意固定文件夹；
-3. 打开浏览器地址栏输入 `chrome://extensions/`（Chrome / Arc / Edge / Brave 通用）→ 打开右上角 **「开发者模式」** → 点击 **「加载已解压的扩展程序」** → 选中解压出来的文件夹；
-4. 点击扩展图标进入 **「设置」**，填入你自己的 OpenAI 兼容 API（Base URL、API Key、Model），点 **「测试连接」** 通过后保存即可开始使用！
+1. 打开 [**Chrome 应用商店 · lock-in-pls**](https://chromewebstore.google.com/detail/lock-in-pls/oppmkepfbnlklgjgjghkakpjineabhho)，点击 **「添加至 Chrome」**（Chrome / Arc / Edge / Brave 通用）；
+2. 点击扩展图标进入 **「设置」**，填入你自己的 OpenAI 兼容 API（Base URL、API Key、Model），点 **「测试连接」** 通过后保存即可开始使用！
 
 > **支持的 BYOK 服务商**：内置 **OpenAI**、**Gemini（OpenAI 兼容接口）**、**DeepSeek**、**OpenRouter** 快捷预设，也支持任意自定义 OpenAI 兼容 `/chat/completions` 接口（含本地 Ollama / vLLM 代理）。
 
-### 方式二：从源码构建
+### 方式二：从 GitHub Releases 手动导入安装包
+
+1. 前往 [**GitHub Releases**](https://github.com/QiuZekun/lock-in-pls/releases/latest) 下载最新的 **`lock-in-pls-x.y.z-chrome.zip`**；
+2. 解压到本地任意固定文件夹；
+3. 打开浏览器地址栏输入 `chrome://extensions/` → 打开右上角 **「开发者模式」** → 点击 **「加载已解压的扩展程序」** → 选中解压出来的文件夹。
+
+### 方式三：从源码构建
 
 需要 **Node.js ≥ 20** 和 **pnpm**。
 
